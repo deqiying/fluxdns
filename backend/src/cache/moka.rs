@@ -98,15 +98,9 @@ impl Expiry<CacheKey, CacheRecord> for MokaExpiry {
 }
 
 fn weight(key: &CacheKey, record: &CacheRecord) -> u64 {
-    let response_size = record
-        .entry
-        .response
-        .as_message()
-        .to_vec()
-        .map_or(0, |bytes| bytes.len() as u64);
     (key.encoded.len() as u64)
         .saturating_add(64)
-        .saturating_add(response_size)
+        .saturating_add(record.entry.response.wire_len() as u64)
 }
 
 fn moka_weight(key: &CacheKey, record: &CacheRecord) -> u32 {
@@ -156,6 +150,22 @@ impl Default for MokaCacheStore {
     }
 }
 
+/// 管理面手动内存分析使用的 DNS 缓存细分快照（不触发缓存维护或回收）。
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub(crate) struct CacheMemoryDetails {
+    pub(crate) entries: u64,
+    pub(crate) fresh_entries: u64,
+    pub(crate) stale_entries: u64,
+    pub(crate) expired_retained_entries: u64,
+    pub(crate) weighted_size: u64,
+    pub(crate) max_weight: Option<u64>,
+    pub(crate) estimated_bytes: u64,
+    pub(crate) hits: u64,
+    pub(crate) misses: u64,
+    pub(crate) evictions: u64,
+    pub(crate) covering_index_keys: u64,
+}
+
 impl MokaCacheStore {
     /// 创建不设置容量上限的 Moka store。
     pub fn new() -> Self {
@@ -181,6 +191,75 @@ impl MokaCacheStore {
             self.cache.weighted_size(),
             self.max_weight,
         )
+    }
+
+    /// 手动分析快照使用的有界只读扫描：按生命周期细分条目并估算已知载荷字节，不运行缓存维护。
+    pub(crate) fn memory_details(&self, deadline: Instant) -> Option<CacheMemoryDetails> {
+        let now = Instant::now();
+        let mut fresh_entries = 0_u64;
+        let mut stale_entries = 0_u64;
+        let mut expired_retained_entries = 0_u64;
+        let mut estimated_bytes = 0_u64;
+        let entry_struct_bytes = (std::mem::size_of::<CacheKey>()
+            + std::mem::size_of::<crate::ports::cache::CacheEntry>()
+            + std::mem::size_of::<CacheRecord>()
+            + 32) as u64;
+
+        for (index, (key, record)) in self.cache.iter().enumerate() {
+            if index % 256 == 0 && Instant::now() >= deadline {
+                return None;
+            }
+            if !is_visible(&record, now) {
+                continue;
+            }
+            if is_fresh(&record, now) {
+                fresh_entries = fresh_entries.saturating_add(1);
+            } else if is_answerable(&record, now) {
+                stale_entries = stale_entries.saturating_add(1);
+            } else {
+                expired_retained_entries = expired_retained_entries.saturating_add(1);
+            }
+            let key_bytes = (key.encoded.len() as u64).saturating_add(16);
+            let payload_bytes = record.entry.response.estimated_heap_bytes();
+            estimated_bytes = estimated_bytes
+                .saturating_add(entry_struct_bytes)
+                .saturating_add(key_bytes)
+                .saturating_add(payload_bytes);
+        }
+
+        let (covering_index_keys, covering_bytes) = {
+            let covering = self.covering.try_lock().ok()?;
+            let mut bytes = 0_u64;
+            for (base, prefixes) in &covering.0 {
+                bytes = bytes
+                    .saturating_add(base.len() as u64)
+                    .saturating_add(16)
+                    .saturating_add((prefixes.len() as u64).saturating_mul(24));
+            }
+            (covering.0.len() as u64, bytes)
+        };
+        estimated_bytes = estimated_bytes.saturating_add(covering_bytes);
+
+        let (hits, misses) = {
+            let state = self.state.try_lock().ok()?;
+            (state.hits, state.misses)
+        };
+
+        Some(CacheMemoryDetails {
+            entries: fresh_entries
+                .saturating_add(stale_entries)
+                .saturating_add(expired_retained_entries),
+            fresh_entries,
+            stale_entries,
+            expired_retained_entries,
+            weighted_size: self.cache.weighted_size(),
+            max_weight: self.max_weight,
+            estimated_bytes,
+            hits,
+            misses,
+            evictions: self.eviction_count.load(Ordering::Relaxed),
+            covering_index_keys,
+        })
     }
 
     fn with_limit(max_weight: Option<u64>) -> Self {
@@ -608,7 +687,8 @@ mod tests {
             CanonicalResponse::from_message(response_message, &query, DnsMessageId::new(2))
                 .expect("test response is valid");
         CacheEntry {
-            response: Arc::new(response),
+            response: crate::ports::cache::CachedResponse::from_canonical(&response)
+                .expect("test response encodes"),
             upstream:
                 crate::ports::cache::CacheUpstreamProvenance::direct_from_validated_config_id(
                     "test-upstream",
@@ -709,5 +789,54 @@ mod tests {
             .await
             .unwrap_err();
         assert_eq!(error.class().as_str(), "unavailable");
+    }
+
+    #[tokio::test]
+    async fn memory_details_classifies_fresh_stale_and_expired_entries() {
+        let store = MokaCacheStore::with_max_weight(16 * 1024).expect("weight is valid");
+        store
+            .compare_and_swap(
+                key(b"fresh-key"),
+                CacheCondition::Absent,
+                Arc::new(entry(Duration::from_secs(60), None, CacheQuality::Complete)),
+                deadline(),
+            )
+            .await
+            .unwrap();
+        store
+            .compare_and_swap(
+                key(b"stale-key"),
+                CacheCondition::Absent,
+                Arc::new(entry(
+                    Duration::from_millis(5),
+                    Some(Duration::from_secs(60)),
+                    CacheQuality::Complete,
+                )),
+                deadline(),
+            )
+            .await
+            .unwrap();
+        store
+            .compare_and_swap(
+                key(b"expired-key"),
+                CacheCondition::Absent,
+                Arc::new(entry(
+                    Duration::from_millis(5),
+                    Some(Duration::from_millis(5)),
+                    CacheQuality::Complete,
+                )),
+                deadline(),
+            )
+            .await
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        let details = store
+            .memory_details(Instant::now() + Duration::from_secs(2))
+            .expect("scan completes before deadline");
+        assert_eq!(details.fresh_entries, 1);
+        assert_eq!(details.stale_entries, 1);
+        assert_eq!(details.expired_retained_entries, 1);
+        assert!(details.estimated_bytes > 0);
+        assert_eq!(details.entries, 3);
     }
 }

@@ -28,6 +28,7 @@ pub enum MemoryModuleId {
     StatisticsQueues,
     Sqlite,
     Allocator,
+    Connections,
 }
 
 #[derive(Clone, Copy, Debug, Serialize, Deserialize)]
@@ -42,6 +43,7 @@ pub enum MemoryProbeState {
 #[serde(rename_all = "snake_case")]
 pub enum MemoryCounterKind {
     Count,
+    MeasuredBytes,
     BillingBytes,
     BudgetBytes,
 }

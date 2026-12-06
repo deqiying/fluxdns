@@ -35,13 +35,24 @@ describe("MemoryAnalysisCard", () => {
     expect(posts).toBe(1);
     expect(client.getQueryData<MemoryAnalysis>(memoryAnalysisKey)?.snapshot?.snapshot_id).toBe("1");
     const cache = screen.getByRole("rowheader", { name: "DNS 响应缓存" }).closest("tr")!;
-    expect(within(cache).getByText("未采集")).toBeInTheDocument();
+    expect(within(cache).getByText("0.3 MiB")).toBeInTheDocument();
+    expect(cache).toHaveTextContent("已知载荷 · 非完整内存");
+    expect(cache).toHaveTextContent("有效条目：980（计数）");
+    expect(cache).toHaveTextContent("乐观缓存（过期可用）：390（计数）");
     expect(cache).toHaveTextContent("淘汰权重");
     expect(cache).toHaveTextContent("计费字节，非内存");
     expect(cache).toHaveTextContent("预算，非实占");
     const sqlite = screen.getByRole("rowheader", { name: "SQLite 工作内存" }).closest("tr")!;
-    expect(sqlite).toHaveTextContent("租约预算：8（计数）");
-    expect(sqlite).not.toHaveTextContent("MiB");
+    expect(within(sqlite).getByText("2.0 MiB", { selector: ".memory-module-value" })).toBeInTheDocument();
+    expect(sqlite).toHaveTextContent("实测字节 · 引擎探针");
+    expect(sqlite).toHaveTextContent("SQLite 当前实占：2.0 MiB（实测字节）");
+    expect(sqlite).toHaveTextContent("明细租约预算：8（计数）");
+    const allocator = screen.getByRole("rowheader", { name: "分配器保留空间" }).closest("tr")!;
+    expect(within(allocator).getByText("12.0 MiB", { selector: ".memory-module-value" })).toBeInTheDocument();
+    expect(allocator).toHaveTextContent("未归还空闲堆：6.0 MiB（实测字节）");
+    const connections = screen.getByRole("rowheader", { name: "连接与运行时句柄" }).closest("tr")!;
+    expect(connections).toHaveTextContent("活跃 TCP 会话：2（计数）");
+    expect(connections).toHaveTextContent("打开文件描述符：42（计数）");
     const summary = screen.getByText("展开 2 个唯一索引");
     // jsdom 不模拟 summary 的 Enter 默认动作；验证原生 details 点击展开，不另加自定义键盘行为。
     await user.click(summary);

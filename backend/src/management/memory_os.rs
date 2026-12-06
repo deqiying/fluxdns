@@ -124,12 +124,34 @@ fn proc_bytes(content: Option<&str>, key: &str) -> Measurement<DecimalU64> {
     )
 }
 
+/// `/proc/self/smaps_rollup` 读取结果：区分内核不支持与读取/权限失败。
 #[cfg(any(target_os = "linux", test))]
-pub(super) fn parse_linux(
+pub(super) enum RollupRead {
+    Content(String),
+    Unsupported,
+    Failed,
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn rollup_bytes(rollup: &RollupRead, key: &str) -> Measurement<DecimalU64> {
+    match rollup {
+        RollupRead::Content(content) => proc_bytes(Some(content.as_str()), key),
+        RollupRead::Unsupported => unavailable(UnavailableReason::Unsupported),
+        RollupRead::Failed => unavailable(UnavailableReason::SamplingFailed),
+    }
+}
+
+#[cfg(any(target_os = "linux", test))]
+pub(super) fn parse_linux_with_rollup(
     at_ms: u64,
     status: Option<&str>,
-    rollup: Option<&str>,
+    rollup: RollupRead,
 ) -> MemoryOsSample {
+    // 优先使用 smaps_rollup 的 Swap；当容器内核或权限导致 smaps_rollup 不可读时回退 status 的 VmSwap。
+    let swap_bytes = match rollup_bytes(&rollup, "Swap:") {
+        available @ Measurement::Available { .. } => available,
+        _ => proc_bytes(status, "VmSwap:"),
+    };
     MemoryOsSample {
         sampled_at_ms: at_ms,
         rss_bytes: proc_bytes(status, "VmRSS:"),
@@ -137,24 +159,69 @@ pub(super) fn parse_linux(
         anonymous_bytes: proc_bytes(status, "RssAnon:"),
         file_bytes: proc_bytes(status, "RssFile:"),
         shared_bytes: proc_bytes(status, "RssShmem:"),
-        pss_bytes: proc_bytes(rollup, "Pss:"),
-        private_dirty_bytes: proc_bytes(rollup, "Private_Dirty:"),
-        swap_bytes: proc_bytes(rollup, "Swap:"),
+        pss_bytes: rollup_bytes(&rollup, "Pss:"),
+        private_dirty_bytes: rollup_bytes(&rollup, "Private_Dirty:"),
+        swap_bytes,
     }
+}
+
+#[cfg(test)]
+pub(super) fn parse_linux(
+    at_ms: u64,
+    status: Option<&str>,
+    rollup: Option<&str>,
+) -> MemoryOsSample {
+    let rollup = match rollup {
+        Some(content) => RollupRead::Content(content.to_owned()),
+        None => RollupRead::Failed,
+    };
+    parse_linux_with_rollup(at_ms, status, rollup)
 }
 
 /// 内核文件仍使用硬上限，异常文件或读取失败不扩大采样内存。
 #[cfg(target_os = "linux")]
-pub(super) fn read_rollup() -> Option<String> {
+pub(super) fn read_rollup() -> RollupRead {
     use std::io::Read;
     const MAX_BYTES: u64 = 64 * 1024;
+    let file = match std::fs::File::open("/proc/self/smaps_rollup") {
+        Ok(file) => file,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return RollupRead::Unsupported;
+        }
+        Err(_) => return RollupRead::Failed,
+    };
     let mut data = String::new();
-    std::fs::File::open("/proc/self/smaps_rollup")
-        .ok()?
-        .take(MAX_BYTES + 1)
-        .read_to_string(&mut data)
-        .ok()?;
-    (data.len() as u64 <= MAX_BYTES).then_some(data)
+    if file.take(MAX_BYTES + 1).read_to_string(&mut data).is_err() {
+        return RollupRead::Failed;
+    }
+    if data.len() as u64 <= MAX_BYTES {
+        RollupRead::Content(data)
+    } else {
+        RollupRead::Failed
+    }
+}
+
+/// 统计当前 Linux 进程已打开的文件描述符数；遍历带硬上限，不阻塞分析快照。
+#[cfg(target_os = "linux")]
+pub(super) fn read_open_fds() -> Option<u64> {
+    const MAX_ENTRIES: usize = 65_536;
+    let entries = std::fs::read_dir("/proc/self/fd").ok()?;
+    let mut count = 0_u64;
+    for entry in entries.take(MAX_ENTRIES + 1) {
+        if entry.is_err() {
+            return None;
+        }
+        count += 1;
+        if count > MAX_ENTRIES as u64 {
+            return None;
+        }
+    }
+    Some(count)
+}
+
+#[cfg(not(target_os = "linux"))]
+pub(super) fn read_open_fds() -> Option<u64> {
+    None
 }
 
 #[cfg(test)]
@@ -197,6 +264,20 @@ mod tests {
         assert_eq!(bytes(&partial.rss_bytes), Some(9216));
         assert_eq!(bytes(&partial.anonymous_bytes), Some(20480)); // 不修正真实读取差异。
         assert_eq!(bytes(&partial.pss_bytes), None);
+
+        let fallback = parse_linux_with_rollup(
+            2,
+            Some("VmRSS: 10 kB\nVmSwap: 4 kB\n"),
+            RollupRead::Unsupported,
+        );
+        assert!(matches!(
+            fallback.pss_bytes,
+            Measurement::Unavailable {
+                reason: UnavailableReason::Unsupported,
+                ..
+            }
+        ));
+        assert_eq!(bytes(&fallback.swap_bytes), Some(4 * 1024));
     }
 
     #[test]

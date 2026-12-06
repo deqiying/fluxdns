@@ -460,9 +460,8 @@ fn classify_canonical_error(error: &CanonicalMessageError) -> TransportFailureCl
         CanonicalMessageError::UnexpectedMessageType { .. }
         | CanonicalMessageError::UnsupportedOpCode(_)
         | CanonicalMessageError::QuestionCount(_)
-        | CanonicalMessageError::UnsupportedEdnsVersion(_) => {
-            TransportFailureClass::ProtocolViolation
-        }
+        | CanonicalMessageError::UnsupportedEdnsVersion(_)
+        | CanonicalMessageError::InvalidWire => TransportFailureClass::ProtocolViolation,
     }
 }
 
@@ -478,6 +477,7 @@ fn canonical_error_context(error: &CanonicalMessageError) -> &'static str {
         CanonicalMessageError::UnsupportedEdnsVersion(_) => {
             "DoH response used an unsupported EDNS version"
         }
+        CanonicalMessageError::InvalidWire => "DoH response DNS wire was invalid",
     }
 }
 

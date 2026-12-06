@@ -303,6 +303,28 @@ impl CanonicalResponse {
         })
     }
 
+    /// 从已通过协议校验、ID 为 0 且 question 已规范化的缓存 DNS wire 字节重建应答。
+    pub fn from_canonical_wire(wire: &[u8]) -> Result<Self, CanonicalMessageError> {
+        let mut message =
+            Message::from_vec(wire).map_err(|_| CanonicalMessageError::InvalidWire)?;
+        validate_common(&message, MessageType::Response)?;
+        if message.metadata.id != 0 {
+            return Err(CanonicalMessageError::MessageIdMismatch {
+                expected: 0,
+                actual: message.metadata.id,
+            });
+        }
+        let actual_question = CanonicalQuestion::from_query(&message.queries[0]);
+        message.queries[0] = actual_question.to_query();
+        let class = classify_response(&message);
+        let ttl = extract_ttl_metadata(&message, class);
+        Ok(Self {
+            message,
+            class,
+            ttl,
+        })
+    }
+
     pub fn as_message(&self) -> &Message {
         &self.message
     }
@@ -467,6 +489,8 @@ pub enum CanonicalMessageError {
     MessageIdMismatch { expected: u16, actual: u16 },
     #[error("DNS response question does not match the expected query")]
     QuestionMismatch,
+    #[error("cached DNS response wire payload could not be decoded")]
+    InvalidWire,
 }
 
 fn validate_common(

@@ -43,6 +43,7 @@ pub use outcome::{
     assess, deduplicate_connector_order, should_enter_fallback,
 };
 pub use registry::{RegistryError, UpstreamRegistry};
+pub(crate) use reqwest_http::active_doh_client_count;
 pub use reqwest_http::{ReqwestDohHttpTransport, ReqwestDohHttpTransportBuildError};
 pub use socks5::{
     Socks5Address, Socks5AuthMethod, Socks5ConnectResponse, Socks5Credentials,

@@ -25,8 +25,9 @@ pub struct PreparedRuntime {
     pub(crate) snapshot: Arc<RuntimeSnapshot>,
     pub(crate) bind_plan: Arc<BindPlan>,
     resource_fetcher: Option<Arc<dyn ResourceFetcher>>,
-    resource_snapshots: BTreeMap<ConfigId, ResourceSnapshot<RuleIndex>>,
-    host_resource_snapshots: BTreeMap<ConfigId, ResourceSnapshot<HostsIndex>>,
+    /// 持有最近已发布规则快照；自动刷新后会同步替换，避免启动初始索引在内存中长期滞留。
+    resource_snapshots: std::sync::RwLock<BTreeMap<ConfigId, ResourceSnapshot<RuleIndex>>>,
+    host_resource_snapshots: std::sync::RwLock<BTreeMap<ConfigId, ResourceSnapshot<HostsIndex>>>,
     resource_workers: BTreeMap<ConfigId, PreparedResourceWorker>,
     #[cfg(test)]
     policy_published_gate: Option<(ConfigId, Arc<crate::ports::testing::TestGate>)>,
@@ -126,8 +127,8 @@ impl PreparedRuntime {
             snapshot,
             bind_plan: Arc::new(bind_plan),
             resource_fetcher: None,
-            resource_snapshots: BTreeMap::new(),
-            host_resource_snapshots: BTreeMap::new(),
+            resource_snapshots: std::sync::RwLock::new(BTreeMap::new()),
+            host_resource_snapshots: std::sync::RwLock::new(BTreeMap::new()),
             resource_workers: BTreeMap::new(),
             #[cfg(test)]
             policy_published_gate: None,
@@ -161,8 +162,8 @@ impl PreparedRuntime {
             snapshot,
             bind_plan: Arc::new(bind_plan),
             resource_fetcher: Some(Arc::new(resource_fetcher)),
-            resource_snapshots: BTreeMap::new(),
-            host_resource_snapshots: BTreeMap::new(),
+            resource_snapshots: std::sync::RwLock::new(BTreeMap::new()),
+            host_resource_snapshots: std::sync::RwLock::new(BTreeMap::new()),
             resource_workers: BTreeMap::new(),
             #[cfg(test)]
             policy_published_gate: None,
@@ -243,8 +244,8 @@ impl PreparedRuntime {
             snapshot,
             bind_plan: Arc::new(bind_plan),
             resource_fetcher: Some(resource_fetcher),
-            resource_snapshots: rule_snapshots,
-            host_resource_snapshots: host_snapshots,
+            resource_snapshots: std::sync::RwLock::new(rule_snapshots),
+            host_resource_snapshots: std::sync::RwLock::new(host_snapshots),
             resource_workers,
             #[cfg(test)]
             policy_published_gate: None,
@@ -263,8 +264,11 @@ impl PreparedRuntime {
         self.resource_fetcher.as_ref().map(Arc::clone)
     }
 
-    pub fn resource_snapshots(&self) -> &BTreeMap<ConfigId, ResourceSnapshot<RuleIndex>> {
-        &self.resource_snapshots
+    pub fn resource_snapshots(&self) -> BTreeMap<ConfigId, ResourceSnapshot<RuleIndex>> {
+        self.resource_snapshots
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
     }
 
     /// 仅捕获 initial 与 worker 当前 Arc；worker 内部短锁只用于获取快照。
@@ -272,12 +276,18 @@ impl PreparedRuntime {
     pub(crate) fn rule_memory_roots(&self) -> Vec<crate::resource::RuleMemoryRoot> {
         use crate::resource::{RuleMemoryHolder, RuleMemoryRoot};
         let mut roots = Vec::new();
-        for (resource, snapshot) in &self.resource_snapshots {
-            roots.push(RuleMemoryRoot {
-                resource: resource.as_str().to_owned(),
-                holder: RuleMemoryHolder::Initial,
-                index: snapshot.compiled_arc(),
-            });
+        {
+            let snapshots = self
+                .resource_snapshots
+                .read()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            for (resource, snapshot) in &*snapshots {
+                roots.push(RuleMemoryRoot {
+                    resource: resource.as_str().to_owned(),
+                    holder: RuleMemoryHolder::Initial,
+                    index: snapshot.compiled_arc(),
+                });
+            }
         }
         for (resource, worker) in &self.resource_workers {
             if let Some(snapshot) = worker.current_rule_snapshot() {
@@ -291,8 +301,11 @@ impl PreparedRuntime {
         roots
     }
 
-    pub fn host_resource_snapshots(&self) -> &BTreeMap<ConfigId, ResourceSnapshot<HostsIndex>> {
-        &self.host_resource_snapshots
+    pub fn host_resource_snapshots(&self) -> BTreeMap<ConfigId, ResourceSnapshot<HostsIndex>> {
+        self.host_resource_snapshots
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
     }
 
     /// 合并旧 Runtime 中仍与当前配置完全一致的已发布资源和 worker 状态。
@@ -303,6 +316,14 @@ impl PreparedRuntime {
     pub(crate) fn merge_state_from(&mut self, incoming: &Self) {
         let candidate_config = self.snapshot.config();
         let incoming_config = incoming.snapshot.config();
+        let mut host_snapshots = self
+            .host_resource_snapshots
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut rule_snapshots = self
+            .resource_snapshots
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
 
         for (resource_id, incoming_worker) in &incoming.resource_workers {
             if !same_host_resource(candidate_config, incoming_config, resource_id) {
@@ -311,13 +332,11 @@ impl PreparedRuntime {
             let Some(snapshot) = incoming_worker.current_hosts_snapshot() else {
                 continue;
             };
-            let should_merge = self
-                .host_resource_snapshots
+            let should_merge = host_snapshots
                 .get(resource_id)
                 .is_none_or(|current| snapshot.version() > current.version());
             if should_merge {
-                self.host_resource_snapshots
-                    .insert(resource_id.clone(), snapshot.clone());
+                host_snapshots.insert(resource_id.clone(), snapshot.clone());
                 if let Some(policy) = self.snapshot.policy_core()
                     && let Err(error) = policy.publish_hosts_resource(snapshot)
                 {
@@ -336,13 +355,11 @@ impl PreparedRuntime {
             let Some(snapshot) = incoming_worker.current_rule_snapshot() else {
                 continue;
             };
-            let should_merge = self
-                .resource_snapshots
+            let should_merge = rule_snapshots
                 .get(resource_id)
                 .is_none_or(|current| snapshot.version() > current.version());
             if should_merge {
-                self.resource_snapshots
-                    .insert(resource_id.clone(), snapshot.clone());
+                rule_snapshots.insert(resource_id.clone(), snapshot.clone());
                 if let Some(policy) = self.snapshot.policy_core()
                     && let Err(error) = policy.publish_rule_set_resource(snapshot)
                 {
@@ -354,19 +371,21 @@ impl PreparedRuntime {
             }
         }
 
-        for (resource_id, snapshot) in &incoming.host_resource_snapshots {
+        let incoming_hosts = incoming
+            .host_resource_snapshots
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        for (resource_id, snapshot) in &*incoming_hosts {
             if !same_host_resource(candidate_config, incoming_config, resource_id) {
                 continue;
             }
-            let should_merge = self
-                .host_resource_snapshots
+            let should_merge = host_snapshots
                 .get(resource_id)
                 .is_none_or(|current| snapshot.version() > current.version());
             if !should_merge {
                 continue;
             }
-            self.host_resource_snapshots
-                .insert(resource_id.clone(), snapshot.clone());
+            host_snapshots.insert(resource_id.clone(), snapshot.clone());
             if let Some(policy) = self.snapshot.policy_core()
                 && let Err(error) = policy.publish_hosts_resource(snapshot.clone())
             {
@@ -379,20 +398,23 @@ impl PreparedRuntime {
                 );
             }
         }
+        drop(incoming_hosts);
 
-        for (resource_id, snapshot) in &incoming.resource_snapshots {
+        let incoming_rules = incoming
+            .resource_snapshots
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        for (resource_id, snapshot) in &*incoming_rules {
             if !same_rule_set(candidate_config, incoming_config, resource_id) {
                 continue;
             }
-            let should_merge = self
-                .resource_snapshots
+            let should_merge = rule_snapshots
                 .get(resource_id)
                 .is_none_or(|current| snapshot.version() > current.version());
             if !should_merge {
                 continue;
             }
-            self.resource_snapshots
-                .insert(resource_id.clone(), snapshot.clone());
+            rule_snapshots.insert(resource_id.clone(), snapshot.clone());
             if let Some(policy) = self.snapshot.policy_core()
                 && let Err(error) = policy.publish_rule_set_resource(snapshot.clone())
             {
@@ -405,6 +427,9 @@ impl PreparedRuntime {
                 );
             }
         }
+        drop(incoming_rules);
+        drop(rule_snapshots);
+        drop(host_snapshots);
 
         self.snapshot
             .merge_resource_metadata_from(&incoming.snapshot, |resource_id| {
@@ -542,6 +567,34 @@ impl PreparedRuntime {
             resource: resource.as_str().to_owned(),
             reason: format!("{error:?}"),
         })?;
+        // 同步替换为最新快照，使启动时的旧索引强引用立即归零释放，再通知 glibc 归还空余页。
+        match &refreshed {
+            RefreshedResourceSnapshot::Hosts(snapshot) => {
+                let mut guard = self
+                    .host_resource_snapshots
+                    .write()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                if guard
+                    .get(resource)
+                    .is_none_or(|current| snapshot.version() >= current.version())
+                {
+                    guard.insert(resource.clone(), snapshot.clone());
+                }
+            }
+            RefreshedResourceSnapshot::RuleSet(snapshot) => {
+                let mut guard = self
+                    .resource_snapshots
+                    .write()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                if guard
+                    .get(resource)
+                    .is_none_or(|current| snapshot.version() >= current.version())
+                {
+                    guard.insert(resource.clone(), snapshot.clone());
+                }
+            }
+        }
+        crate::management::allocator::trim_allocator();
         Ok(refreshed)
     }
 
@@ -591,8 +644,16 @@ impl PreparedRuntime {
             normalized_hash: self.snapshot.config().normalized_hash.clone(),
             has_policy_core: self.snapshot.policy_core().is_some(),
             has_resource_fetcher: self.resource_fetcher.is_some(),
-            resource_snapshot_count: self.resource_snapshots.len()
-                + self.host_resource_snapshots.len(),
+            resource_snapshot_count: self
+                .resource_snapshots
+                .read()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .len()
+                + self
+                    .host_resource_snapshots
+                    .read()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .len(),
             resource_worker_count: self.resource_workers.len(),
         }
     }
@@ -607,7 +668,16 @@ impl fmt::Debug for PreparedRuntime {
             .field("has_resource_fetcher", &self.resource_fetcher.is_some())
             .field(
                 "resource_snapshot_count",
-                &(self.resource_snapshots.len() + self.host_resource_snapshots.len()),
+                &(self
+                    .resource_snapshots
+                    .read()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .len()
+                    + self
+                        .host_resource_snapshots
+                        .read()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .len()),
             )
             .field("resource_worker_count", &self.resource_workers.len())
             .finish()
@@ -1625,7 +1695,10 @@ clients: []
 
         candidate.merge_state_from(&active);
         let resource = ConfigId::new("local-hosts").unwrap();
-        let merged = candidate.host_resource_snapshots().get(&resource).unwrap();
+        let merged = candidate
+            .host_resource_snapshots()
+            .remove(&resource)
+            .unwrap();
         assert_eq!(merged.epoch(), 2);
         assert!(
             merged
@@ -2064,5 +2137,64 @@ clients: []
         );
         assert_eq!(options.rule_limits, limits);
         assert_eq!(options.max_bytes, limits.max_input_bytes);
+    }
+
+    #[tokio::test]
+    async fn refresh_resource_releases_initial_rule_snapshot_from_memory_roots() {
+        let root = std::env::temp_dir().join(format!(
+            "fluxdns-rule-release-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos(),
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        let path = root.join("local.rules");
+        std::fs::write(&path, "DOMAIN,old.example\n").unwrap();
+
+        let mut cfg = Arc::try_unwrap(config()).unwrap();
+        let rule_id = ConfigId::new("local-rules").unwrap();
+        cfg.rule_sets = vec![crate::config::resolve::ResolvedRuleSet::File {
+            id: rule_id.clone(),
+            format: crate::config::model::RuleSetFormat::Clash,
+            path: path.clone(),
+            auto_update: true,
+            update_interval: Some(Duration::from_secs(1)),
+            selectors: Default::default(),
+        }];
+
+        let prepared = PreparedRuntime::prepare_with_policy_core_and_remote_resources(
+            Arc::new(cfg),
+            RuntimeRevision(1),
+            Deadline::new(Instant::now() + Duration::from_secs(5)),
+            Cancellation::new(),
+        )
+        .await
+        .unwrap();
+
+        std::fs::write(&path, "DOMAIN,new.example\nDOMAIN,extra.example\n").unwrap();
+        prepared
+            .refresh_resource(
+                &rule_id,
+                u64::MAX,
+                Deadline::new(Instant::now() + Duration::from_secs(5)),
+                Cancellation::new(),
+            )
+            .await
+            .unwrap();
+
+        let roots = prepared.rule_memory_roots();
+        let unique_ptrs: std::collections::HashSet<usize> = roots
+            .iter()
+            .map(|root| Arc::as_ptr(&root.index) as usize)
+            .collect();
+        // 刷新成功后，initial 与 worker 应指向同一份新索引，不再双份保留旧 RuleIndex。
+        assert_eq!(unique_ptrs.len(), 1);
+        assert_eq!(
+            prepared.resource_snapshots().get(&rule_id).unwrap().epoch(),
+            2
+        );
+        let _ = std::fs::remove_dir_all(root);
     }
 }

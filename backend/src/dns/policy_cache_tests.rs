@@ -398,7 +398,7 @@ async fn force_stale(
     let record = cache_record(core, key).await;
     let now = Instant::now();
     let stale = Arc::new(crate::ports::cache::CacheEntry {
-        response: Arc::clone(&record.entry.response),
+        response: record.entry.response.clone(),
         upstream: record.entry.upstream.clone(),
         inserted_at: now - Duration::from_secs(31),
         expires_at: now - Duration::from_millis(1),
@@ -440,7 +440,7 @@ async fn force_expired(
     let record = cache_record(core, key).await;
     let now = Instant::now();
     let expired = Arc::new(crate::ports::cache::CacheEntry {
-        response: Arc::clone(&record.entry.response),
+        response: record.entry.response.clone(),
         upstream: record.entry.upstream.clone(),
         inserted_at: now - Duration::from_secs(31),
         expires_at: now - Duration::from_millis(1),
@@ -1235,7 +1235,7 @@ async fn age_entry(
     let record = cache_record(core, key).await;
     let now = Instant::now();
     let aged = Arc::new(crate::ports::cache::CacheEntry {
-        response: Arc::clone(&record.entry.response),
+        response: record.entry.response.clone(),
         upstream: record.entry.upstream.clone(),
         inserted_at: now - expired_for - Duration::from_secs(10),
         expires_at: now - expired_for,
@@ -1367,7 +1367,7 @@ async fn short_responses_hit_age_stale_and_expire_without_changing_rcode() {
                     );
                     let now = Instant::now();
                     let aged = crate::ports::cache::CacheEntry {
-                        response: Arc::clone(&record.entry.response),
+                        response: record.entry.response.clone(),
                         upstream: record.entry.upstream.clone(),
                         inserted_at: now - Duration::from_secs(4),
                         expires_at: now + Duration::from_secs(6),

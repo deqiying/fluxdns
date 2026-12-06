@@ -6,8 +6,8 @@
 
 use std::collections::{HashMap, VecDeque};
 use std::net::{IpAddr, SocketAddr};
-use std::sync::Arc;
-use std::sync::Mutex;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 use reqwest::header::{ACCEPT, CONTENT_TYPE};
@@ -270,8 +270,29 @@ impl ClientPoolKey {
     }
 }
 
+static ACTIVE_REQWEST_CLIENTS: AtomicUsize = AtomicUsize::new(0);
+
+/// 内存分析只读当前进程内 DoH `ClientPool` 持有的活跃 `reqwest::Client` 数量。
+pub(crate) fn active_doh_client_count() -> u64 {
+    ACTIVE_REQWEST_CLIENTS.load(Ordering::Relaxed) as u64
+}
+
 struct ClientPool {
     state: Mutex<ClientPoolState>,
+}
+
+impl Drop for ClientPool {
+    fn drop(&mut self) {
+        let removed = self
+            .state
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .clients
+            .len();
+        if removed > 0 {
+            ACTIVE_REQWEST_CLIENTS.fetch_sub(removed, Ordering::Relaxed);
+        }
+    }
 }
 
 struct ClientPoolState {
@@ -303,14 +324,19 @@ impl ClientPool {
 
     fn insert(&self, key: ClientPoolKey, client: reqwest::Client) {
         let mut state = self.state.lock().unwrap_or_else(|error| error.into_inner());
-        state.clients.insert(key.clone(), client);
+        let inserted = state.clients.insert(key.clone(), client).is_none();
+        if inserted {
+            ACTIVE_REQWEST_CLIENTS.fetch_add(1, Ordering::Relaxed);
+        }
         state.order.retain(|item| item != &key);
         state.order.push_back(key);
         while state.clients.len() > Self::MAX_CLIENTS {
             let Some(oldest) = state.order.pop_front() else {
                 break;
             };
-            state.clients.remove(&oldest);
+            if state.clients.remove(&oldest).is_some() {
+                ACTIVE_REQWEST_CLIENTS.fetch_sub(1, Ordering::Relaxed);
+            }
         }
     }
 

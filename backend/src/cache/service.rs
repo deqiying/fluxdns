@@ -1112,7 +1112,10 @@ mod tests {
         );
         let now = Instant::now();
         let entry = Arc::new(crate::ports::cache::CacheEntry {
-            response: Arc::new(response(ResponseCode::NXDomain)),
+            response: crate::ports::cache::CachedResponse::from_canonical(&response(
+                ResponseCode::NXDomain,
+            ))
+            .unwrap(),
             upstream:
                 crate::ports::cache::CacheUpstreamProvenance::direct_from_validated_config_id(
                     "test-upstream",
@@ -1145,7 +1148,10 @@ mod tests {
     async fn lookup_reports_expired_entry_when_it_cannot_be_answered() {
         let now = Instant::now();
         let expired = |stale_until: Option<Instant>| crate::ports::cache::CacheEntry {
-            response: Arc::new(response(ResponseCode::NXDomain)),
+            response: crate::ports::cache::CachedResponse::from_canonical(&response(
+                ResponseCode::NXDomain,
+            ))
+            .unwrap(),
             upstream:
                 crate::ports::cache::CacheUpstreamProvenance::direct_from_validated_config_id(
                     "test-upstream",
@@ -1238,7 +1244,10 @@ mod tests {
                 key(),
                 CacheCondition::Absent,
                 Arc::new(crate::ports::cache::CacheEntry {
-                    response: Arc::new(response(ResponseCode::NXDomain)),
+                    response: crate::ports::cache::CachedResponse::from_canonical(&response(
+                        ResponseCode::NXDomain,
+                    ))
+                    .unwrap(),
                     upstream: crate::ports::cache::CacheUpstreamProvenance::direct_from_validated_config_id(
                         "test-upstream",
                     )

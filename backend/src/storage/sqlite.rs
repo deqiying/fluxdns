@@ -140,6 +140,8 @@ impl SqliteStorageBackend {
             .create_if_missing(true)
             .journal_mode(SqliteJournalMode::Wal)
             .synchronous(SqliteSynchronous::Normal)
+            // 将每连接 page cache 上限收紧到 1 MiB，避免多连接 SQLite 在容器内长期占页不释放。
+            .pragma("cache_size", "-1024")
             .busy_timeout(
                 Duration::from_millis(SQLITE_BUSY_TIMEOUT_MS)
                     .min(deadline.remaining(Instant::now())),
@@ -239,6 +241,11 @@ impl SqliteStorageBackend {
 
     pub fn path(&self) -> &Path {
         self.path.as_ref()
+    }
+
+    /// 只读主统计 SQLite 连接池的当前连接数与空闲连接数，不触发建连或 I/O。
+    pub(crate) fn pool_counts(&self) -> (u64, u64) {
+        (u64::from(self.pool.size()), self.pool.num_idle() as u64)
     }
 
     /// 恢复共同水位，并从持久化 replay 下界/ledger 高水位选择新的 batch ID 起点。

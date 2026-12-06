@@ -70,7 +70,8 @@ pub(super) fn encode_query_error_response(bytes: &[u8], error: &WireError) -> Op
             CanonicalMessageError::UnexpectedMessageType { .. }
             | CanonicalMessageError::UnsupportedEdnsVersion(_)
             | CanonicalMessageError::MessageIdMismatch { .. }
-            | CanonicalMessageError::QuestionMismatch,
+            | CanonicalMessageError::QuestionMismatch
+            | CanonicalMessageError::InvalidWire,
         ) => return None,
     };
     let response_flags =

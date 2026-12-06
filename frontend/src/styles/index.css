@@ -887,6 +887,8 @@ select {
 .memory-head-actions { flex-wrap: wrap; }
 .memory-head-actions .ant-btn { font-size: 12px; }
 .memory-status, .memory-badge { display: inline-block; border-radius: 4px; background: #f0f6fd; color: #527caf; padding: 2px 6px; font-size: 10px; font-weight: 400; }
+.memory-badge[data-kind="measured"] { background: #eaf7f1; color: #2b7a57; }
+.memory-badge[data-kind="muted"] { background: #f3f5f8; color: #7e8896; }
 .memory-status[data-state="失败"] { color: #a94442; background: #fff1ef; }
 .memory-status[data-state="部分不可用"], .memory-status[data-state="不支持"] { color: #8d713c; background: #fff8e8; }
 .memory-summary { display: grid; grid-template-columns: minmax(220px, .75fr) minmax(0, 2fr); gap: 28px; padding: 24px; }
@@ -925,7 +927,8 @@ select {
 .memory-module-value { color: #405268; font-weight: 550; }
 .memory-module-delta { color: #8290a2; font-size: 11px; }
 .memory-module-basis p { font-size: 10px; color: #939ba5; margin: 6px 0 0; }
-.memory-counters { display: flex; flex-direction: column; gap: 4px; margin-top: 7px; color: #7a8798; font-size: 11px; }
+.memory-counters { display: grid; grid-template-columns: repeat(auto-fill, minmax(220px, 1fr)); gap: 5px 14px; margin-top: 7px; color: #7a8798; font-size: 11px; }
+.memory-insight-list { display: flex; flex-direction: column; gap: 4px; }
 .memory-counters b { font-weight: 500; }
 .memory-counters small { color: #929daa; font-size: 10px; }
 .memory-rules { margin-top: 9px; font-size: 11px; font-weight: 400; }

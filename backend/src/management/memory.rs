@@ -89,10 +89,18 @@ impl MemoryCollector {
         let runtime = coordinator.load();
         let revision = runtime.revision().0;
         let sources = metrics.memory_sources();
+        let (active_tcp, active_doh) = metrics.stream_session_counts();
+        let threads = metrics.current_threads();
         let (modules, permit, deadline) = self
             .run_work(
                 move |deadline| {
-                    collect_modules(&runtime, sources.as_deref(), events.as_deref(), deadline)
+                    collect_modules(
+                        &runtime,
+                        sources.as_deref(),
+                        events.as_deref(),
+                        (active_tcp, active_doh, threads),
+                        deadline,
+                    )
                 },
                 COLLECTION_TIMEOUT,
             )
@@ -229,6 +237,7 @@ fn collect_modules(
     runtime: &ActiveRuntime,
     sources: Option<&super::memory_sources::MemoryRuntimeSources>,
     events: Option<&EventHub>,
+    runtime_counts: (u64, u64, Option<u64>),
     deadline: Instant,
 ) -> Result<Vec<MemoryModule>, MemoryCollectionFailure> {
     let report = analyze_rule_memory(runtime.rule_memory_roots(), deadline).map_err(|_| {
@@ -278,27 +287,82 @@ fn collect_modules(
         .collect();
     let mut cache = module(MemoryModuleId::DnsCache, MemoryProbeState::NotCollected);
     if let Some(core) = runtime.snapshot().policy_core() {
-        let (entries, weight, budget) = core.cache_snapshot_source().memory_counts();
-        cache.state = MemoryProbeState::Available;
-        cache
-            .counters
-            .push(counter("entries", entries, MemoryCounterKind::Count));
-        cache.counters.push(counter(
-            "weighted_size",
-            weight,
-            MemoryCounterKind::BillingBytes,
-        ));
-        if let Some(budget) = budget {
+        let store = core.cache_snapshot_source();
+        if let Some(details) = store.memory_details(deadline) {
+            cache.state = MemoryProbeState::Available;
+            cache.estimated_bytes = Some(details.estimated_bytes.into());
+            cache.estimate_version = Some("cache-payload-v1".to_owned());
+            cache.counters = vec![
+                counter("entries", details.entries, MemoryCounterKind::Count),
+                counter(
+                    "fresh_entries",
+                    details.fresh_entries,
+                    MemoryCounterKind::Count,
+                ),
+                counter(
+                    "stale_entries",
+                    details.stale_entries,
+                    MemoryCounterKind::Count,
+                ),
+                counter(
+                    "expired_retained_entries",
+                    details.expired_retained_entries,
+                    MemoryCounterKind::Count,
+                ),
+                counter(
+                    "weighted_size",
+                    details.weighted_size,
+                    MemoryCounterKind::BillingBytes,
+                ),
+            ];
+            if let Some(budget) = details.max_weight {
+                cache.counters.push(counter(
+                    "max_weight",
+                    budget,
+                    MemoryCounterKind::BudgetBytes,
+                ));
+            }
+            cache.counters.extend([
+                counter("cache_hits", details.hits, MemoryCounterKind::Count),
+                counter("cache_misses", details.misses, MemoryCounterKind::Count),
+                counter(
+                    "cache_evictions",
+                    details.evictions,
+                    MemoryCounterKind::Count,
+                ),
+                counter(
+                    "covering_index_keys",
+                    details.covering_index_keys,
+                    MemoryCounterKind::Count,
+                ),
+            ]);
+        } else if Instant::now() >= deadline {
+            return Err(MemoryCollectionFailure::Timeout);
+        } else {
+            let (entries, weight, budget) = store.memory_counts();
+            cache.state = MemoryProbeState::Busy;
+            cache
+                .counters
+                .push(counter("entries", entries, MemoryCounterKind::Count));
             cache.counters.push(counter(
-                "max_weight",
-                budget,
-                MemoryCounterKind::BudgetBytes,
+                "weighted_size",
+                weight,
+                MemoryCounterKind::BillingBytes,
             ));
+            if let Some(budget) = budget {
+                cache.counters.push(counter(
+                    "max_weight",
+                    budget,
+                    MemoryCounterKind::BudgetBytes,
+                ));
+            }
         }
     }
     let mut details = module(MemoryModuleId::DetailsWs, MemoryProbeState::NotCollected);
+    let mut ws_connections_count = None;
     if let Some(events) = events {
         if let Some((records, batches, bytes, connections)) = events.memory_counts() {
+            ws_connections_count = Some(connections);
             details.state = MemoryProbeState::Available;
             details.counters = vec![
                 counter("replay_records", records, MemoryCounterKind::Count),
@@ -327,10 +391,68 @@ fn collect_modules(
         },
         |sources| sources.modules(),
     ));
-    modules.push(module(
-        MemoryModuleId::Allocator,
-        MemoryProbeState::NotCollected,
-    ));
+    let mut allocator = module(MemoryModuleId::Allocator, MemoryProbeState::NotCollected);
+    if let Some(stats) = super::allocator::read_allocator_stats() {
+        allocator.state = MemoryProbeState::Available;
+        allocator.estimated_bytes = Some(stats.allocated_bytes.into());
+        allocator.estimate_version = Some("glibc-mallinfo2-v1".to_owned());
+        allocator.counters = vec![
+            counter(
+                "allocator_allocated_bytes",
+                stats.allocated_bytes,
+                MemoryCounterKind::MeasuredBytes,
+            ),
+            counter(
+                "allocator_retained_bytes",
+                stats.free_retained_bytes,
+                MemoryCounterKind::MeasuredBytes,
+            ),
+            counter(
+                "allocator_mmap_bytes",
+                stats.mmap_bytes,
+                MemoryCounterKind::MeasuredBytes,
+            ),
+            counter(
+                "allocator_arena_bytes",
+                stats.arena_bytes,
+                MemoryCounterKind::MeasuredBytes,
+            ),
+            counter(
+                "allocator_trim_count",
+                super::allocator::trim_count(),
+                MemoryCounterKind::Count,
+            ),
+        ];
+    }
+    modules.push(allocator);
+
+    let (active_tcp, active_doh, threads) = runtime_counts;
+    let mut connections = module(MemoryModuleId::Connections, MemoryProbeState::Available);
+    connections.counters = vec![
+        counter("active_tcp_sessions", active_tcp, MemoryCounterKind::Count),
+        counter("active_doh_sessions", active_doh, MemoryCounterKind::Count),
+        counter(
+            "upstream_doh_clients",
+            crate::upstream::active_doh_client_count(),
+            MemoryCounterKind::Count,
+        ),
+    ];
+    if let Some(ws) = ws_connections_count {
+        connections
+            .counters
+            .push(counter("ws_connections", ws, MemoryCounterKind::Count));
+    }
+    if let Some(fds) = super::memory_os::read_open_fds() {
+        connections
+            .counters
+            .push(counter("open_fds", fds, MemoryCounterKind::Count));
+    }
+    if let Some(threads) = threads {
+        connections
+            .counters
+            .push(counter("threads", threads, MemoryCounterKind::Count));
+    }
+    modules.push(connections);
     if Instant::now() >= deadline {
         return Err(MemoryCollectionFailure::Timeout);
     }

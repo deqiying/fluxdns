@@ -56,6 +56,9 @@ struct LedgerEntry {
     receipt: BatchReceipt,
 }
 
+/// 内存中最多保留的最近已提交 batch 幂等账目数，防止 retention 尚未执行时单调增长。
+pub const MAX_RETAINED_COMMITTED_BATCHES: usize = 512;
+
 /// 内存 batch ledger：持久化 writer 可据此实现 at-least-once + 幂等重试。
 pub struct BatchLedger {
     next_batch_id: u64,
@@ -170,6 +173,9 @@ impl BatchLedger {
                 receipt,
             },
         );
+        while self.committed.len() > MAX_RETAINED_COMMITTED_BATCHES {
+            let _ = self.committed.pop_first();
+        }
         Ok(BatchDecision::New)
     }
 
@@ -280,6 +286,25 @@ mod tests {
             BatchDecision::PayloadConflict
         ));
         assert_eq!(ledger.committed_count(), 1);
+    }
+
+    #[test]
+    fn committed_ledger_stays_bounded_without_retention() {
+        let accumulator = StatsAccumulator::new(1).unwrap();
+        let mut ledger = BatchLedger::new();
+        for index in 0..(MAX_RETAINED_COMMITTED_BATCHES + 32) {
+            accumulator.record(20_260_831, vec![]).unwrap();
+            let batch_id = ledger.enqueue(accumulator.swap_epoch()).unwrap();
+            assert_eq!(batch_id, (index + 1) as u64);
+            ledger.commit(batch_id, SystemTime::UNIX_EPOCH).unwrap();
+        }
+        assert_eq!(ledger.committed_count(), MAX_RETAINED_COMMITTED_BATCHES);
+        assert!(ledger.receipt(1).is_none());
+        assert!(
+            ledger
+                .receipt((MAX_RETAINED_COMMITTED_BATCHES + 32) as u64)
+                .is_some()
+        );
     }
 
     #[test]

@@ -147,15 +147,9 @@ fn unavailable(operation: &'static str) -> PortError {
 }
 
 fn weighted_size(key: &CacheKey, record: &CacheRecord) -> u64 {
-    let response_size = record
-        .entry
-        .response
-        .as_message()
-        .to_vec()
-        .map_or(0, |bytes| bytes.len() as u64);
     (key.encoded.len() as u64)
         .saturating_add(64)
-        .saturating_add(response_size)
+        .saturating_add(record.entry.response.wire_len() as u64)
 }
 
 fn refresh_stats(state: &mut MemoryState) {
@@ -654,7 +648,7 @@ mod tests {
         crate::ports::cache::CacheRecord {
             version: CacheVersion(revision),
             entry: Arc::new(crate::ports::cache::CacheEntry {
-                response: Arc::new(response()),
+                response: crate::ports::cache::CachedResponse::from_canonical(&response()).unwrap(),
                 upstream:
                     crate::ports::cache::CacheUpstreamProvenance::direct_from_validated_config_id(
                         "test-upstream",

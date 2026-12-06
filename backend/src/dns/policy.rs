@@ -947,7 +947,9 @@ impl PolicyDnsCore {
                 request.context.meta.completion.ecs_enabled(),
             )
             .await;
-        if let Some(record) = &probe.fresh {
+        if let Some(record) = &probe.fresh
+            && let Some(response) = self.fresh_cache_response(record)
+        {
             request
                 .context
                 .meta
@@ -963,16 +965,17 @@ impl PolicyDnsCore {
                     .cache_match(matched.observation());
             }
             return Some(PolicyUpstreamResult::cache(
-                UpstreamOutcome::Response(self.fresh_cache_response(record)),
+                UpstreamOutcome::Response(response),
                 record,
                 CacheStatus::Fresh,
             ));
         }
         let now = Instant::now();
-        if let Some((record, refresh, answer_ttl)) =
+        if let Some((record, refresh, answer_ttl, mut stale_response)) =
             probe.stale.iter().find_map(|(record, refresh)| {
-                stale_answer_ttl(&plan.cache, &record.entry, now)
-                    .map(|answer_ttl| (record, refresh, answer_ttl))
+                let answer_ttl = stale_answer_ttl(&plan.cache, &record.entry, now)?;
+                let stale_response = record.entry.response.materialize().ok()?;
+                Some((record, refresh, answer_ttl, stale_response))
             })
         {
             request
@@ -989,7 +992,6 @@ impl PolicyDnsCore {
                     .completion
                     .cache_match(matched.observation());
             }
-            let mut stale_response = (*record.entry.response).clone();
             if let Some(short_ttl) = stale_response.short_cache_ttl() {
                 // 短期响应乐观返回同步改写 RR TTL 与 SOA.MINIMUM，且不超过 10s 短寿命。
                 stale_response.rewrite_short_cache_ttl(answer_ttl.min(short_ttl));
@@ -1047,11 +1049,27 @@ impl PolicyDnsCore {
                     .wait_load(waiter, deadline, &request.context.meta.cancellation)
                     .await
                 {
-                    Ok(CacheLoadCompletion::Ready(record)) => Some(PolicyUpstreamResult::cache(
-                        UpstreamOutcome::Response(self.fresh_cache_response(&record)),
-                        &record,
-                        CacheStatus::Fresh,
-                    )),
+                    Ok(CacheLoadCompletion::Ready(record)) => {
+                        if let Some(response) = self.fresh_cache_response(&record) {
+                            Some(PolicyUpstreamResult::cache(
+                                UpstreamOutcome::Response(response),
+                                &record,
+                                CacheStatus::Fresh,
+                            ))
+                        } else {
+                            self.upstreams
+                                .exchange(
+                                    &plan.upstream,
+                                    &query,
+                                    &request.context,
+                                    Some(Arc::clone(&late_sink)),
+                                    member_queries,
+                                    member_policies,
+                                )
+                                .await
+                                .map(|outcome| PolicyUpstreamResult::upstream(outcome, miss_status))
+                        }
+                    }
                     Ok(CacheLoadCompletion::Failed(CacheLoadFailure::Cancelled(reason))) => {
                         Some(PolicyUpstreamResult::upstream_outcome(
                             UpstreamOutcome::Cancelled(reason),
@@ -1273,7 +1291,10 @@ impl PolicyDnsCore {
     }
 
     /// 以当前负缓存上限构造 fresh 命中响应。
-    fn fresh_cache_response(&self, record: &crate::ports::cache::CacheRecord) -> CanonicalResponse {
+    fn fresh_cache_response(
+        &self,
+        record: &crate::ports::cache::CacheRecord,
+    ) -> Option<CanonicalResponse> {
         fresh_cache_response(record, self.negative_ttl_max())
     }
 
@@ -1477,9 +1498,9 @@ fn apply_ttl_override(response: &mut CanonicalResponse, ttl_override: &ResolvedT
 fn fresh_cache_response(
     record: &crate::ports::cache::CacheRecord,
     negative_ttl_max: Option<Duration>,
-) -> CanonicalResponse {
+) -> Option<CanonicalResponse> {
     let now = Instant::now();
-    let mut response = (*record.entry.response).clone();
+    let mut response = record.entry.response.materialize().ok()?;
     if let Some(ttl) = response.short_cache_ttl() {
         response.rewrite_short_cache_ttl(
             record
@@ -1488,7 +1509,7 @@ fn fresh_cache_response(
                 .saturating_duration_since(now)
                 .min(ttl),
         );
-        return response;
+        return Some(response);
     }
     response.age_ttl(now.saturating_duration_since(record.entry.inserted_at));
     if response.is_negative() {
@@ -1496,7 +1517,7 @@ fn fresh_cache_response(
         let cap = negative_ttl_max.map_or(remaining, |max| remaining.min(max));
         response.cap_negative_ttl(cap);
     }
-    response
+    Some(response)
 }
 
 /// 仅在当前 pool 对该响应允许的 optimistic max-age 内返回其 stale answer TTL。
@@ -3223,7 +3244,7 @@ mod tests {
         let max_age_now = Instant::now();
         let entry_with = |resp: &Arc<CanonicalResponse>, quality, class, expired_for: u64| {
             crate::ports::cache::CacheEntry {
-                response: Arc::clone(resp),
+                response: crate::ports::cache::CachedResponse::from_canonical(resp).unwrap(),
                 upstream: cache_upstream_provenance("remote", Some("remote")),
                 inserted_at: max_age_now - Duration::from_secs(expired_for + 10),
                 expires_at: max_age_now - Duration::from_secs(expired_for),
@@ -3302,7 +3323,7 @@ mod tests {
         }
         let now = Instant::now();
         let fresh_entry = Arc::new(crate::ports::cache::CacheEntry {
-            response: Arc::clone(&response),
+            response: crate::ports::cache::CachedResponse::from_canonical(&response).unwrap(),
             upstream: cache_upstream_provenance("remote", Some("remote")),
             inserted_at: now - Duration::from_secs(20),
             expires_at: now + Duration::from_secs(100),
@@ -3336,7 +3357,7 @@ mod tests {
 
         let stale_now = Instant::now();
         let stale_entry = Arc::new(crate::ports::cache::CacheEntry {
-            response,
+            response: crate::ports::cache::CachedResponse::from_canonical(&response).unwrap(),
             upstream: cache_upstream_provenance("remote", Some("remote")),
             inserted_at: stale_now - Duration::from_secs(121),
             expires_at: stale_now - Duration::from_secs(1),
@@ -3410,7 +3431,7 @@ mod tests {
         };
         let now = Instant::now();
         let stale_entry = crate::ports::cache::CacheEntry {
-            response: Arc::clone(&record.entry.response),
+            response: record.entry.response.clone(),
             upstream: record.entry.upstream.clone(),
             inserted_at: now - Duration::from_secs(1),
             expires_at: now - Duration::from_millis(1),
@@ -3511,7 +3532,7 @@ mod tests {
         };
         let now = Instant::now();
         let stale_entry = crate::ports::cache::CacheEntry {
-            response: Arc::clone(&record.entry.response),
+            response: record.entry.response.clone(),
             upstream: record.entry.upstream.clone(),
             inserted_at: now - Duration::from_secs(1),
             expires_at: now - Duration::from_millis(1),
@@ -3734,8 +3755,8 @@ mod tests {
             other => panic!("expected a fresh promoted cache record, got {other:?}"),
         };
         assert_eq!(
-            final_record.entry.response.as_ref(),
-            &expected_positive,
+            final_record.entry.response.materialize().unwrap(),
+            expected_positive,
             "same or lower quality late response must not overwrite the promoted cache entry"
         );
         assert_eq!(
@@ -4103,6 +4124,8 @@ mod tests {
                     record
                         .entry
                         .response
+                        .materialize()
+                        .unwrap()
                         .as_message()
                         .answers
                         .iter()

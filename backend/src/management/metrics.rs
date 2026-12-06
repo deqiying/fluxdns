@@ -2,6 +2,7 @@
 
 use std::collections::HashMap;
 use std::net::IpAddr;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -30,6 +31,7 @@ const RPM_TREND_MINUTES: u64 = 10;
 const ONLINE_WINDOW_SECONDS: u64 = 60;
 const PROCESS_SAMPLE_INTERVAL: Duration = Duration::from_secs(1);
 const PROCESS_SAMPLE_STALE_AFTER: Duration = Duration::from_secs(3);
+const ALLOCATOR_TRIM_INTERVAL: Duration = Duration::from_secs(300);
 /// 主机文本字段的契约上限；超长值截断，避免响应超出 schema 的 maxLength。
 const HOST_TEXT_MAX_CHARS: usize = 128;
 const HOSTNAME_MAX_CHARS: usize = 255;
@@ -113,6 +115,17 @@ impl ProcessSnapshot {
     }
 }
 
+/// 入站流式会话的 RAII 计数守卫；会话退出或取消时自动归还计数。
+pub(crate) struct StreamSessionGuard {
+    counter: Arc<AtomicUsize>,
+}
+
+impl Drop for StreamSessionGuard {
+    fn drop(&mut self) {
+        self.counter.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
 /// 请求热路径和 OS 采样任务共享的唯一指标 owner。
 pub(crate) struct MetricsOwner {
     started_at: SystemTime,
@@ -122,6 +135,8 @@ pub(crate) struct MetricsOwner {
     process: RwLock<ProcessSnapshot>,
     memory_history: Mutex<MemoryHistory>,
     memory_sources: OnceLock<Arc<MemoryRuntimeSources>>,
+    active_tcp_sessions: Arc<AtomicUsize>,
+    active_doh_sessions: Arc<AtomicUsize>,
 }
 
 impl MetricsOwner {
@@ -145,6 +160,40 @@ impl MetricsOwner {
             )),
             memory_history: Mutex::new(MemoryHistory::new(unix_millis(started_at))),
             memory_sources: OnceLock::new(),
+            active_tcp_sessions: Arc::new(AtomicUsize::new(0)),
+            active_doh_sessions: Arc::new(AtomicUsize::new(0)),
+        }
+    }
+
+    pub(crate) fn track_tcp_session(&self) -> StreamSessionGuard {
+        self.active_tcp_sessions.fetch_add(1, Ordering::AcqRel);
+        StreamSessionGuard {
+            counter: Arc::clone(&self.active_tcp_sessions),
+        }
+    }
+
+    pub(crate) fn track_doh_session(&self) -> StreamSessionGuard {
+        self.active_doh_sessions.fetch_add(1, Ordering::AcqRel);
+        StreamSessionGuard {
+            counter: Arc::clone(&self.active_doh_sessions),
+        }
+    }
+
+    pub(super) fn stream_session_counts(&self) -> (u64, u64) {
+        (
+            self.active_tcp_sessions.load(Ordering::Acquire) as u64,
+            self.active_doh_sessions.load(Ordering::Acquire) as u64,
+        )
+    }
+
+    pub(super) fn current_threads(&self) -> Option<u64> {
+        let snapshot = *self
+            .process
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        match snapshot.threads {
+            SampleValue::Available(value) => Some(u64::from(value)),
+            _ => None,
         }
     }
 
@@ -361,6 +410,7 @@ impl MetricsOwner {
         cancellation: Cancellation,
     ) -> Result<(), TaskError> {
         let mut sampler = platform::ProcessSampler::default();
+        let mut last_trim_check = Instant::now();
         loop {
             let at = SystemTime::now();
             let now = Instant::now();
@@ -377,6 +427,12 @@ impl MetricsOwner {
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner)
                     .push(now, memory);
+            }
+            if now.saturating_duration_since(last_trim_check) >= ALLOCATOR_TRIM_INTERVAL {
+                last_trim_check = now;
+                super::allocator::trim_allocator_if_retained_exceeds(
+                    super::allocator::AUTO_TRIM_RETAINED_THRESHOLD_BYTES,
+                );
             }
             tokio::select! {
                 _ = cancellation.cancelled() => return Err(TaskError::Cancelled),
@@ -994,10 +1050,10 @@ mod platform {
             _rss: SampleValue<u64>,
         ) -> crate::management::contract::MemoryOsSample {
             let rollup = crate::management::memory_os::read_rollup();
-            crate::management::memory_os::parse_linux(
+            crate::management::memory_os::parse_linux_with_rollup(
                 at_ms,
                 self.last_status.as_deref(),
-                rollup.as_deref(),
+                rollup,
             )
         }
 

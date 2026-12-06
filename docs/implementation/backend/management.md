@@ -169,7 +169,7 @@ Windows 使用 Bearer 子项当时的内嵌 binary、独立 `_fluxdns/p1-bearer-
 
 [`query.rs`](../../../backend/src/management/query.rs) 注册 `GET /api/v2/system/memory` 与 `POST /api/v2/system/memory/snapshot`。GET 只投影现有 OS 历史和成功模块快照，不遍历规则；POST 通过 [`MemoryCollector`](../../../backend/src/management/memory.rs) 触发显式只读分析。两者使用既有 Bearer/no-store，POST 另校验 Origin/Fetch Metadata；不会进入 ConfigStore mutation，也不改变 runtime revision。字段权威仍为 [OpenAPI](../../../frontend/openapi/management-api-v2.yaml)。
 
-[`MetricsOwner`](../../../backend/src/management/metrics.rs) 保留原每秒 RSS/CPU/线程采样；Linux 复用该轮 `/proc/self/status`，每 30 秒再读取有 64 KiB 上限的 `smaps_rollup`。两份文件非原子，同轮不等于同一时刻。RSS/峰值、匿名/文件/共享、PSS/Private Dirty/Swap 各自独立降级；[`memory_os.rs`](../../../backend/src/management/memory_os.rs) 严格校验 `kB`、重复/缺失字段和溢出，不修正不一致分项。非 Linux 复用既有 RSS，其余分项明确 `unsupported`。历史最多一小时/121 份，超过 75 秒未刷新显示观测缺口，不补造样本。
+[`MetricsOwner`](../../../backend/src/management/metrics.rs) 保留原每秒 RSS/CPU/线程采样；Linux 复用该轮 `/proc/self/status`，每 30 秒再读取有 64 KiB 上限的 `smaps_rollup`。两份文件非原子，同轮不等于同一时刻。RSS/峰值、匿名/文件/共享、PSS/Private Dirty/Swap 各自独立降级；当 `smaps_rollup` 不可用（例如 `NotFound` 返回 `unsupported` 或权限受限）时，`swap_bytes` 回退读取 `/proc/self/status` 中的 `VmSwap`。[`memory_os.rs`](../../../backend/src/management/memory_os.rs) 严格校验 `kB`、重复/缺失字段和溢出，不修正不一致分项；Linux 上另提供 `/proc/self/fd` 打开文件描述符计数。在 Linux glibc 目标下，`MetricsOwner` 后台采样循环每 300 秒检查一次 [`allocator::trim_allocator_if_retained_exceeds`](../../../backend/src/management/allocator.rs)，当 `mallinfo2().fordblks` 超过 4 MiB 时调用 `malloc_trim(0)` 尝试向 OS 归还空闲堆页。非 Linux 复用既有 RSS，其余分项明确 `unsupported`。历史最多一小时/121 份，超过 75 秒未刷新显示观测缺口，不补造样本。
 
 完整分析使用 `spawn_blocking`，单槽拒绝并发排队，遍历与可取消发布锁等待共用 2 秒 deadline。超时后 worker 仍持槽至真正结束，但无发布权限；只有存活的请求在 deadline 内、复核 runtime revision 后才能一次提交。失败保留最近成功结果及安全失败原因，不用部分结果替代成功；仅保留最近两份成功快照。响应在释放槽前固定，避免下一客户端的采集状态污染本次成功回执。
 
@@ -180,9 +180,17 @@ Windows 使用 Bearer 子项当时的内嵌 binary、独立 `_fluxdns/p1-bearer-
 | 模块计数 | [`memory_sources.rs`](../../../backend/src/management/memory_sources.rs)、Moka/EventHub/Stats/Resolution/DetailShard 只读 accessor | `app::run_command` 挂接生产 owner；EventHub 经 handler 传入，避免强引用环 | owner/锁竞争/弱队列探针用例已编写 | 竞争为 busy；禁用或已关闭队列省略，不用容量上限当占用 |
 | 采集安全与契约 | `MemoryCollector`、[`contract/memory.rs`](../../../backend/src/management/contract/memory.rs) | Bearer GET/同源 POST，不走配置操作 | 单槽/取消/超时/发布锁/成功回执、HTTP 与跨端 fixture 用例已编写 | 未完成执行的 Rust 检查不能视为通过；Linux DNS 并行负载验收待做 |
 
-`rule-payload-v1` 只累计已知对象、键、字符串和正则载荷容量；不包含 BTree 内部节点/空槽、allocator 元数据、Arc 控制块或解析工作区。行以稳定 resource/selector 归属并合并持有者；retained 只表示 initial 独占可达，不按 revision 推断副本。DNS 缓存提供真实条目/weight/预算，replay 提供记录/批次/计费字节/连接，统计提供活动/待提交和队列计数，SQLite 仅提供 active leases/lease budget。所有计费/预算均非堆内存；SQLite 和 allocator 字节仍未采集。
+`rule-payload-v1` 只累计已知对象、键、字符串和正则载荷容量；不包含 BTree 内部节点/空槽、allocator 元数据、Arc 控制块或解析工作区。行以稳定 resource/selector 归属并合并持有者；retained 只表示 initial 独占可达，不按 revision 推断副本。
 
-本批不修复既有规则刷新深拷贝、初始快照持有或缓存权重算法，不触发 `run_pending_tasks`、清空、GC、规则重载或内存回收。采集不返回域名正文、凭据或对象地址。
+2026-12-06 增量更新：内存快照扩展为 7 个模块（新增 `connections`）并新增 `MemoryCounterKind::MeasuredBytes` 区分引擎实测字节与计费/预算字节：
+
+- `dns_cache`（`cache-payload-v1`）：在统一 2 秒 deadline 内扫描 Moka 可见条目，返回紧凑 wire 载荷估算字节，以及 `entries`、`fresh_entries`、`stale_entries`、`expired_retained_entries`、`weighted_size`、`max_weight`、`cache_hits`、`cache_misses`、`cache_evictions`、`covering_index_keys`。
+- `sqlite`（`sqlite3-memory-v1`）：经 [`allocator.rs`](../../../backend/src/management/allocator.rs) 调用内嵌 SQLite 的 `sqlite3_memory_used()` / `sqlite3_memory_highwater(0)` 输出实测字节，并附带统计库连接池总数/空闲数、明细活跃租约/预算与复用当日写入连接状态（`cached_detail_writer`）。
+- `allocator`（`glibc-mallinfo2-v1`）：Linux glibc 下通过 `mallinfo2()` 输出活跃堆（`uordblks`）、arena 未归还空闲堆（`fordblks`）、`mmap` 映射（`hblkhd`）、arena 总量（`arena`）与累计 `malloc_trim` 次数；非 Linux glibc 平台保持 `not_collected`。
+- `statistics_queues`：在原有队列与活跃事件计数外增加 `committed_batches`（内存已提交批次台账长度）。
+- `connections`：输出入站活跃 TCP/DoH 会话数（`StreamSessionGuard` RAII 计数）、上游 DoH `reqwest` 客户端池计数、WebSocket 连接数、进程线程数与 Linux 打开文件描述符数（`open_fds`）。
+
+采集仍保持只读语义，不触发 `run_pending_tasks`、清空缓存、规则重载或内存回收；不返回域名正文、凭据或对象地址。Linux `mallinfo2`/`malloc_trim`/`/proc/self/fd` 与容器实机观测尚待 Linux 环境验收，不能以 Windows 测试代替。
 
 2026-11-13 工程验证（Windows，Rust 1.98.0，`ddbc49b` 加工作树）：`cargo fmt --check` 与 `git diff --check` 通过；在线 `cargo check --locked` 多次停在 crates.io 索引更新，离线 check、定向 `cargo test ... memory` 和严格 Clippy 均因缺少 `web-sys` 在依赖解析阶段失败，未进入编译。网络排查发现 Windows 吊销查询离线，单次进程选项调整未解除 Cargo 索引阻塞；未修改锁文件、依赖版本或全局配置。上表 Rust 用例只有源码证据，不是运行通过记录。Linux 实机 proc/API 数值及采集期间 DNS 连续性仍由[活动计划](../../plans/runtime-memory-analysis.md)跟踪；本轮前端证据见[系统页内存分析](../frontend/pages.md#系统页内存分析)。
 

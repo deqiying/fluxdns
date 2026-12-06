@@ -4,9 +4,7 @@ use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::fs;
 use std::future::Future;
 use std::path::{Path, PathBuf};
-#[cfg(test)]
-use std::sync::atomic::AtomicBool;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -85,11 +83,31 @@ pub struct DetailShardStore {
     active: Arc<AtomicUsize>,
     peak_active: Arc<AtomicUsize>,
     state: Mutex<DetailShardState>,
+    /// 后台写入 worker 复用的当日分片连接，避免每 5 秒反复建毁 SqlitePool 与 OS 线程。
+    cached_writer: tokio::sync::Mutex<Option<CachedWriteShard>>,
+    cached_writer_present: Arc<AtomicBool>,
     pub(super) query_state: DetailQueryState,
     #[cfg(test)]
     detail_test_gate: DetailTestGate,
     #[cfg(test)]
     fail_reclaim_delete_once: Arc<AtomicBool>,
+}
+
+/// 由 `DetailShardStore` 受控持有的可复用当日写入连接；在跨天、退役、水位发布或停机时主动关闭。
+struct CachedWriteShard {
+    day_utc: i32,
+    path: PathBuf,
+    pool: SqlitePool,
+    active: Arc<AtomicUsize>,
+    present: Arc<AtomicBool>,
+    _permit: OwnedSemaphorePermit,
+}
+
+impl Drop for CachedWriteShard {
+    fn drop(&mut self) {
+        self.active.fetch_sub(1, Ordering::AcqRel);
+        self.present.store(false, Ordering::Release);
+    }
 }
 
 /// 已校验归属且受 registry 约束的单日 SQLite lease。
@@ -149,6 +167,8 @@ impl DetailShardStore {
             active: Arc::new(AtomicUsize::new(0)),
             peak_active: Arc::new(AtomicUsize::new(0)),
             state: Mutex::new(DetailShardState::default()),
+            cached_writer: tokio::sync::Mutex::new(None),
+            cached_writer_present: Arc::new(AtomicBool::new(false)),
             query_state,
             #[cfg(test)]
             detail_test_gate: Arc::new(Mutex::new(None)),
@@ -163,6 +183,11 @@ impl DetailShardStore {
             self.active.load(Ordering::Acquire) as u64,
             self.max_active as u64,
         )
+    }
+
+    /// 内存探针只读当前是否持有可复用的当日写入分片连接。
+    pub(crate) fn has_cached_writer(&self) -> bool {
+        self.cached_writer_present.load(Ordering::Acquire)
     }
 
     pub fn root(&self) -> &Path {
@@ -222,15 +247,28 @@ impl DetailShardStore {
         let day_lock = self.day_lock(day_utc);
         let day_guard =
             deadline_future(deadline, "detail_shard.day_lease", day_lock.lock_owned()).await?;
-        let permit = deadline_future(
-            deadline,
-            "detail_shard.connection_lease",
-            Arc::clone(&self.permits).acquire_owned(),
-        )
-        .await?
-        .map_err(|_| {
-            PortError::new(PortErrorClass::Unavailable, "detail_shard.connection_lease")
-        })?;
+        let permit = match Arc::clone(&self.permits).try_acquire_owned() {
+            Ok(permit) => permit,
+            Err(tokio::sync::TryAcquireError::NoPermits) => {
+                // 租约预算满时优先回收空闲复用的写入连接，避免单连接配额下读写饥饿或死锁。
+                self.close_cached_writer(deadline).await?;
+                deadline_future(
+                    deadline,
+                    "detail_shard.connection_lease",
+                    Arc::clone(&self.permits).acquire_owned(),
+                )
+                .await?
+                .map_err(|_| {
+                    PortError::new(PortErrorClass::Unavailable, "detail_shard.connection_lease")
+                })?
+            }
+            Err(tokio::sync::TryAcquireError::Closed) => {
+                return Err(PortError::new(
+                    PortErrorClass::Unavailable,
+                    "detail_shard.connection_lease",
+                ));
+            }
+        };
         if !self.day_is_visible(day_utc) {
             return Ok(None);
         }
@@ -271,6 +309,7 @@ impl DetailShardStore {
         }))
     }
 
+    #[cfg(test)]
     pub(crate) async fn write_records(
         &self,
         day_utc: i32,
@@ -331,6 +370,184 @@ impl DetailShardStore {
         }
     }
 
+    /// 供后台 `ShardedResolveDetailWorker` 使用的复用连接写入入口。
+    ///
+    /// 同日连续 flush 复用已校验的单连接 SQLite pool，跨天或异常时立即关闭并重建，
+    /// 避免每 5 秒反复创建/销毁 `SqlitePool` 及底层 OS 线程造成 glibc arena 碎片。
+    pub(crate) async fn write_records_pooled(
+        &self,
+        day_utc: i32,
+        records: &[ResolveDetailRecord],
+        deadline: Deadline,
+    ) -> Result<SqliteResolveDetailFlushSummary, PortError> {
+        if records.is_empty() {
+            return Ok(SqliteResolveDetailFlushSummary::default());
+        }
+        let _retention_guard = deadline_future(
+            deadline,
+            "detail_shard.retention_gate",
+            Arc::clone(&self.retention_gate).read_owned(),
+        )
+        .await?;
+        if !self.day_is_visible(day_utc) {
+            return if self.day_is_retired(day_utc) {
+                Ok(SqliteResolveDetailFlushSummary {
+                    committed: 0,
+                    evicted: 0,
+                    dropped: records.len() as u64,
+                })
+            } else {
+                Err(PortError::new(
+                    PortErrorClass::Unavailable,
+                    "detail_shard.write_lease",
+                ))
+            };
+        }
+        let path = self.shard_path(day_utc)?;
+        let day_lock = self.day_lock(day_utc);
+        let _day_guard =
+            deadline_future(deadline, "detail_shard.day_lease", day_lock.lock_owned()).await?;
+        if !self.day_is_visible(day_utc) {
+            return if self.day_is_retired(day_utc) {
+                Ok(SqliteResolveDetailFlushSummary {
+                    committed: 0,
+                    evicted: 0,
+                    dropped: records.len() as u64,
+                })
+            } else {
+                Err(PortError::new(
+                    PortErrorClass::Unavailable,
+                    "detail_shard.write_lease",
+                ))
+            };
+        }
+        let mut slot = deadline_future(
+            deadline,
+            "detail_shard.writer_cache",
+            self.cached_writer.lock(),
+        )
+        .await?;
+        let reusable = slot.as_ref().is_some_and(|cached| {
+            cached.day_utc == day_utc
+                && cached.path == path
+                && validate_shard_path(&cached.path, &self.root, &self.protected_paths).is_ok()
+                && cached.path.exists()
+        });
+        if !reusable {
+            if let Some(old) = slot.take() {
+                let _ = deadline_future(deadline, "detail_shard.close", old.pool.close()).await;
+            }
+            let permit = deadline_future(
+                deadline,
+                "detail_shard.connection_lease",
+                Arc::clone(&self.permits).acquire_owned(),
+            )
+            .await?
+            .map_err(|_| {
+                PortError::new(PortErrorClass::Unavailable, "detail_shard.connection_lease")
+            })?;
+            prepare_managed_root(&self.root, &self.protected_paths).await?;
+            validate_shard_path(&path, &self.root, &self.protected_paths)?;
+            if path.metadata().is_ok_and(|metadata| metadata.len() > 0) {
+                let preflight = open_shard_pool(&path, false, deadline).await?;
+                let validation = validate_shard_metadata(&preflight, day_utc, deadline).await;
+                preflight.close().await;
+                validation?;
+                validate_shard_path(&path, &self.root, &self.protected_paths)?;
+            }
+            let pool = open_shard_pool(&path, true, deadline).await?;
+            if let Err(error) = initialize_or_validate_shard(&pool, day_utc, deadline).await {
+                pool.close().await;
+                return Err(error);
+            }
+            validate_shard_path(&path, &self.root, &self.protected_paths)?;
+            let active = self.active.fetch_add(1, Ordering::AcqRel) + 1;
+            self.peak_active.fetch_max(active, Ordering::AcqRel);
+            self.cached_writer_present.store(true, Ordering::Release);
+            *slot = Some(CachedWriteShard {
+                day_utc,
+                path,
+                pool,
+                active: Arc::clone(&self.active),
+                present: Arc::clone(&self.cached_writer_present),
+                _permit: permit,
+            });
+        }
+        let pool = slot
+            .as_ref()
+            .expect("cached write shard must be initialized")
+            .pool
+            .clone();
+        #[cfg(test)]
+        self.pause_detail_for_test(DetailSqlTestStage::BeforeSql)
+            .await;
+        let write =
+            deadline_future(deadline, "detail_shard.write", async move {
+                let mut transaction = pool.begin().await.map_err(|_| {
+                    PortError::new(PortErrorClass::Unavailable, "detail_shard.write")
+                })?;
+                let row_ids = apply_resolve_records(&mut transaction, records).await?;
+                #[cfg(test)]
+                self.pause_detail_for_test(DetailSqlTestStage::BeforeCommit)
+                    .await;
+                transaction.commit().await.map_err(|_| {
+                    PortError::new(PortErrorClass::Unavailable, "detail_shard.write")
+                })?;
+                self.query_state.publish_commit(day_utc, records, &row_ids);
+                #[cfg(test)]
+                self.pause_detail_for_test(DetailSqlTestStage::AfterCommit)
+                    .await;
+                Ok(SqliteResolveDetailFlushSummary {
+                    committed: records.len() as u64,
+                    evicted: 0,
+                    dropped: 0,
+                })
+            })
+            .await
+            .and_then(|result| result);
+        if write.is_err()
+            && let Some(broken) = slot.take()
+        {
+            let _ = deadline_future(deadline, "detail_shard.close", broken.pool.close()).await;
+        }
+        write
+    }
+
+    /// 主动关闭并释放复用的当日写入连接；用于停机、水位发布、退役或租约腾让。
+    pub(crate) async fn close_cached_writer(&self, deadline: Deadline) -> Result<(), PortError> {
+        let mut slot = deadline_future(
+            deadline,
+            "detail_shard.writer_cache_close",
+            self.cached_writer.lock(),
+        )
+        .await?;
+        if let Some(cached) = slot.take() {
+            deadline_future(deadline, "detail_shard.close", cached.pool.close()).await?;
+        }
+        Ok(())
+    }
+
+    async fn close_cached_writer_for_day(
+        &self,
+        day_utc: i32,
+        deadline: Deadline,
+    ) -> Result<(), PortError> {
+        let mut slot = deadline_future(
+            deadline,
+            "detail_shard.writer_cache_close",
+            self.cached_writer.lock(),
+        )
+        .await?;
+        if slot
+            .as_ref()
+            .is_some_and(|cached| cached.day_utc == day_utc)
+            && let Some(cached) = slot.take()
+        {
+            deadline_future(deadline, "detail_shard.close", cached.pool.close()).await?;
+        }
+        Ok(())
+    }
+
     /// 发布逻辑退役并取得该日独占锁；物理 checkpoint/delete 由保留协调器执行。
     pub(crate) async fn begin_retirement(
         &self,
@@ -354,6 +571,7 @@ impl DetailShardStore {
             self.day_lock(day_utc).lock_owned(),
         )
         .await?;
+        self.close_cached_writer_for_day(day_utc, deadline).await?;
         Ok(DetailShardRetirementLease {
             day_utc,
             path,
@@ -391,6 +609,7 @@ impl DetailShardStore {
                 "detail_shard.retention_publication",
             ));
         }
+        self.close_cached_writer(deadline).await?;
         Ok(DetailRetentionPublicationLease {
             store: self,
             _guard: guard,
@@ -490,6 +709,7 @@ impl DetailShardStore {
     /// 拒绝新 lease，并等待所有活动连接在同一 deadline 内归还。
     pub async fn shutdown(&self, deadline: Deadline) -> Result<(), PortError> {
         self.state.lock().unwrap().stopping = true;
+        self.close_cached_writer(deadline).await?;
         let permits = deadline_future(
             deadline,
             "detail_shard.shutdown",
@@ -757,7 +977,10 @@ impl ShardedResolveDetailWorker {
             .take_while(|record| record_day(record).is_ok_and(|value| value == day))
             .count();
         let records = self.pending.iter().take(count).cloned().collect::<Vec<_>>();
-        let result = self.store.write_records(day, &records, deadline).await;
+        let result = self
+            .store
+            .write_records_pooled(day, &records, deadline)
+            .await;
         #[cfg(test)]
         if result.is_err() {
             self.failed_flush_observer.notify_one();
@@ -775,10 +998,18 @@ impl ShardedResolveDetailWorker {
     ) -> Result<SqliteResolveDetailFlushSummary, PortError> {
         self.receiver.close();
         let mut total = SqliteResolveDetailFlushSummary::default();
-        while self.pending_len() > 0 {
-            merge_flush(&mut total, self.flush(deadline).await?);
+        let flush_result = async {
+            while self.pending_len() > 0 {
+                merge_flush(&mut total, self.flush(deadline).await?);
+            }
+            Ok::<_, PortError>(())
         }
-        Ok(total)
+        .await;
+        let close_result = self.store.close_cached_writer(deadline).await;
+        match (flush_result, close_result) {
+            (Ok(()), Ok(())) => Ok(total),
+            (Err(error), _) | (Ok(()), Err(error)) => Err(error),
+        }
     }
 
     /// 满批写入失败后暂停接收，仅按周期重试；取消或输入关闭时交回有界积压。
@@ -894,11 +1125,14 @@ async fn open_shard_pool(
             .create_if_missing(true)
             .journal_mode(SqliteJournalMode::Wal)
             .synchronous(SqliteSynchronous::Normal)
+            // 限制每个详情分片连接的 page cache 为 1 MiB。
+            .pragma("cache_size", "-1024")
             .busy_timeout(SQLITE_BUSY_TIMEOUT.min(deadline.remaining(Instant::now())))
     } else {
         SqliteConnectOptions::new()
             .filename(path)
             .read_only(true)
+            .pragma("cache_size", "-1024")
             .busy_timeout(SQLITE_BUSY_TIMEOUT.min(deadline.remaining(Instant::now())))
     };
     deadline_future(
@@ -921,6 +1155,7 @@ async fn open_existing_writable_shard_pool(
         .filename(path)
         .journal_mode(SqliteJournalMode::Wal)
         .synchronous(SqliteSynchronous::Normal)
+        .pragma("cache_size", "-1024")
         .busy_timeout(SQLITE_BUSY_TIMEOUT.min(deadline.remaining(Instant::now())));
     deadline_future(
         deadline,
@@ -1911,5 +2146,37 @@ mod tests {
         ));
         std::fs::remove_dir_all(root).unwrap();
         std::fs::remove_file(protected).unwrap();
+    }
+
+    #[tokio::test]
+    async fn write_records_pooled_reuses_same_day_writer_and_releases_on_retirement() {
+        let root = test_root("pooled-writer");
+        let day = 20_704;
+        let store = Arc::new(DetailShardStore::new(root.clone(), Vec::new(), 2).unwrap());
+        assert!(!store.has_cached_writer());
+
+        let first = store
+            .write_records_pooled(day, &[record(day, 1)], deadline())
+            .await
+            .unwrap();
+        assert_eq!(first.committed, 1);
+        assert!(store.has_cached_writer());
+        assert_eq!(store.active_connections(), 1);
+
+        let second = store
+            .write_records_pooled(day, &[record(day, 2)], deadline())
+            .await
+            .unwrap();
+        assert_eq!(second.committed, 1);
+        assert!(store.has_cached_writer());
+        assert_eq!(store.active_connections(), 1);
+
+        let retired = store.begin_retirement(day, deadline()).await.unwrap();
+        assert!(!store.has_cached_writer());
+        assert_eq!(store.active_connections(), 0);
+        drop(retired);
+
+        store.shutdown(deadline()).await.unwrap();
+        std::fs::remove_dir_all(root).unwrap();
     }
 }

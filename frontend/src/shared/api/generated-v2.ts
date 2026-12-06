@@ -1279,7 +1279,7 @@ export interface components {
             key: string;
             value: components["schemas"]["DecimalU64"];
             /** @enum {string} */
-            kind: "count" | "billing_bytes" | "budget_bytes";
+            kind: "count" | "measured_bytes" | "billing_bytes" | "budget_bytes";
         };
         /** @description 实际持有的唯一索引；共享对象去重，地址仅内部使用。行估算只覆盖已知载荷，非完整堆占用。 */
         MemoryRuleRow: {
@@ -1293,7 +1293,7 @@ export interface components {
         };
         MemoryModule: {
             /** @enum {string} */
-            id: "rules" | "dns_cache" | "details_ws" | "statistics_queues" | "sqlite" | "allocator";
+            id: "rules" | "dns_cache" | "details_ws" | "statistics_queues" | "sqlite" | "allocator" | "connections";
             /** @enum {string} */
             state: "available" | "not_collected" | "busy";
             /** @description 不具备可靠字节估算时为 null；运行时计数仍可用 */

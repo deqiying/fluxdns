@@ -109,7 +109,7 @@ P5 触摸回归发现 Popover 的开闭 key 会替换触发按钮；Escape 关�
 
 ## 系统页内存分析
 
-[`MemoryAnalysisCard`](../../../frontend/src/modules/system/MemoryAnalysisCard.tsx) 位于现有进程指标与摘要卡片之间；保留原页面结构。顶部独立展示 OS RSS/峰值/PSS，只有原始字节分项完整、非负且精确等于 RSS 时绘制构成，读取时差或缺测有原因说明，不归一化凑齐。模块表分开显示已知载荷、运行时计数、weight 计费和预算；规则可展开实际 resource/selector/holders。SQLite/allocator 及未接入可信字节的模块明确未采集，不显示假 0，不与 RSS 合计或计算差额。
+[`MemoryAnalysisCard`](../../../frontend/src/modules/system/MemoryAnalysisCard.tsx) 位于现有进程指标与摘要卡片之间；保留原页面结构。顶部独立展示 OS RSS/峰值/PSS/Private Dirty/Swap，只有原始字节分项完整、非负且精确等于 RSS 时绘制构成，读取时差或缺测有原因说明，不归一化凑齐。2026-12-06 起，模块表覆盖全部 7 个模块（新增 `connections` 连接与运行时句柄），并以独立徽标区分 `实测字节 · 引擎探针`（SQLite `sqlite3-memory-v1` 与 Linux glibc `glibc-mallinfo2-v1`）、`已知载荷 · 非完整内存`（规则 `rule-payload-v1` 与 DNS 缓存 `cache-payload-v1`）、`仅运行时计数` 及 `未接入字节探针`；计数项单独标识 `实测字节`/`计费字节，非内存`/`预算，非实占`/`计数`，并基于当前真实快照输出保留索引、乐观缓存分布、高未归还空闲堆与 Swap 等诊断提示。未接入可信字节的模块仍明确未采集，不显示假 0，不与 RSS 合计或计算差额。
 
 [`memory-hooks`](../../../frontend/src/modules/system/memory-hooks.ts) 以独立 query key 可见页 30 秒读取 GET，手动 POST 不自动重试；发起前取消旧 GET，成功直接更新缓存，避免晚到读取覆盖新快照。采集中防重复点击，退出页面 abort 等待，取消提示不保证服务端停止；失败保留历史成功快照并明确不是本次结果。进程身份与父页面不符时隐藏旧样本，delta 仅在同进程、同 runtime revision、相同估算版本且两次模块均可用时显示。
 

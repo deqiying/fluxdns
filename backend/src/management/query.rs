@@ -707,7 +707,9 @@ pub(crate) mod tests {
                     .unwrap();
             assert_eq!(body["snapshot"]["snapshot_id"], id);
             assert_eq!(body["snapshot"]["runtime_revision"], "7");
-            assert_eq!(body["snapshot"]["modules"].as_array().unwrap().len(), 6);
+            assert_eq!(body["snapshot"]["modules"].as_array().unwrap().len(), 7);
+            assert_eq!(body["snapshot"]["modules"][6]["id"], "connections");
+            #[cfg(not(all(target_os = "linux", target_env = "gnu")))]
             assert!(body["snapshot"]["modules"][5]["estimated_bytes"].is_null());
             if id == "2" {
                 assert_eq!(body["previous_snapshot"]["snapshot_id"], "1");

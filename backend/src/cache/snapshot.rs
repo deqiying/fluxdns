@@ -532,7 +532,7 @@ mod tests {
                 .unwrap();
         let checksum = canonical_checksum(&response).unwrap();
         Arc::new(CacheEntry {
-            response: Arc::new(response),
+            response: crate::ports::cache::CachedResponse::from_canonical(&response).unwrap(),
             upstream: CacheUpstreamProvenance::direct_from_validated_config_id("snapshot").unwrap(),
             inserted_at: Instant::now(),
             expires_at,

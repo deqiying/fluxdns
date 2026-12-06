@@ -1458,7 +1458,7 @@ components:
       properties:
         key: {type: string, maxLength: 64}
         value: {$ref: "#/components/schemas/DecimalU64"}
-        kind: {type: string, enum: [count, billing_bytes, budget_bytes]}
+        kind: {type: string, enum: [count, measured_bytes, billing_bytes, budget_bytes]}
     MemoryRuleRow:
       type: object
       additionalProperties: false
@@ -1476,7 +1476,7 @@ components:
       additionalProperties: false
       required: [id, state, estimated_bytes, estimate_version, counters, rules]
       properties:
-        id: {type: string, enum: [rules, dns_cache, details_ws, statistics_queues, sqlite, allocator]}
+        id: {type: string, enum: [rules, dns_cache, details_ws, statistics_queues, sqlite, allocator, connections]}
         state: {type: string, enum: [available, not_collected, busy]}
         estimated_bytes: {oneOf: [{$ref: "#/components/schemas/DecimalU64"}, {type: "null"}], description: 不具备可靠字节估算时为 null；运行时计数仍可用}
         estimate_version: {type: [string, "null"], maxLength: 64}
@@ -1490,7 +1490,7 @@ components:
         snapshot_id: {$ref: "#/components/schemas/DecimalU64"}
         sampled_at_ms: {$ref: "#/components/schemas/SafeInteger"}
         runtime_revision: {$ref: "#/components/schemas/DecimalU64"}
-        modules: {type: array, maxItems: 6, items: {$ref: "#/components/schemas/MemoryModule"}}
+        modules: {type: array, maxItems: 7, items: {$ref: "#/components/schemas/MemoryModule"}}
     MemoryAnalysis:
       type: object
       additionalProperties: false

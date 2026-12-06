@@ -2609,6 +2609,7 @@ async fn run_tcp_connection(
     metrics: Arc<MetricsOwner>,
     cancellation: Cancellation,
 ) -> Result<(), TaskError> {
+    let _session_guard = metrics.track_tcp_session();
     loop {
         let received = tokio::select! {
             biased;
@@ -2702,6 +2703,7 @@ async fn run_doh_connection(
     metrics: Arc<MetricsOwner>,
     cancellation: Cancellation,
 ) -> Result<(), TaskError> {
+    let _session_guard = metrics.track_doh_session();
     loop {
         let received = tokio::select! {
             biased;

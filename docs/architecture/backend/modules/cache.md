@@ -20,6 +20,8 @@
 >
 > 2026-11-27 局部评审：基线 `7aef52bba0328288741d0e3eddf1dae102f10767` 加工作树，REFUSED/空 Answer 保持 10s fresh 与客户端 TTL 同步，并启用 `optimistic.negative_max_age` 乐观续用、stale TTL 同步改写与 v3 快照 `stale_until` 恢复。
 >
+> 2026-12-06 局部评审：工作树将内存 `CacheEntry` 改为紧凑 DNS wire 字节存储（`CachedResponse`），命中时按需物化 `CanonicalResponse`，快照导出直接复用缓存 wire；不改变 key/TTL/ECS/FDCS 协议语义。
+>
 > 关联实现：[service.rs](../../../../backend/src/cache/service.rs)、[moka.rs](../../../../backend/src/cache/moka.rs)、[snapshot.rs](../../../../backend/src/cache/snapshot.rs)、[snapshot_owner.rs](../../../../backend/src/cache/snapshot_owner.rs)
 >
 > 关联文档：[后端设计](../overview.md) · [配置参考](../../../implementation/configuration.md) · [DNS 管线](../../../implementation/backend/dns-pipeline.md) · [后台服务](../../../implementation/backend/background-services.md)
@@ -52,7 +54,7 @@ target fingerprint 只覆盖所选子树：group 的模式、权重、成员/fal
 
 ## 3. Entry、TTL 与质量
 
-entry 保存 canonical response、inserted/expiry/stale-until、原始 RR TTL、response class、producer revision、quality、checksum/format，以及缓存生产请求的 target/actual upstream provenance。上游 TC 额外受 transport compatibility 限制；producer revision 只用于诊断/CAS，不作为全局失效开关。
+entry 内存侧通过紧凑 `CachedResponse` 保存 canonical DNS wire 字节（`Arc<[u8]>`）及轻量分类/TTL 元数据，命中时按需物化 `CanonicalResponse`，快照编码直接写出已保存 wire，避免在内存中常驻完整的 `hickory_proto::op::Message` AST。其余字段保持 inserted/expiry/stale-until、原始 RR TTL、response class、producer revision、quality、checksum/format，以及缓存生产请求的 target/actual upstream provenance。上游 TC 额外受 transport compatibility 限制；producer revision 只用于诊断/CAS，不作为全局失效开关。
 
 - 正常 NOERROR 按可用 RR TTL 决定生命周期，返回时逐 RR 扣减。
 - REFUSED 与所有通过协议校验、Answer 为空的上游响应固定 10s fresh，不依赖 SOA/原 TTL，也不受 failure TTL、negative TTL 上限或 TTL override 改变。客户端首答的 RR TTL 与 SOA.MINIMUM 同步改为 10s，fresh 命中时使用剩余寿命，stale 命中时取 `min(optimistic.answer_ttl, 10s)`；无 RR 时不伪造记录。origin response 与 checksum 保留原文。

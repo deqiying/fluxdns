@@ -129,7 +129,7 @@ workflow 由 `v*` tag 推送或 `workflow_dispatch`（输入已存在的 tag）�
 
 | 镜像契约 | 行为 |
 | --- | --- |
-| 基础镜像 | `debian:trixie-slim` 加 `ca-certificates` 与 `tzdata`；不含编译工具链、init 进程或 shell 诊断工具 |
+| 基础镜像 | `debian:trixie-slim` 加 `ca-certificates` 与 `tzdata`，并设置 `ENV MALLOC_ARENA_MAX=2` 约束 glibc 多线程 arena 保留上限；不含编译工具链、init 进程或 shell 诊断工具 |
 | 内容 | 只有 `/usr/local/bin/fluxdns` 与运行期依赖；迁移 SQL 与 SPA 已在编译期内嵌，镜像不携带 `backend/migrations` 或 `frontend/dist` |
 | 用户 | 默认 root（uid 0），以便绑定配置中的 53/443；能力与 `no-new-privileges` 由部署层收紧 |
 | 工作目录 | `/etc/fluxdns`，入口为 `fluxdns run --config /etc/fluxdns/config.yaml`；配置里的 `work.path` 必须同为 `/etc/fluxdns`，否则启动会生成第二份配置快照 |

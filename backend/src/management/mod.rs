@@ -1,5 +1,6 @@
 //! 独立于 DoH 数据面的 WebUI Management control plane。
 
+pub(crate) mod allocator;
 mod assets;
 mod auth;
 mod config_api;

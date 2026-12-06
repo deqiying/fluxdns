@@ -868,7 +868,7 @@ mod tests {
         };
         let now = Instant::now();
         let entry = Arc::new(CacheEntry {
-            response: Arc::new(response),
+            response: crate::ports::cache::CachedResponse::from_canonical(&response).unwrap(),
             upstream:
                 crate::ports::cache::CacheUpstreamProvenance::direct_from_validated_config_id(
                     "test-upstream",
@@ -988,7 +988,7 @@ mod tests {
         let record = CacheRecord {
             version: CacheVersion(9),
             entry: Arc::new(CacheEntry {
-                response: Arc::new(response),
+                response: crate::ports::cache::CachedResponse::from_canonical(&response).unwrap(),
                 upstream:
                     crate::ports::cache::CacheUpstreamProvenance::direct_from_validated_config_id(
                         "test-upstream",

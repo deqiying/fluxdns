@@ -3,9 +3,12 @@
 use std::fmt;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
-use crate::dns::{CancelReason, Cancellation, CanonicalResponse, Deadline, RuntimeRevision};
+use crate::dns::{
+    CancelReason, Cancellation, CanonicalMessageError, CanonicalResponse, Deadline, ResponseClass,
+    RuntimeRevision, TtlMetadata,
+};
 
 use super::{PortError, PortFuture};
 
@@ -234,8 +237,87 @@ pub enum CacheResponseClass {
     Other,
 }
 
+/// 紧凑缓存应答编码失败。
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct CachedResponseEncodeError;
+
+/// 以紧凑 DNS wire 字节常驻内存的已校验缓存应答。
+///
+/// 避免为每条缓存记录长期持有完整的 `hickory_proto::op::Message` AST 对象树，
+/// 仅保留紧凑 wire 字节与 O(1) 决策元数据；命中返回客户端时再按需重建 `CanonicalResponse`。
+#[derive(Clone, Eq, PartialEq)]
+pub struct CachedResponse {
+    wire: Arc<[u8]>,
+    class: ResponseClass,
+    ttl: TtlMetadata,
+    short_cache_ttl: Option<Duration>,
+}
+
+impl fmt::Debug for CachedResponse {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("CachedResponse")
+            .field("wire_len", &self.wire.len())
+            .field("class", &self.class)
+            .field("ttl", &self.ttl)
+            .field("short_cache_ttl", &self.short_cache_ttl)
+            .finish()
+    }
+}
+
+impl CachedResponse {
+    /// 将已校验的 `CanonicalResponse` 编码为紧凑缓存形态。
+    pub fn from_canonical(response: &CanonicalResponse) -> Result<Self, CachedResponseEncodeError> {
+        let wire = response
+            .as_message()
+            .to_vec()
+            .map_err(|_| CachedResponseEncodeError)?;
+        Ok(Self::from_canonical_with_wire(response, wire))
+    }
+
+    /// 复用调用方已经编码好的 canonical DNS wire 字节构造紧凑缓存应答，避免重复序列化。
+    pub fn from_canonical_with_wire(response: &CanonicalResponse, wire: Vec<u8>) -> Self {
+        Self {
+            wire: Arc::from(wire),
+            class: response.class(),
+            ttl: response.ttl(),
+            short_cache_ttl: response.short_cache_ttl(),
+        }
+    }
+
+    pub fn wire(&self) -> &[u8] {
+        &self.wire
+    }
+
+    pub fn wire_len(&self) -> usize {
+        self.wire.len()
+    }
+
+    pub const fn class(&self) -> ResponseClass {
+        self.class
+    }
+
+    pub const fn ttl(&self) -> TtlMetadata {
+        self.ttl
+    }
+
+    pub(crate) const fn short_cache_ttl(&self) -> Option<Duration> {
+        self.short_cache_ttl
+    }
+
+    /// 从紧凑 wire 字节重建可改写 TTL 的 `CanonicalResponse`。
+    pub fn materialize(&self) -> Result<CanonicalResponse, CanonicalMessageError> {
+        CanonicalResponse::from_canonical_wire(&self.wire)
+    }
+
+    /// 估算紧凑 wire 载荷在堆上的已知字节占用（含 `Arc<[u8]>` 控制块开销）。
+    pub(crate) fn estimated_heap_bytes(&self) -> u64 {
+        (self.wire.len() as u64).saturating_add(16)
+    }
+}
+
 pub struct CacheEntry {
-    pub response: Arc<CanonicalResponse>,
+    pub response: CachedResponse,
     pub upstream: CacheUpstreamProvenance,
     pub inserted_at: Instant,
     pub expires_at: Instant,
@@ -624,7 +706,7 @@ mod tests {
                 .expect("test response is valid");
 
         CacheEntry {
-            response: Arc::new(response),
+            response: CachedResponse::from_canonical(&response).expect("test response encodes"),
             upstream: CacheUpstreamProvenance::direct_from_validated_config_id("test-upstream")
                 .unwrap(),
             inserted_at: now,

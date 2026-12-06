@@ -122,6 +122,12 @@ impl StatsPersistenceWorker {
         ))
     }
 
+    /// 内存探针只读已提交幂等账目数，不触发 flush；锁忙时返回 `None`。
+    pub(crate) fn try_committed_batch_count(&self) -> Option<u64> {
+        let ledger = self.ledger.try_lock().ok()?;
+        Some(ledger.committed_count() as u64)
+    }
+
     pub fn pending_batch_count(&self) -> usize {
         self.ledger
             .lock()

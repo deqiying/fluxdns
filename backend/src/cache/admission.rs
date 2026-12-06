@@ -6,7 +6,7 @@ use std::time::{Duration, Instant};
 use crate::dns::{CanonicalResponse, ResponseClass, RuntimeRevision};
 use crate::ports::cache::{
     CACHE_ENTRY_FORMAT_VERSION, CacheEntry, CacheQuality, CacheResponseClass,
-    CacheUpstreamProvenance,
+    CacheUpstreamProvenance, CachedResponse,
 };
 
 /// CacheStore 之外的准入参数；配置校验负责保证 failure TTL 为正数。
@@ -73,18 +73,23 @@ pub enum CacheAdmissionOutcome {
     Rejected(CacheAdmissionRejection),
 }
 
+/// 根据已编码的 canonical DNS wire 计算稳定的无密钥校验摘要。
+pub fn wire_checksum(wire: &[u8]) -> u64 {
+    let mut hash = 0xcbf29ce484222325_u64;
+    for &byte in wire {
+        hash ^= u64::from(byte);
+        hash = hash.wrapping_mul(0x100000001b3_u64);
+    }
+    hash
+}
+
 /// 根据 canonical response 计算稳定的无密钥校验摘要。
 pub fn canonical_checksum(response: &CanonicalResponse) -> Result<u64, CacheAdmissionError> {
     let wire = response
         .as_message()
         .to_vec()
         .map_err(|_| CacheAdmissionError::ResponseEncoding)?;
-    let mut hash = 0xcbf29ce484222325_u64;
-    for byte in wire {
-        hash ^= u64::from(byte);
-        hash = hash.wrapping_mul(0x100000001b3_u64);
-    }
-    Ok(hash)
+    Ok(wire_checksum(&wire))
 }
 
 /// 将已验证的 DNS response 转为可写入 CacheStore 的 entry。
@@ -166,10 +171,15 @@ pub fn admit_response(
     let stale_until = stale_window
         .filter(|max_age| !max_age.is_zero())
         .and_then(|max_age| expires_at.checked_add(max_age));
-    let checksum = canonical_checksum(response.as_ref())?;
+    let wire = response
+        .as_message()
+        .to_vec()
+        .map_err(|_| CacheAdmissionError::ResponseEncoding)?;
+    let checksum = wire_checksum(&wire);
+    let cached_response = CachedResponse::from_canonical_with_wire(response.as_ref(), wire);
 
     Ok(CacheAdmissionOutcome::Accepted(Arc::new(CacheEntry {
-        response,
+        response: cached_response,
         upstream,
         inserted_at: now,
         expires_at,
@@ -461,8 +471,9 @@ mod tests {
                     let entry = accepted(policy, response, now);
                     assert_eq!(entry.expires_at, now + Duration::from_secs(10));
                     assert_eq!(entry.stale_until, expected_stale);
-                    assert_eq!(entry.response.as_message().metadata.response_code, code);
-                    assert_eq!(entry.response.as_message().metadata.truncation, truncated);
+                    let materialized = entry.response.materialize().unwrap();
+                    assert_eq!(materialized.as_message().metadata.response_code, code);
+                    assert_eq!(materialized.as_message().metadata.truncation, truncated);
                 }
             }
             let mut refused = positive_response().into_message();

@@ -8,7 +8,7 @@ use hickory_proto::op::{Message, MessageType, OpCode};
 use crate::dns::{CanonicalQuery, CanonicalResponse, DnsMessageId, ResponseClass, RuntimeRevision};
 use crate::ports::cache::{
     CACHE_ENTRY_FORMAT_VERSION, CacheEntry, CacheKey, CacheNamespace, CacheQuality, CacheRecord,
-    CacheResponseClass, CacheUpstreamId, CacheUpstreamProvenance, CacheVersion,
+    CacheResponseClass, CacheUpstreamId, CacheUpstreamProvenance, CacheVersion, CachedResponse,
 };
 
 use super::key::CACHE_KEY_FORMAT_VERSION;
@@ -28,12 +28,7 @@ pub(super) fn encode_record(
     record: &CacheRecord,
     now: Instant,
 ) -> Result<Vec<u8>, CodecError> {
-    let wire = record
-        .entry
-        .response
-        .as_message()
-        .to_vec()
-        .map_err(|_| CodecError::Corrupt)?;
+    let wire = record.entry.response.wire();
     if wire.len() as u32 > MAX_DNS_WIRE_BYTES {
         return Err(CodecError::ResourceExhausted);
     }
@@ -78,7 +73,7 @@ pub(super) fn encode_record(
         }
         None => output.push(0),
     }
-    put_bytes(&mut output, &wire, MAX_DNS_WIRE_BYTES)?;
+    put_bytes(&mut output, wire, MAX_DNS_WIRE_BYTES)?;
     Ok(output)
 }
 
@@ -146,9 +141,12 @@ pub(super) fn decode_record(
     if entry_format == 2 && response.short_cache_ttl().is_some() {
         return Err(CodecError::Incompatible);
     }
+    let canonical_wire = response
+        .as_message()
+        .to_vec()
+        .map_err(|_| CodecError::Corrupt)?;
     if response_class != response_class_from_response(response.class())
-        || checksum
-            != super::admission::canonical_checksum(&response).map_err(|_| CodecError::Corrupt)?
+        || checksum != super::admission::wire_checksum(&canonical_wire)
     {
         return Err(CodecError::Corrupt);
     }
@@ -160,7 +158,7 @@ pub(super) fn decode_record(
         format_version: key_format,
     };
     let entry = CacheEntry {
-        response: Arc::new(response),
+        response: CachedResponse::from_canonical_with_wire(&response, canonical_wire),
         upstream: CacheUpstreamProvenance::new(target_id, used_id),
         inserted_at,
         expires_at,
@@ -444,7 +442,14 @@ mod tests {
             let (restored_key, restored) = decode_record(&payload, now).unwrap();
             assert_eq!(restored_key, key);
             assert_eq!(
-                restored.entry.response.as_message().metadata.response_code,
+                restored
+                    .entry
+                    .response
+                    .materialize()
+                    .unwrap()
+                    .as_message()
+                    .metadata
+                    .response_code,
                 code
             );
             assert_eq!(restored.entry.response_class, record.entry.response_class);

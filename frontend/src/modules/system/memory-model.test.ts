@@ -1,7 +1,17 @@
 import { describe, expect, it } from "vitest";
 import { memoryAnalysisFixture, memoryOsFixture, memorySnapshotFixture } from "@/mocks/memory-fixtures";
 import type { MemoryAnalysis } from "./api";
-import { formatMemoryBytes, memoryTrendSegments, moduleDelta, parseMemoryBytes, rssComposition, type MemoryOsSample } from "./memory-model";
+import {
+  counterKindLabel,
+  formatMemoryBytes,
+  memoryDiagnosticHints,
+  memoryTrendSegments,
+  moduleBasisBadge,
+  moduleDelta,
+  parseMemoryBytes,
+  rssComposition,
+  type MemoryOsSample,
+} from "./memory-model";
 
 const unavailable = { state: "unavailable", reason: "sampling_failed", observed_seconds: null } as const;
 
@@ -83,5 +93,27 @@ describe("memory trend gaps", () => {
     expect(memoryTrendSegments([sample(0), sample(75_000)], "rss_bytes", 75)).toHaveLength(1);
     expect(memoryTrendSegments([sample(0)], "rss_bytes", 75)[0]).toHaveLength(1);
     expect(memoryTrendSegments([], "rss_bytes", 75)).toEqual([]);
+  });
+});
+
+describe("memory module basis and diagnostics", () => {
+  it("区分引擎实测字节、已知载荷估算、计数与未接入探针", () => {
+    const sqlite = memorySnapshotFixture.modules.find((item) => item.id === "sqlite")!;
+    const cache = memorySnapshotFixture.modules.find((item) => item.id === "dns_cache")!;
+    const connections = memorySnapshotFixture.modules.find((item) => item.id === "connections")!;
+    expect(moduleBasisBadge(sqlite, 2097152n)).toEqual({ label: "实测字节 · 引擎探针", kind: "measured" });
+    expect(moduleBasisBadge(cache, 327680n)).toEqual({ label: "已知载荷 · 非完整内存", kind: "estimated" });
+    expect(moduleBasisBadge(connections, null)).toEqual({ label: "仅运行时计数", kind: "count" });
+    expect(counterKindLabel("measured_bytes")).toBe("实测字节");
+  });
+
+  it("仅依据真实快照生成诊断提示，包含保留索引、乐观缓存与高未归还空闲堆", () => {
+    const snapshot = structuredClone(memorySnapshotFixture);
+    const allocator = snapshot.modules.find((item) => item.id === "allocator")!;
+    allocator.counters.find((item) => item.key === "allocator_retained_bytes")!.value = String(10 * 1_048_576);
+    const hints = memoryDiagnosticHints({ ...memoryAnalysisFixture, snapshot });
+    expect(hints.some((line) => line.includes("分配器未归还空闲堆 10.0 MiB"))).toBe(true);
+    expect(hints.some((line) => line.includes("1 个保留旧索引"))).toBe(true);
+    expect(hints.some((line) => line.includes("乐观可用 390"))).toBe(true);
   });
 });

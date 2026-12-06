@@ -114,8 +114,7 @@ impl StorageServiceError {
 /// 由已解析配置创建的业务存储运行时；持有数据面 sink 和 writer 生命周期。
 pub struct StorageRuntime {
     service: StorageService,
-    #[cfg(test)]
-    backend_for_test: Arc<SqliteStorageBackend>,
+    sqlite_backend: Arc<SqliteStorageBackend>,
     detail_store: Arc<DetailShardStore>,
     retention: Arc<RetentionCoordinator>,
     retention_cancellation: Option<Cancellation>,
@@ -274,8 +273,7 @@ impl StorageRuntime {
         ));
         let service =
             StorageService::new(backend.clone()).with_stats_worker(Arc::clone(&stats_worker));
-        #[cfg(test)]
-        let backend_for_test = Arc::clone(&backend);
+        let sqlite_backend = Arc::clone(&backend);
         let detail_store = Arc::new(
             DetailShardStore::new(
                 config.database.records_path.clone(),
@@ -329,8 +327,7 @@ impl StorageRuntime {
 
         Ok(Self {
             service,
-            #[cfg(test)]
-            backend_for_test,
+            sqlite_backend,
             detail_store,
             retention,
             retention_cancellation: Some(retention_cancellation),
@@ -364,6 +361,10 @@ impl StorageRuntime {
 
     pub(crate) fn detail_store(&self) -> Arc<DetailShardStore> {
         Arc::clone(&self.detail_store)
+    }
+
+    pub(crate) fn sqlite_backend(&self) -> Arc<SqliteStorageBackend> {
+        Arc::clone(&self.sqlite_backend)
     }
 
     pub(crate) fn resolution_metrics(&self) -> Arc<crate::resolution::ResolutionPipelineMetrics> {
@@ -692,7 +693,7 @@ mod tests {
                 let mut runtime = StorageRuntime::open(config.as_ref(), deadline())
                     .await
                     .unwrap();
-                let backend = runtime.backend_for_test.clone();
+                let backend = runtime.sqlite_backend.clone();
                 let detail_store = runtime.detail_store();
                 let stats = runtime.stats_worker();
                 let writer = runtime.detail_writer().unwrap();

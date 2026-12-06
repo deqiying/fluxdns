@@ -22,6 +22,9 @@ LABEL org.opencontainers.image.title="FluxDNS" \
 # 二进制由工作流编译后暂存到构建上下文的 deploy/ 目录；该目录不进版本库。
 COPY deploy/fluxdns /usr/local/bin/fluxdns
 
+# 限制 glibc ptmalloc2 arena 数量，避免多核容器下多线程分配碎片滞留在堆中不归还内核。
+ENV MALLOC_ARENA_MAX=2
+
 # 工作目录固定为 /etc/fluxdns：它与配置里的 work.path 一致，源配置即
 # <work.path>/config.yaml，因此启动不会生成第二份配置快照。
 RUN install -d -o 0 -g 0 -m 0750 /etc/fluxdns

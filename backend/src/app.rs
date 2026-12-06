@@ -508,6 +508,7 @@ async fn run_command(options: CliOptions) -> Result<(), AppError> {
                     storage.stats_worker(),
                     storage.resolution_metrics(),
                     storage.detail_store(),
+                    Some(storage.sqlite_backend()),
                 ),
             ));
             let configuration_store = management_bootstrap
