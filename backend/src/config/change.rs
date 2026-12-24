@@ -52,12 +52,13 @@ impl ConfigModule {
     }
 }
 
-/// 创建不携带旧名；更新始终由活动快照中的旧 name 定位，没有顶层删除或通用 Patch。
+/// 创建不携带旧名；更新与删除由活动快照中的名称定位，没有通用 Patch。
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
 pub enum ResourceMutation<T> {
     Create { value: T },
     Update { original_name: String, value: T },
+    Delete { name: String },
 }
 
 /// 普通编辑白名单。`client_id` 可选：缺省沿用活动值，显式提供时替换请求身份；
@@ -89,6 +90,9 @@ pub enum ClientMutation {
     Update {
         original_name: String,
         value: ClientEdit,
+    },
+    Delete {
+        name: String,
     },
 }
 
@@ -265,10 +269,11 @@ pub(crate) fn apply_changes(
     let model = source_model(base)?;
     let mut touched = BTreeSet::new();
     let mut renames = Renames::new();
+    let mut deleted: BTreeMap<ConfigModule, BTreeSet<usize>> = BTreeMap::new();
     let mut tree: BTreeMap<ConfigModule, Value> = model.clone();
     for change in changes {
         let module = change.module();
-        let (old_name, value) = match change {
+        let outcome = match change {
             ConfigChange::Listener(change) => resource(change, &base.listener, ListenerDto::name)?,
             ConfigChange::Upstreams(change) => {
                 resource(change, &base.upstreams, UpstreamDto::name)?
@@ -277,7 +282,9 @@ pub(crate) fn apply_changes(
             ConfigChange::Hosts(change) => resource(change, &base.hosts, HostsResourceDto::name)?,
             ConfigChange::Outbound(change) => resource(change, &base.outbound, |item| &item.name)?,
             ConfigChange::RuleSet(change) => resource(change, &base.rule_set, RuleSetDto::name)?,
-            ConfigChange::Clients(ClientMutation::Create { value }) => (None, to_value(value)?),
+            ConfigChange::Clients(ClientMutation::Create { value }) => {
+                ResourceOp::Create(to_value(value)?)
+            }
             ConfigChange::Clients(ClientMutation::Update {
                 original_name,
                 value,
@@ -290,47 +297,94 @@ pub(crate) fn apply_changes(
                 let mut next = to_value(value)?;
                 let client_id = value.client_id.as_ref().unwrap_or(&old.client_id);
                 next["client_id"] = Value::String(client_id.clone());
-                (Some(original_name.as_str()), next)
+                ResourceOp::Update(original_name.as_str(), next)
             }
-            ConfigChange::Dns(value) => (None, to_value(value)?),
-            ConfigChange::Statistics(value) => (None, to_value(value)?),
-            ConfigChange::Logs(value) => (None, to_value(value)?),
+            ConfigChange::Clients(ClientMutation::Delete { name }) => {
+                base.clients
+                    .iter()
+                    .find(|item| item.name == *name)
+                    .ok_or(EditError::NotFound)?;
+                ResourceOp::Delete(name.as_str())
+            }
+            ConfigChange::Dns(value) => ResourceOp::Create(to_value(value)?),
+            ConfigChange::Statistics(value) => ResourceOp::Create(to_value(value)?),
+            ConfigChange::Logs(value) => ResourceOp::Create(to_value(value)?),
         };
         let list = is_list_module(module);
-        let new_name = if list {
-            value["name"]
-                .as_str()
-                .ok_or(EditError::Internal)?
-                .to_owned()
-        } else {
-            String::new()
-        };
-        let key = (module, old_name.unwrap_or(&new_name).to_owned());
-        if !touched.insert(key) {
-            return Err(EditError::DuplicateTarget);
-        }
-        let slot = tree.get_mut(&module).ok_or(EditError::Internal)?;
-        if !list {
-            *slot = value;
-        } else if let Some(old_name) = old_name {
-            // 索引来自 base，不按已经改名的中间结果查找，因此互换名称不会错误命中。
-            let index = model[&module]
-                .as_sequence()
-                .and_then(|items| {
-                    items
-                        .iter()
-                        .position(|item| item["name"].as_str() == Some(old_name))
-                })
-                .ok_or(EditError::NotFound)?;
-            let items = slot.as_sequence_mut().ok_or(EditError::Internal)?;
-            items[index] = value;
-            if old_name != new_name {
-                renames.insert((module, old_name.to_owned()), new_name);
+        match outcome {
+            ResourceOp::Delete(old_name) => {
+                if !list {
+                    return Err(EditError::Internal);
+                }
+                if !touched.insert((module, old_name.to_owned())) {
+                    return Err(EditError::DuplicateTarget);
+                }
+                let index = model[&module]
+                    .as_sequence()
+                    .and_then(|items| {
+                        items
+                            .iter()
+                            .position(|item| item["name"].as_str() == Some(old_name))
+                    })
+                    .ok_or(EditError::NotFound)?;
+                deleted.entry(module).or_default().insert(index);
             }
-        } else {
-            slot.as_sequence_mut()
-                .ok_or(EditError::Internal)?
-                .push(value);
+            ResourceOp::Create(value) => {
+                let new_name = if list {
+                    value["name"]
+                        .as_str()
+                        .ok_or(EditError::Internal)?
+                        .to_owned()
+                } else {
+                    String::new()
+                };
+                if !touched.insert((module, new_name)) {
+                    return Err(EditError::DuplicateTarget);
+                }
+                let slot = tree.get_mut(&module).ok_or(EditError::Internal)?;
+                if !list {
+                    *slot = value;
+                } else {
+                    slot.as_sequence_mut()
+                        .ok_or(EditError::Internal)?
+                        .push(value);
+                }
+            }
+            ResourceOp::Update(old_name, value) => {
+                let new_name = value["name"]
+                    .as_str()
+                    .ok_or(EditError::Internal)?
+                    .to_owned();
+                if !touched.insert((module, old_name.to_owned())) {
+                    return Err(EditError::DuplicateTarget);
+                }
+                // 索引来自 base，不按已经改名的中间结果查找，因此互换名称不会错误命中。
+                let index = model[&module]
+                    .as_sequence()
+                    .and_then(|items| {
+                        items
+                            .iter()
+                            .position(|item| item["name"].as_str() == Some(old_name))
+                    })
+                    .ok_or(EditError::NotFound)?;
+                let slot = tree.get_mut(&module).ok_or(EditError::Internal)?;
+                let items = slot.as_sequence_mut().ok_or(EditError::Internal)?;
+                items[index] = value;
+                if old_name != new_name {
+                    renames.insert((module, old_name.to_owned()), new_name);
+                }
+            }
+        }
+    }
+    // 按 base 原始索引批量移除删除项，避免同批次多项删除或追加时发生下标错位。
+    for (module, indices) in deleted {
+        if let Some(items) = tree.get_mut(&module).and_then(Value::as_sequence_mut) {
+            let mut cursor = 0usize;
+            items.retain(|_| {
+                let keep = !indices.contains(&cursor);
+                cursor += 1;
+                keep
+            });
         }
     }
     // 引用只做一次旧键 -> 新键映射，不递归替换、不触碰内联正文、路径或 SecretRef。
@@ -363,13 +417,19 @@ fn from_tree<T: DeserializeOwned>(tree: &Value, module: ConfigModule) -> Result<
     yaml_serde::from_value(tree[module.key()].clone()).map_err(|_| EditError::Internal)
 }
 
+enum ResourceOp<'a> {
+    Create(Value),
+    Update(&'a str, Value),
+    Delete(&'a str),
+}
+
 fn resource<'a, T: Serialize>(
     change: &'a ResourceMutation<T>,
     original: &[T],
     name: impl Fn(&T) -> &str,
-) -> Result<(Option<&'a str>, Value), EditError> {
+) -> Result<ResourceOp<'a>, EditError> {
     match change {
-        ResourceMutation::Create { value } => Ok((None, to_value(value)?)),
+        ResourceMutation::Create { value } => Ok(ResourceOp::Create(to_value(value)?)),
         ResourceMutation::Update {
             original_name,
             value,
@@ -378,7 +438,14 @@ fn resource<'a, T: Serialize>(
                 .iter()
                 .find(|item| name(item) == original_name)
                 .ok_or(EditError::NotFound)?;
-            Ok((Some(original_name), to_value(value)?))
+            Ok(ResourceOp::Update(original_name, to_value(value)?))
+        }
+        ResourceMutation::Delete { name: target } => {
+            original
+                .iter()
+                .find(|item| name(item) == target)
+                .ok_or(EditError::NotFound)?;
+            Ok(ResourceOp::Delete(target))
         }
     }
 }

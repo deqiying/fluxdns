@@ -253,6 +253,27 @@ impl SessionStore {
         }
     }
 
+    /// 撤销指定用户的全部会话与 WS ticket（用于自助修改密码后失效其他端会话）。
+    pub(crate) fn revoke_user(&self, username: &str) {
+        let mut changed = false;
+        if let Ok(mut data) = self.sessions.lock() {
+            purge_expired(&mut data, Instant::now());
+            let targets: Vec<String> = data
+                .sessions
+                .iter()
+                .filter(|(_, record)| record.username == username)
+                .map(|(token, _)| token.clone())
+                .collect();
+            for token in targets {
+                remove_session(&mut data, &token);
+                changed = true;
+            }
+        }
+        if changed {
+            self.notify_change();
+        }
+    }
+
     /// Bearer 只用于签发短期单次 ticket；浏览器握手不读取业务 Cookie 或 URL query。
     pub(super) fn issue_websocket_ticket(
         &self,

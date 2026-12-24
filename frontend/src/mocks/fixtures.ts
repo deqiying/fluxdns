@@ -82,6 +82,7 @@ export const dnsConfigReadFixture = {
     { path: "dns.cache.memory.max_size_bytes", source: "global", value: 67_108_864 },
   ],
   references: [],
+  inbound_references: [],
   runtime: [{
     module: "dns",
     snapshot: {
@@ -106,6 +107,7 @@ export const statisticsConfigReadFixture = {
     { path: "statistics.retention.grace_days", source: "global", value: 3 },
   ],
   references: [],
+  inbound_references: [],
   runtime: [],
 } satisfies V2Schemas["ConfigRead"];
 
@@ -114,6 +116,7 @@ export const logsConfigReadFixture = {
   values: [{ module: "logs", value: { enable: true, level: "info", path: "./logs/fluxdns.log" } }],
   effective: [],
   references: [],
+  inbound_references: [],
   runtime: [],
 } satisfies V2Schemas["ConfigRead"];
 
@@ -124,7 +127,8 @@ export const outboundConfigReadFixture = {
     { module: "outbound", value: { name: "proxy-backup", type: "socks5", proxy_url: { file: "./secrets/proxy.txt" } } },
   ],
   effective: [],
-  references: [
+  references: [],
+  inbound_references: [
     { from_module: "upstreams", from_name: "secure-dns", path: "proxy", to_name: "proxy-primary" },
     { from_module: "rule_set", from_name: "domains", path: "proxy", to_name: "proxy-primary" },
   ],
@@ -138,7 +142,8 @@ export const hostsConfigReadFixture = {
     { module: "hosts", value: { name: "office", type: "file", format: "json", path: "./rules/office-hosts.json", auto_update: true, update_interval: "300000000000ns" } },
   ],
   effective: [],
-  references: [{ from_module: "strategy", from_name: "default", path: "rules[0].hosts", to_name: "local" }],
+  references: [],
+  inbound_references: [{ from_module: "strategy", from_name: "default", path: "rules[0].hosts", to_name: "local" }],
   runtime: [
     { module: "hosts", name: "local", condition: "ready", last_updated_at_ms: Date.parse("2026-09-08T00:00:00Z"), next_update_at_ms: null, error: null },
     { module: "hosts", name: "office", condition: "stale", last_updated_at_ms: Date.parse("2026-09-07T23:55:00Z"), next_update_at_ms: Date.parse("2026-09-08T00:05:00Z"), error: "APPLY_FAILED" },
@@ -152,7 +157,8 @@ export const ruleSetsConfigReadFixture = {
     { module: "rule_set", value: { name: "custom", type: "const", format: "clash", rule: "+.example.test\n+.example.org" } },
   ],
   effective: [],
-  references: [{ from_module: "strategy", from_name: "default", path: "rules[1].rule_set", to_name: "domains" }],
+  references: [{ from_module: "rule_set", from_name: "domains", path: "proxy", to_name: "proxy-primary" }],
+  inbound_references: [{ from_module: "strategy", from_name: "default", path: "rules[1].rule_set", to_name: "domains" }],
   runtime: [
     { module: "rule_set", name: "domains", condition: "stale", last_updated_at_ms: Date.parse("2026-09-07T00:00:00Z"), next_update_at_ms: Date.parse("2026-09-09T00:00:00Z"), error: "APPLY_FAILED" },
     { module: "rule_set", name: "custom", condition: "ready", last_updated_at_ms: null, next_update_at_ms: null, error: null },
@@ -167,7 +173,8 @@ export const upstreamsConfigReadFixture = {
     { module: "upstreams", value: { name: "default-group", type: "group", upstreams: [{ name: "secure-dns", weight: 2 }, { name: "local", weight: 1 }], upstream_mode: "load-balance", timeout: "5000000000ns", fallbacks: [{ name: "local", weight: 1 }], fallback_upstream_mode: "failover", fallback_timeout: "3000000000ns" } },
   ],
   effective: [],
-  references: [{ from_module: "strategy", from_name: "default", path: "default_upstream", to_name: "default-group" }],
+  references: [],
+  inbound_references: [{ from_module: "strategy", from_name: "default", path: "default_upstream", to_name: "default-group" }],
   runtime: [],
 } satisfies V2Schemas["ConfigRead"];
 
@@ -185,7 +192,8 @@ export const strategiesConfigReadFixture = {
     },
   }],
   effective: [{ path: "strategy.default.cache.enabled", source: "strategy", value: true }],
-  references: [{ from_module: "listener", from_name: "local", path: "strategy", to_name: "default" }],
+  references: [],
+  inbound_references: [{ from_module: "listener", from_name: "local", path: "strategy", to_name: "default" }],
   runtime: [],
 } satisfies V2Schemas["ConfigRead"];
 
@@ -197,6 +205,7 @@ export const listenersConfigReadFixture = {
   ],
   effective: [],
   references: [],
+  inbound_references: [],
   runtime: [
     { module: "listener", name: "local", bindings: [{ endpoint_name: null, address: "127.0.0.1", port: 15353, transport: "udp", accepting: true }] },
     { module: "listener", name: "https", bindings: [{ endpoint_name: "loopback", address: "127.0.0.1", port: 18443, transport: "doh", accepting: true }] },
@@ -211,8 +220,62 @@ export const clientsConfigReadFixture = {
   ],
   effective: [{ path: "clients.desktop.cache.enabled", source: "client", value: true }],
   references: [],
+  inbound_references: [],
   runtime: [],
 } satisfies V2Schemas["ConfigRead"];
+
+export const configSummaryFixture = {
+  state: configStateFixture,
+  modules: [
+    { module: "listener", count: 2, names: ["local", "https"] },
+    { module: "upstreams", count: 3, names: ["local", "secure-dns", "default-group"] },
+    { module: "strategy", count: 1, names: ["default"] },
+    { module: "hosts", count: 2, names: ["local", "office"] },
+    { module: "rule_set", count: 2, names: ["domains", "custom"] },
+    { module: "clients", count: 2, names: ["desktop", "mobile"] },
+    { module: "outbound", count: 2, names: ["proxy-primary", "proxy-backup"] },
+  ],
+  listeners_accepting: 2,
+  listeners_total: 2,
+  resources_ready: 2,
+  resources_total: 4,
+  cache_snapshot: {
+    state: "idle",
+    owner_revision: "owner-1",
+    generation: "3",
+    file_bytes: "32768",
+    last_success_at_ms: Date.parse("2026-09-07T00:00:00Z"),
+    last_error: null,
+  },
+  restart_required: [],
+} satisfies V2Schemas["ConfigSummary"];
+
+export const serviceOverviewFixture = {
+  window: "24h",
+  sampled_at_ms: serviceMetricsSampledAt,
+  available: true,
+  total_queries: "12480",
+  cache_hit_rate: 84.5,
+  sources: {
+    cache_hit: "9100",
+    optimistic_hit: "1445",
+    hosts: "510",
+    upstream: "1390",
+    other: "35",
+  },
+  transports: { udp: "4200", tcp: "380", doh: "7900" },
+  rcodes: [
+    { rcode: "NOERROR", count: "11820" },
+    { rcode: "NXDOMAIN", count: "590" },
+    { rcode: "SERVFAIL", count: "70" },
+  ],
+  upstreams: [
+    { name: "secure-dns", queries: "1120", success_rate: 99.6, avg_duration_ms: 34.2 },
+    { name: "local", queries: "270", success_rate: 100, avg_duration_ms: 0.4 },
+  ],
+  detail_bytes: "805306368",
+  reference_size_bytes: "1073741824",
+} satisfies V2Schemas["ServiceOverview"];
 
 export const systemConfigReadFixture = {
   state: configStateFixture,

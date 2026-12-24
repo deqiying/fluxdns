@@ -4,6 +4,7 @@ import type { SaveRequest } from "@/shared/config/api";
 import {
   hostsConfigReadFixture,
   configStateFixture,
+  configSummaryFixture,
   clientsConfigReadFixture,
   dnsConfigReadFixture,
   logsConfigReadFixture,
@@ -14,6 +15,7 @@ import {
   retentionStatusFixture,
   sessionFixture,
   serviceMetricsFixture,
+  serviceOverviewFixture,
   setupReadyFixture,
   setupRequiredFixture,
   statisticsConfigReadFixture,
@@ -138,6 +140,14 @@ export const handlers = [
     if (authorized(request)) authenticated = false;
     return new HttpResponse(null, { status: 204 });
   }),
+  http.post("/api/v2/auth/change-password", async ({ request }) => {
+    if (!authorized(request)) return unauthorized();
+    const body = (await request.json()) as { current_password?: string; new_password?: string };
+    if (!body.current_password || !body.new_password || body.new_password.length < 12) {
+      return v2Error(400, "INVALID_ARGUMENT", "invalid password");
+    }
+    return HttpResponse.json(authSession());
+  }),
   http.get("/api/v2/system/runtime", readOnlyV2(processMetricsFixture)),
   http.get("/api/v2/system/memory", ({ request }) => authorized(request) ? HttpResponse.json(memoryAnalysis) : unauthorized()),
   http.post("/api/v2/system/memory/snapshot", ({ request }) => {
@@ -151,10 +161,56 @@ export const handlers = [
     return HttpResponse.json(memoryAnalysis);
   }),
   http.get("/api/v2/service/metrics", readOnlyV2(serviceMetricsFixture)),
+  http.get("/api/v2/service/overview", ({ request }) => {
+    if (!authorized(request)) return v2Error(401, "AUTH_REQUIRED", "session required");
+    const window = new URL(request.url).searchParams.get("window") === "1h" ? "1h" : "24h";
+    return HttpResponse.json({ ...serviceOverviewFixture, window });
+  }),
+  http.post("/api/v2/diagnostics/route-simulate", async ({ request }) => {
+    if (!authorized(request)) return v2Error(401, "AUTH_REQUIRED", "session required");
+    const body = (await request.json()) as { qname?: string; qtype?: string; listener?: string; client_ip?: string; client_id?: string };
+    return HttpResponse.json({
+      qname: (body.qname ?? "example.com").toLowerCase(),
+      qtype: (body.qtype ?? "A").toUpperCase(),
+      listener: body.listener ?? "local",
+      client: { source: body.client_id ? "id" : body.client_ip ? "ip" : "none", name: body.client_id || body.client_ip ? "desktop" : null, client_id: body.client_id ?? null },
+      strategy: "default",
+      matched_rule: { kind: "default", ordinal: null, resource: null, matcher: null },
+      target_upstream: "default-group",
+      target_kind: "group",
+      target_members: ["secure-dns", "local"],
+      effective_cache: { enabled: true, optimistic: true },
+      effective_ttl: { enabled: true, min: "30s", max: "1h", source: "strategy" },
+      effective_ecs: { mode: "disabled", custom_ip: null, source: "strategy" },
+      duration_us: 42,
+    });
+  }),
+  http.post("/api/v2/diagnostics/upstream-test", async ({ request }) => {
+    if (!authorized(request)) return v2Error(401, "AUTH_REQUIRED", "session required");
+    const body = (await request.json()) as { upstream_name?: string; qname?: string; qtype?: string };
+    return HttpResponse.json({
+      upstream_name: body.upstream_name ?? "secure-dns",
+      qname: body.qname ?? "example.com",
+      qtype: body.qtype ?? "A",
+      tested_at_ms: Date.now(),
+      items: [
+        { name: body.upstream_name ?? "secure-dns", kind: "doh", status: "ok", rtt_ms: 28, rcode: "NOERROR", answers: [{ name: `${body.qname ?? "example.com"}.`, type: body.qtype ?? "A", ttl_seconds: 300, data: "93.184.216.34" }] },
+      ],
+    });
+  }),
+  http.post("/api/v2/resources/refresh", async ({ request }) => {
+    if (!authorized(request)) return v2Error(401, "AUTH_REQUIRED", "session required");
+    const body = (await request.json()) as { module: "hosts" | "rule_set"; name?: string };
+    return HttpResponse.json({
+      module: body.module,
+      items: [{ name: body.name ?? (body.module === "hosts" ? "office" : "domains"), condition: "ready", refreshed: true, busy: false, duration_ms: 120 }],
+    });
+  }),
   http.post("/api/v2/events/ticket", ({ request }) => authorized(request)
     ? HttpResponse.json({ ticket: "T".repeat(43), expires_at_ms: Date.now() + 30_000 }, { status: 201 })
     : v2Error(401, "AUTH_REQUIRED", "session required")),
   http.get("/api/v2/config/state", readOnlyV2(configStateFixture)),
+  http.get("/api/v2/config/summary", readOnlyV2(configSummaryFixture)),
   http.get("/api/v2/config/system", readOnlyV2(systemConfigReadFixture)),
   http.get("/api/v2/config/modules/:module", ({ request, params }) => {
     if (!authorized(request)) return v2Error(401, "AUTH_REQUIRED", "session required");

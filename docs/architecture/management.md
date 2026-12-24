@@ -17,6 +17,8 @@
 > 2026-11-13 局部评审：系统页只读内存分析、OS 历史与手动模块采集分离，以及超时/取消无晚到发布；其余设计沿历史范围。
 >
 > 2026-11-26 局部评审：配置读写重构——同步保存、reload/persist、摘要版本与磁盘状态、首用户写入；外部差异与组合采用下线。其余设计沿历史范围。
+>
+> 2026-12-24 局部评审：WebUI 交互重构配套 API 增量——配置模块列表项支持通过 `POST /api/v2/config/save` 内 `action: "delete"` 执行安全删除（不新增顶层 HTTP `DELETE`），模块读取补充 `inbound_references` 入站引用反查；新增 `GET /api/v2/config/summary`、`GET /api/v2/service/overview`、`POST /api/v2/diagnostics/route-simulate`、`POST /api/v2/diagnostics/upstream-test`、`POST /api/v2/resources/refresh` 与 `POST /api/v2/auth/change-password`。主动探测与刷新接口沿用 Bearer、Origin/Fetch Metadata 与并发/频控/超时上限，改密沿用写锁与全会话撤销后轮换当前会话语义。
 
 ## 设计结论
 
@@ -46,7 +48,9 @@ v2 配置读写以 `ConfigStore` 的内存文档为唯一权威，模块严格�
 
 配置读取无锁返回当前文档，不读磁盘；文档自带 runtime 代次，与 coordinator 当前代次不一致时仍返回可重试的 `SERVICE_UNAVAILABLE`。写请求只携带变更和两个显式标志（`overwrite_disk`、`confirm_retention_shortening`），不携带版本、operation ID 或验证票据。保存、重新加载、写入磁盘与首用户 setup 共用一把进程内写锁，竞争时立即返回 `OPERATION_BUSY`。
 
-保存同步返回最终结果：磁盘已被修改且未选择覆盖时返回 `CONFIG_FILE_CHANGED`（附 `disk.status`），缩短历史保留范围未确认时返回 `CONFIRMATION_REQUIRED`，变更或布局非法返回 `VALIDATION_FAILED`，prepare 或换代失败返回 `APPLY_FAILED` 且旧 Runtime 不变；成功响应带 `persisted`，`false` 表示已生效但未写入磁盘、重启后丢失，并由全局提示提供写入磁盘。handler 在独立任务中执行保存，HTTP 断开不中断已开始的换代与写盘；换代回执丢失按 runtime 代次判定，不产生“结果未知”。同条目后提交覆盖，其他条目保留，旧名称缺失和新名称冲突明确拒绝。不提供 validate 预览，保留策略 preview 只采样并返回预览，不要求配置版本。旧请求封套与旧路由（apply、validate、operations、files）严格拒绝，前后端必须成套更新。
+保存同步返回最终结果：磁盘已被修改且未选择覆盖时返回 `CONFIG_FILE_CHANGED`（附 `disk.status`），缩短历史保留范围未确认时返回 `CONFIRMATION_REQUIRED`，变更或布局非法返回 `VALIDATION_FAILED`，prepare 或换代失败返回 `APPLY_FAILED` 且旧 Runtime 不变；成功响应带 `persisted`，`false` 表示已生效但未写入磁盘、重启后丢失，并由全局提示提供写入磁盘。列表模块支持通过 `action: "delete"` 删除条目，删除仍经完整 `ConfigV2::validate` 与依赖检查（仍被引用或删除最后一项必需配置会被拒绝），不提供顶层 HTTP `DELETE` 端点。模块读取额外投影 `inbound_references` 供前端在删除前提示影响范围。
+
+新增聚合与诊断端点均受 Bearer 保护（写/触发类额外校验 Origin/Fetch Metadata）：`GET /api/v2/config/summary` 返回各模块计数、名称与数据面摘要；`GET /api/v2/service/overview` 基于只读详情分片汇总 1h/24h 来源分布、缓存命中率与上游平均延迟/成功率；`POST /api/v2/diagnostics/route-simulate` 在内存纯执行完整路由决策树，不发网络请求；`POST /api/v2/diagnostics/upstream-test` 受全局并发上限与单用户频控保护，按真实配置协议与代理向目标上游或上游组发起有界探测；`POST /api/v2/resources/refresh` 主动刷新指定或全部 Hosts/规则集并返回逐项安全诊断；`POST /api/v2/auth/change-password` 校验原密码与新密码强度后原子更新 `webui.users` 中目标用户 Argon2id hash，撤销该用户其余会话并轮换签发当前会话凭据。handler 在独立任务中执行保存，HTTP 断开不中断已开始的换代与写盘；换代回执丢失按 runtime 代次判定，不产生“结果未知”。同条目后提交覆盖，其他条目保留，旧名称缺失和新名称冲突明确拒绝。不提供 validate 预览，保留策略 preview 只采样并返回预览，不要求配置版本。旧请求封套与旧路由（apply、validate、operations、files）严格拒绝，前后端必须成套更新。
 
 ## 生命周期与失败
 

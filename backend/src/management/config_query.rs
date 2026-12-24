@@ -3,10 +3,10 @@
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use super::contract::{
-    CacheSnapshotStatus, ConfigModule, ConfigRead, ConfigState, DecimalU64, DiskState, DiskStatus,
-    EffectiveField, ErrorCode, ListenerBinding, ModuleRuntime, ModuleSource, ResourceCondition,
-    ResourceReference, RestartComponent, Revision, ScalarValue, SnapshotCondition,
-    SystemConfigRead, Transport, ValueOrigin,
+    CacheSnapshotStatus, ConfigModule, ConfigRead, ConfigState, ConfigSummary, DecimalU64,
+    DiskState, DiskStatus, EffectiveField, ErrorCode, ListenerBinding, ModuleRuntime, ModuleSource,
+    ModuleSummary, ResourceCondition, ResourceReference, RestartComponent, Revision, ScalarValue,
+    SnapshotCondition, SystemConfigRead, Transport, ValueOrigin,
 };
 use crate::cache::{CacheSnapshotCondition, CacheSnapshotFailure};
 use crate::config::contract::ConfigV2;
@@ -69,7 +69,123 @@ pub(crate) fn configuration_module(
         values: module_values(source, module),
         effective: effective_values(resolved, module),
         references: module_references(source, module),
+        inbound_references: module_inbound_references(source, module),
         runtime: module_runtime(source, &runtime, coordinator, module)?,
+    })
+}
+
+/// 轻量级全局配置与数据面摘要；无锁读取当前文档与同代 Runtime。
+pub(crate) fn configuration_summary(
+    store: &ConfigStore,
+    coordinator: &RuntimeCoordinator,
+) -> Result<ConfigSummary, ErrorCode> {
+    let document = store.current();
+    let runtime = coordinator.load();
+    if document.runtime_revision != runtime.revision().0 {
+        return Err(ErrorCode::ServiceUnavailable);
+    }
+    let source = &document.config;
+    let modules = vec![
+        ModuleSummary {
+            module: ConfigModule::Listener,
+            count: source.listener.len() as u32,
+            names: source
+                .listener
+                .iter()
+                .map(|item| item.name().to_owned())
+                .collect(),
+        },
+        ModuleSummary {
+            module: ConfigModule::Upstreams,
+            count: source.upstreams.len() as u32,
+            names: source
+                .upstreams
+                .iter()
+                .map(|item| item.name().to_owned())
+                .collect(),
+        },
+        ModuleSummary {
+            module: ConfigModule::Strategy,
+            count: source.strategy.len() as u32,
+            names: source
+                .strategy
+                .iter()
+                .map(|item| item.name.clone())
+                .collect(),
+        },
+        ModuleSummary {
+            module: ConfigModule::Hosts,
+            count: source.hosts.len() as u32,
+            names: source
+                .hosts
+                .iter()
+                .map(|item| item.name().to_owned())
+                .collect(),
+        },
+        ModuleSummary {
+            module: ConfigModule::RuleSet,
+            count: source.rule_set.len() as u32,
+            names: source
+                .rule_set
+                .iter()
+                .map(|item| item.name().to_owned())
+                .collect(),
+        },
+        ModuleSummary {
+            module: ConfigModule::Clients,
+            count: source.clients.len() as u32,
+            names: source
+                .clients
+                .iter()
+                .map(|item| item.name.clone())
+                .collect(),
+        },
+        ModuleSummary {
+            module: ConfigModule::Outbound,
+            count: source.outbound.len() as u32,
+            names: source
+                .outbound
+                .iter()
+                .map(|item| item.name.clone())
+                .collect(),
+        },
+    ];
+    let listener_rt = module_runtime(source, &runtime, coordinator, ConfigModule::Listener)?;
+    let (mut listeners_accepting, mut listeners_total) = (0u32, 0u32);
+    for entry in listener_rt {
+        if let ModuleRuntime::Listener { bindings, .. } = entry {
+            listeners_total += bindings.len() as u32;
+            listeners_accepting += bindings.iter().filter(|b| b.accepting).count() as u32;
+        }
+    }
+    let hosts_rt = module_runtime(source, &runtime, coordinator, ConfigModule::Hosts)?;
+    let rule_rt = module_runtime(source, &runtime, coordinator, ConfigModule::RuleSet)?;
+    let (mut resources_ready, mut resources_total) = (0u32, 0u32);
+    for entry in hosts_rt.into_iter().chain(rule_rt) {
+        let condition = match entry {
+            ModuleRuntime::Hosts { condition, .. } | ModuleRuntime::RuleSet { condition, .. } => {
+                condition
+            }
+            _ => continue,
+        };
+        resources_total += 1;
+        if matches!(condition, ResourceCondition::Ready) {
+            resources_ready += 1;
+        }
+    }
+    Ok(ConfigSummary {
+        state: document_state(store, &document)?,
+        modules,
+        listeners_accepting,
+        listeners_total,
+        resources_ready,
+        resources_total,
+        cache_snapshot: cache_snapshot_status(&runtime, coordinator, source)?,
+        restart_required: document
+            .restart_required
+            .iter()
+            .filter_map(|component| RestartComponent::from_component(component))
+            .collect(),
     })
 }
 
@@ -410,6 +526,180 @@ fn module_references(config: &ConfigV2, module: ConfigModule) -> Vec<ResourceRef
         | ConfigModule::Logs => {}
     }
     references
+}
+
+/// 收集整份配置中所有指向 `target_module` 条目的反向引用；规则集 selector 自动去除 `:selector` 后缀。
+fn module_inbound_references(
+    config: &ConfigV2,
+    target_module: ConfigModule,
+) -> Vec<ResourceReference> {
+    let mut inbound = Vec::new();
+    match target_module {
+        ConfigModule::Strategy => {
+            for listener in &config.listener {
+                if let Some((_, _, strategy, _)) = listener.stream_details() {
+                    push_reference(
+                        &mut inbound,
+                        ConfigModule::Listener,
+                        listener.name(),
+                        "strategy",
+                        strategy,
+                    );
+                }
+                if let Some((routes, _)) = listener.doh_details() {
+                    for (index, route) in routes.iter().enumerate() {
+                        push_reference(
+                            &mut inbound,
+                            ConfigModule::Listener,
+                            listener.name(),
+                            &format!("routes[{index}].strategy"),
+                            &route.strategy,
+                        );
+                    }
+                }
+            }
+            for client in &config.clients {
+                if let Some(strategy) = &client.strategy {
+                    push_reference(
+                        &mut inbound,
+                        ConfigModule::Clients,
+                        &client.name,
+                        "strategy",
+                        strategy,
+                    );
+                }
+            }
+        }
+        ConfigModule::Upstreams => {
+            for upstream in &config.upstreams {
+                if let Some((_, Some(bootstrap), _, _, _)) = upstream.doh_details() {
+                    push_reference(
+                        &mut inbound,
+                        ConfigModule::Upstreams,
+                        upstream.name(),
+                        "bootstrap",
+                        bootstrap,
+                    );
+                }
+                if let Some((members, _, _, fallbacks, _, _)) = upstream.group_details() {
+                    for (index, member) in members.iter().enumerate() {
+                        push_reference(
+                            &mut inbound,
+                            ConfigModule::Upstreams,
+                            upstream.name(),
+                            &format!("upstreams[{index}].name"),
+                            &member.name,
+                        );
+                    }
+                    if let Some(fallbacks) = fallbacks {
+                        for (index, member) in fallbacks.iter().enumerate() {
+                            push_reference(
+                                &mut inbound,
+                                ConfigModule::Upstreams,
+                                upstream.name(),
+                                &format!("fallbacks[{index}].name"),
+                                &member.name,
+                            );
+                        }
+                    }
+                }
+            }
+            for strategy in &config.strategy {
+                push_reference(
+                    &mut inbound,
+                    ConfigModule::Strategy,
+                    &strategy.name,
+                    "default_upstream",
+                    &strategy.default_upstream,
+                );
+                for (index, rule) in strategy.rules.iter().enumerate() {
+                    if let Some(upstream) = &rule.upstream {
+                        push_reference(
+                            &mut inbound,
+                            ConfigModule::Strategy,
+                            &strategy.name,
+                            &format!("rules[{index}].upstream"),
+                            upstream,
+                        );
+                    }
+                }
+            }
+        }
+        ConfigModule::Hosts => {
+            for listener in &config.listener {
+                if let Some((_, _, _, Some(hosts))) = listener.stream_details() {
+                    push_reference(
+                        &mut inbound,
+                        ConfigModule::Listener,
+                        listener.name(),
+                        "hosts",
+                        hosts,
+                    );
+                }
+            }
+            for strategy in &config.strategy {
+                for (index, rule) in strategy.rules.iter().enumerate() {
+                    if let Some(hosts) = &rule.hosts {
+                        push_reference(
+                            &mut inbound,
+                            ConfigModule::Strategy,
+                            &strategy.name,
+                            &format!("rules[{index}].hosts"),
+                            hosts,
+                        );
+                    }
+                }
+            }
+        }
+        ConfigModule::RuleSet => {
+            for strategy in &config.strategy {
+                for (index, rule) in strategy.rules.iter().enumerate() {
+                    if let Some(rule_set) = &rule.rule_set {
+                        let base_name = rule_set
+                            .split_once(':')
+                            .map_or(rule_set.as_str(), |(name, _)| name);
+                        push_reference(
+                            &mut inbound,
+                            ConfigModule::Strategy,
+                            &strategy.name,
+                            &format!("rules[{index}].rule_set"),
+                            base_name,
+                        );
+                    }
+                }
+            }
+        }
+        ConfigModule::Outbound => {
+            for upstream in &config.upstreams {
+                if let Some((_, _, _, Some(proxy), _)) = upstream.doh_details() {
+                    push_reference(
+                        &mut inbound,
+                        ConfigModule::Upstreams,
+                        upstream.name(),
+                        "proxy",
+                        proxy,
+                    );
+                }
+            }
+            for rule_set in &config.rule_set {
+                if let Some((_, _, Some(proxy), _, _)) = rule_set.remote_details() {
+                    push_reference(
+                        &mut inbound,
+                        ConfigModule::RuleSet,
+                        rule_set.name(),
+                        "proxy",
+                        proxy,
+                    );
+                }
+            }
+        }
+        ConfigModule::Listener
+        | ConfigModule::Clients
+        | ConfigModule::Dns
+        | ConfigModule::Statistics
+        | ConfigModule::Logs => {}
+    }
+    inbound
 }
 
 fn module_runtime(

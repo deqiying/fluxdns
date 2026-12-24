@@ -1,9 +1,9 @@
 import { useEffect, useMemo, useRef, useState } from "react";
-import { Button, Input, Segmented, Space, Table, Tooltip, Typography, type TableColumnsType } from "antd";
-import { Pencil, Plus, Search } from "lucide-react";
-import { ConfigSyncBadge } from "@/shared/components/ConfigStateSummary";
+import { Button, Input, Segmented, Table, Tooltip, Typography, type TableColumnsType } from "antd";
+import { Pencil, Plus, Search, Trash2 } from "lucide-react";
 import { PageFrame } from "@/shared/components/PageFrame";
 import { PageState } from "@/shared/components/PageState";
+import { SafeDeleteModal } from "@/shared/components/SafeDeleteModal";
 import { useConfigModule, useConfigState } from "@/shared/config/hooks";
 import { ClientFormDrawer, type ClientEditorTarget } from "./ClientFormDrawer";
 import { CopyButton } from "./CopyButton";
@@ -24,6 +24,7 @@ export function ClientsPage() {
   const listeners = useConfigModule("listener");
   const state = useConfigState();
   const [editing, setEditing] = useState<ClientEditorTarget | null>(null);
+  const [deleting, setDeleting] = useState<string | null>(null);
   const [search, setSearch] = useState("");
   const [filter, setFilter] = useState<ClientFilter>("all");
   const [highlighted, setHighlighted] = useState<string | null>(null);
@@ -31,6 +32,7 @@ export function ClientsPage() {
   useEffect(() => () => window.clearTimeout(highlightTimer.current), []);
 
   const items = useMemo(() => query.data?.values.flatMap((item) => item.module === "clients" ? [item.value] : []) ?? [], [query.data]);
+  const inboundRefs = query.data?.inbound_references ?? [];
   const summary = useMemo(() => clientSummary(items), [items]);
   const routeTemplates = useMemo(
     () => clientRouteTemplates(listeners.data?.values.flatMap((item) => item.module === "listener" ? [item.value] : []) ?? []),
@@ -53,26 +55,31 @@ export function ClientsPage() {
   };
 
   const columns: TableColumnsType<Client> = [
-    { title: "客户端", key: "client", width: 300, render: (_, item) => <ClientIdentity client={item} /> },
+    { title: "客户端", key: "client", width: 290, render: (_, item) => <ClientIdentity client={item} /> },
     { title: "IP / CIDR", key: "ips", render: (_, item) => <IpList ips={item.match?.ips ?? []} /> },
     {
       title: "策略",
       key: "strategy",
-      width: 150,
+      width: 146,
       render: (_, item) => item.strategy
         ? <span className="client-strategy-tag">{item.strategy}</span>
         : <span className="client-strategy-tag client-strategy-inherit">继承默认</span>,
     },
-    { title: "覆盖项", key: "overrides", width: 260, render: (_, item) => <OverrideList client={item} /> },
+    { title: "覆盖项", key: "overrides", width: 240, render: (_, item) => <OverrideList client={item} /> },
     {
       title: "操作",
       key: "actions",
-      width: 72,
+      width: 112,
       align: "center",
       render: (_, item) => (
-        <Tooltip title="编辑客户端">
-          <Button type="text" aria-label={`编辑客户端 ${item.name}`} icon={<Pencil size={17} />} onClick={() => setEditing(item)} />
-        </Tooltip>
+        <span className="fx-table-actions">
+          <Tooltip title="编辑客户端">
+            <Button type="text" aria-label={`编辑客户端 ${item.name}`} icon={<Pencil size={16} />} onClick={() => setEditing(item)} />
+          </Tooltip>
+          <Tooltip title="删除客户端">
+            <Button type="text" danger aria-label={`删除客户端 ${item.name}`} icon={<Trash2 size={16} />} onClick={() => setDeleting(item.name)} />
+          </Tooltip>
+        </span>
       ),
     },
   ];
@@ -80,13 +87,9 @@ export function ClientsPage() {
   return (
     <PageFrame
       title="客户端配置"
-      description="每一台终端，各得其所。"
-      actions={(
-        <Space size={12}>
-          {state.data ? <ConfigSyncBadge state={state.data} /> : null}
-          <Button type="primary" icon={<Plus size={17} />} disabled={!query.data} onClick={() => setEditing("create")}>添加客户端</Button>
-        </Space>
-      )}
+      actions={
+        <Button type="primary" icon={<Plus size={16} />} disabled={!query.data} onClick={() => setEditing("create")}>添加客户端</Button>
+      }
     >
       <PageState loading={query.isLoading} error={query.error} hasData={!!query.data} onRetry={() => void query.refetch()} />
       <PageState error={strategies.error ?? listeners.error} hasData={!!query.data} onRetry={() => { void strategies.refetch(); void listeners.refetch(); }} />
@@ -94,7 +97,7 @@ export function ClientsPage() {
         <>
           <div className="client-summary">
             <SummaryCard label="客户端" value={summary.total} hint={`其中 ${summary.idOnly} 个仅按 ID 匹配`} />
-            <SummaryCard label="自定义策略" value={summary.customStrategy} hint={`另 ${summary.total - summary.customStrategy} 个继承默认策略`} />
+            <SummaryCard label="自定义策略" value={summary.customStrategy} hint={`另 ${summary.total - summary.customStrategy} 个继承默认`} />
             <SummaryCard label="含覆盖项" value={summary.withOverrides} hint="缓存 / TTL / ECS" />
             <SummaryCard label="IP / CIDR 条目" value={summary.ipEntries} hint={`分布于 ${summary.clientsWithIps} 个客户端`} />
           </div>
@@ -132,8 +135,17 @@ export function ClientsPage() {
         routeTemplates={routeTemplates}
         configDigest={state.data?.config_digest}
         moduleDigest={query.data?.state.config_digest}
+        onDelete={editing && editing !== "create" ? () => setDeleting(editing.name) : undefined}
         onClose={() => setEditing(null)}
         onSaved={handleSaved}
+      />
+      <SafeDeleteModal
+        open={deleting !== null}
+        module="clients"
+        itemName={deleting}
+        inboundReferences={inboundRefs}
+        onClose={() => setDeleting(null)}
+        onDeleted={() => { if (editing && editing !== "create" && editing.name === deleting) setEditing(null); }}
       />
     </PageFrame>
   );

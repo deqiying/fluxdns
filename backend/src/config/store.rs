@@ -358,6 +358,69 @@ impl ConfigStore {
         Ok(users)
     }
 
+    /// 管理员自助修改密码：仅更新目标用户的 password_hash，保留其他用户并原子写盘。
+    pub(crate) async fn update_user_password(
+        &self,
+        name: &str,
+        password_hash: &str,
+    ) -> Result<Vec<ResolvedWebUiUser>, StoreError> {
+        let _guard = self.lock.try_lock().map_err(|_| StoreError::Busy)?;
+        let base = self.current();
+        let observed = self.read_observation().await?;
+        if !observed.matches(&base.digest) {
+            return Err(StoreError::FileChanged(observed.status(&base.digest)));
+        }
+        let mut found = false;
+        let mut sequence = Vec::with_capacity(base.config.webui.users.len());
+        for existing in &base.config.webui.users {
+            let mut entry = yaml_serde::Mapping::new();
+            entry.insert("name".into(), existing.name.clone().into());
+            if existing.name == name {
+                found = true;
+                entry.insert("password_hash".into(), password_hash.into());
+            } else {
+                entry.insert(
+                    "password_hash".into(),
+                    existing.password_hash.clone().into(),
+                );
+            }
+            sequence.push(yaml_serde::Value::Mapping(entry));
+        }
+        if !found {
+            return Err(StoreError::SetupRejected);
+        }
+        let users_val = yaml_serde::Value::Sequence(sequence);
+        let source_path = self.source_path.clone();
+        let base_text = Arc::clone(&base.text);
+        let expected_count = base.config.webui.users.len();
+        let (text, config, users) = blocking(move || {
+            let text = super::writer::set_webui_users(&base_text, &users_val)
+                .map_err(|_| StoreError::SetupRejected)?;
+            let config = ConfigV2::parse(text.as_bytes()).map_err(|_| StoreError::SetupRejected)?;
+            let resolved =
+                resolve_config_v2(&config, deterministic_hash(text.as_bytes()), &source_path)
+                    .map_err(|_| StoreError::SetupRejected)?
+                    .resolved;
+            let users = resolved.webui.users.clone();
+            if users.len() != expected_count {
+                return Err(StoreError::SetupRejected);
+            }
+            Ok((text, config, users))
+        })
+        .await??;
+        let document = ConfigDocument::from_parsed(
+            &text,
+            config,
+            base.runtime_revision,
+            base.restart_required.clone(),
+        );
+        if let Err(diagnostic) = self.write_files(&document).await? {
+            return Err(StoreError::Persist(diagnostic));
+        }
+        self.current.store(Arc::new(document));
+        Ok(users)
+    }
+
     /// 保存后的写盘：再次核对磁盘，仍是保存前正文（或已选择覆盖）才写入。
     async fn persist_saved(
         &self,

@@ -1,14 +1,16 @@
 import { useEffect, useMemo, useState } from "react";
 import { Button, Form, Input, InputNumber, Segmented, Select, Space, Switch, Table, Tabs, Tag, Tooltip, Typography, type TableColumnsType } from "antd";
-import { ArrowDown, ArrowUp, Pencil, Plus, Search, Trash2 } from "lucide-react";
+import { ArrowDown, ArrowUp, Pencil, Plus, Search, Trash2, Zap } from "lucide-react";
 import { useSearchParams } from "react-router-dom";
 import type { components } from "@/shared/api/generated-v2";
 import { upstreamTabs } from "@/app/route-contract";
-import { ConfigFormModal } from "@/shared/components/ConfigFormModal";
-import { ConfigSyncBadge } from "@/shared/components/ConfigStateSummary";
+import { ConfigFormDrawer } from "@/shared/components/ConfigFormDrawer";
+import { UpstreamTestModal } from "@/shared/components/DiagnosticModals";
 import { DurationInput, durationRequiredRules } from "@/shared/components/DurationInput";
+import { InfoTip } from "@/shared/components/InfoTip";
 import { PageFrame } from "@/shared/components/PageFrame";
 import { PageState } from "@/shared/components/PageState";
+import { SafeDeleteModal } from "@/shared/components/SafeDeleteModal";
 import { normalizeDuration } from "@/shared/config/form-values";
 import { useConfigSave, useConfigModule, useConfigState } from "@/shared/config/hooks";
 import { hostsJsonError } from "./hosts-json";
@@ -44,6 +46,7 @@ const modeOptions = [
   { label: "故障切换", value: "failover" },
 ];
 
+const WEIGHT_COLORS = ["var(--fx-accent)", "var(--fx-teal)", "var(--fx-indigo)", "var(--fx-amber)", "var(--fx-green)"];
 const upstreamFieldAliases = { "edns_client_subnet.mode": "ecs_mode", "edns_client_subnet.custom_ip": "ecs_custom_ip" };
 
 export function UpstreamsPage() {
@@ -57,11 +60,14 @@ export function UpstreamsPage() {
   const ecsMode = Form.useWatch("ecs_mode", form);
   const fallbackEnabled = Form.useWatch("fallback_enabled", form);
   const [editing, setEditing] = useState<Upstream | "create-upstream" | "create-group" | null>(null);
+  const [deleting, setDeleting] = useState<string | null>(null);
+  const [probeTarget, setProbeTarget] = useState<string | null>(null);
   const [dirty, setDirty] = useState(false);
   const [search, setSearch] = useState("");
   const requestedTab = searchParams.get("tab");
   const activeTab = upstreamTabs.find((tab) => tab === requestedTab) ?? upstreamTabs[0];
   const items = useMemo(() => query.data?.values.flatMap((item) => item.module === "upstreams" ? [item.value] : []) ?? [], [query.data]);
+  const inboundRefs = query.data?.inbound_references ?? [];
   const upstreamOptions = items.map((item) => ({ label: item.name, value: item.name }));
   const proxyOptions = proxies.data?.values.flatMap((item) => item.module === "outbound" ? [{ label: item.value.name, value: item.value.name }] : []) ?? [];
   const visible = items.filter((item) => (activeTab === "groups" ? item.type === "group" : item.type !== "group") && item.name.toLocaleLowerCase().includes(search.trim().toLocaleLowerCase()));
@@ -104,14 +110,43 @@ export function UpstreamsPage() {
   }, [editing, form]);
 
   const columns: TableColumnsType<Upstream> = [
-    { title: "名称", dataIndex: "name", width: 220, render: (value: string) => <Typography.Text strong>{value}</Typography.Text> },
-    { title: "类型", width: 110, render: (_, item) => <Tag color={item.type === "doh" ? "blue" : item.type === "group" ? "cyan" : undefined}>{item.type.toUpperCase()}</Tag> },
-    { title: "目标", ellipsis: true, render: (_, item) => <Typography.Text>{upstreamSummary(item)}</Typography.Text> },
-    { title: "代理", width: 150, render: (_, item) => item.type === "doh" ? item.proxy ?? "直连" : "不适用" },
-    { title: "引用", width: 80, render: (_, item) => query.data?.references.filter((reference) => reference.to_name === item.name).length ?? 0 },
+    { title: "名称", dataIndex: "name", width: 210, render: (value: string) => <Typography.Text strong>{value}</Typography.Text> },
+    { title: "类型", width: 100, render: (_, item) => <Tag color={item.type === "doh" ? "blue" : item.type === "group" ? "cyan" : undefined}>{item.type.toUpperCase()}</Tag> },
     {
-      title: "操作", width: 72, align: "center", render: (_, item) => (
-        <Tooltip title="编辑上游"><Button type="text" aria-label={`编辑上游 ${item.name}`} icon={<Pencil size={17} />} onClick={() => setEditing(item)} /></Tooltip>
+      title: "目标",
+      ellipsis: true,
+      render: (_, item) => (
+        <div>
+          <Typography.Text>{upstreamSummary(item)}</Typography.Text>
+          {item.type === "group" && item.upstreams.length > 0 ? <WeightBar members={item.upstreams} /> : null}
+        </div>
+      ),
+    },
+    { title: "代理", width: 130, render: (_, item) => item.type === "doh" ? item.proxy ?? "直连" : "—" },
+    {
+      title: "引用",
+      width: 78,
+      render: (_, item) => {
+        const count = inboundRefs.filter((ref) => ref.to_name === item.name).length;
+        return <Tag color={count > 0 ? "blue" : undefined}>{count}</Tag>;
+      },
+    },
+    {
+      title: "操作",
+      width: 136,
+      align: "center",
+      render: (_, item) => (
+        <span className="fx-table-actions">
+          <Tooltip title="测速">
+            <Button type="text" aria-label={`测速上游 ${item.name}`} icon={<Zap size={16} />} onClick={() => setProbeTarget(item.name)} />
+          </Tooltip>
+          <Tooltip title="编辑上游">
+            <Button type="text" aria-label={`编辑上游 ${item.name}`} icon={<Pencil size={16} />} onClick={() => setEditing(item)} />
+          </Tooltip>
+          <Tooltip title="删除上游">
+            <Button type="text" danger aria-label={`删除上游 ${item.name}`} icon={<Trash2 size={16} />} onClick={() => setDeleting(item.name)} />
+          </Tooltip>
+        </span>
       ),
     },
   ];
@@ -152,19 +187,38 @@ export function UpstreamsPage() {
   return (
     <PageFrame
       title="DNS 上游"
-      description="每一次转发，稳定可达。"
-      actions={<Space size={12}>{state.data ? <ConfigSyncBadge state={state.data} /> : null}<Button type="primary" icon={<Plus size={17} />} disabled={!query.data} onClick={() => setEditing(activeTab === "groups" ? "create-group" : "create-upstream")}>{activeTab === "groups" ? "添加上游组" : "添加上游"}</Button></Space>}
+      actions={
+        <Button type="primary" icon={<Plus size={16} />} disabled={!query.data} onClick={() => setEditing(activeTab === "groups" ? "create-group" : "create-upstream")}>
+          {activeTab === "groups" ? "添加上游组" : "添加上游"}
+        </Button>
+      }
     >
       <PageState loading={query.isLoading} error={query.error} hasData={!!query.data} onRetry={() => void query.refetch()} />
       <PageState error={proxies.error} hasData={!!query.data} onRetry={() => void proxies.refetch()} />
       {query.data ? (
         <div className="config-module-content">
           <Tabs activeKey={activeTab} items={[{ key: "upstreams", label: "上游" }, { key: "groups", label: "上游组" }]} onChange={(tab) => setSearchParams(tab === "upstreams" ? {} : { tab })} />
-          <div className="config-table-toolbar"><Input allowClear value={search} prefix={<Search size={16} />} placeholder="搜索上游名称" onChange={(event) => setSearch(event.target.value)} /></div>
+          <div className="config-table-toolbar">
+            <Input allowClear value={search} prefix={<Search size={16} />} placeholder="搜索上游名称" onChange={(event) => setSearch(event.target.value)} />
+          </div>
           <Table rowKey="name" columns={columns} dataSource={visible} pagination={{ pageSize: 20, hideOnSinglePage: true }} scroll={{ x: 920 }} locale={{ emptyText: search ? "没有匹配的上游" : activeTab === "groups" ? "尚未配置上游组" : "尚未配置上游" }} />
         </div>
       ) : null}
-      <ConfigFormModal open={editing !== null} title={editing === "create-group" ? "添加上游组" : editing === "create-upstream" ? "添加上游" : "编辑上游"} dirty={dirty} busy={mutation.isPending} error={mutation.error} form={form} module="upstreams" fieldAliases={upstreamFieldAliases} configDigest={state.data?.config_digest} moduleDigest={query.data?.state.config_digest} onCancel={() => setEditing(null)} onSubmit={() => form.submit()}>
+      <ConfigFormDrawer
+        open={editing !== null}
+        title={editing === "create-group" ? "添加上游组" : editing === "create-upstream" ? "添加上游" : "编辑上游"}
+        onDelete={editing && typeof editing !== "string" ? () => setDeleting(editing.name) : undefined}
+        dirty={dirty}
+        busy={mutation.isPending}
+        error={mutation.error}
+        form={form}
+        module="upstreams"
+        fieldAliases={upstreamFieldAliases}
+        configDigest={state.data?.config_digest}
+        moduleDigest={query.data?.state.config_digest}
+        onCancel={() => setEditing(null)}
+        onSubmit={() => form.submit()}
+      >
         <Form form={form} layout="vertical" requiredMark="optional" onValuesChange={() => setDirty(true)} onFinish={submit}>
           <Form.Item name="name" label="名称" rules={[{ required: true }, { max: 128 }]}><Input autoComplete="off" /></Form.Item>
           <Form.Item name="type" label="类型" rules={[{ required: true }]}><Segmented block options={[{ label: "Hosts", value: "hosts" }, { label: "DoH", value: "doh" }, { label: "上游组", value: "group" }]} /></Form.Item>
@@ -172,31 +226,70 @@ export function UpstreamsPage() {
           {formType === "doh" ? (
             <>
               <Form.Item name="address" label="DoH 地址" rules={[{ required: true }, { type: "url" }, { max: 4096 }]}><Input placeholder="https://dns.example/dns-query" /></Form.Item>
-              <Form.Item name="bootstrap" label="Bootstrap 上游"><Select allowClear showSearch options={upstreamOptions} /></Form.Item>
-              <Form.Item name="connect_ip" label="连接 IP"><Input /></Form.Item>
-              <Form.Item name="proxy" label="代理"><Select allowClear options={proxyOptions} placeholder="直连" /></Form.Item>
-              <Form.Item name="ecs_mode" label="ECS"><Select options={[{ label: "禁用", value: "disabled" }, { label: "客户端地址", value: "client" }, { label: "自定义", value: "custom" }, { label: "请求 ECS 优先，自定义兜底", value: "client_or_custom" }]} /></Form.Item>
+              <div className="fx-form-grid-2">
+                <Form.Item name="bootstrap" label="Bootstrap 上游"><Select allowClear showSearch options={upstreamOptions} /></Form.Item>
+                <Form.Item name="connect_ip" label="连接 IP"><Input /></Form.Item>
+              </div>
+              <div className="fx-form-grid-2">
+                <Form.Item name="proxy" label="代理"><Select allowClear options={proxyOptions} placeholder="直连" /></Form.Item>
+                <Form.Item name="ecs_mode" label="ECS"><Select options={[{ label: "禁用", value: "disabled" }, { label: "客户端地址", value: "client" }, { label: "自定义", value: "custom" }, { label: "请求 ECS 优先，自定义兜底", value: "client_or_custom" }]} /></Form.Item>
+              </div>
               {ecsMode === "custom" || ecsMode === "client_or_custom" ? <Form.Item name="ecs_custom_ip" label="自定义 ECS" rules={[{ required: true }]}><Input /></Form.Item> : null}
             </>
           ) : null}
           {formType === "group" ? (
             <>
               <MemberList name="upstreams" label="主要成员" options={upstreamOptions} form={form} />
-              <Form.Item name="upstream_mode" label="主要模式" rules={[{ required: true }]}><Select options={modeOptions} /></Form.Item>
-              <Form.Item name="timeout" label="主要超时" rules={durationRequiredRules}><DurationInput label="主要超时" /></Form.Item>
+              <div className="fx-form-grid-2">
+                <Form.Item name="upstream_mode" label="主要模式" rules={[{ required: true }]}><Select options={modeOptions} /></Form.Item>
+                <Form.Item name="timeout" label="主要超时" rules={durationRequiredRules}><DurationInput label="主要超时" /></Form.Item>
+              </div>
               <Form.Item name="fallback_enabled" label="启用 fallback" valuePropName="checked"><Switch /></Form.Item>
               {fallbackEnabled ? (
                 <>
                   <MemberList name="fallbacks" label="Fallback 成员" options={upstreamOptions} form={form} />
-                  <Form.Item name="fallback_upstream_mode" label="Fallback 模式" rules={[{ required: true }]}><Select options={modeOptions} /></Form.Item>
-                  <Form.Item name="fallback_timeout" label="Fallback 超时" rules={durationRequiredRules}><DurationInput label="Fallback 超时" /></Form.Item>
+                  <div className="fx-form-grid-2">
+                    <Form.Item name="fallback_upstream_mode" label="Fallback 模式" rules={[{ required: true }]}><Select options={modeOptions} /></Form.Item>
+                    <Form.Item name="fallback_timeout" label="Fallback 超时" rules={durationRequiredRules}><DurationInput label="Fallback 超时" /></Form.Item>
+                  </div>
                 </>
               ) : null}
             </>
           ) : null}
         </Form>
-      </ConfigFormModal>
+      </ConfigFormDrawer>
+      <SafeDeleteModal
+        open={deleting !== null}
+        module="upstreams"
+        itemName={deleting}
+        inboundReferences={inboundRefs}
+        onClose={() => setDeleting(null)}
+        onDeleted={() => { if (editing && typeof editing !== "string" && editing.name === deleting) setEditing(null); }}
+      />
+      <UpstreamTestModal
+        open={probeTarget !== null}
+        defaultUpstream={probeTarget ?? undefined}
+        onClose={() => setProbeTarget(null)}
+      />
     </PageFrame>
+  );
+}
+
+function WeightBar({ members }: { members: Member[] }) {
+  const total = members.reduce((sum, m) => sum + (m.weight ?? 1), 0);
+  if (total <= 0) return null;
+  return (
+    <div className="fx-weight-bar" aria-hidden="true">
+      {members.map((member, idx) => (
+        <span
+          key={`${member.name}-${idx}`}
+          style={{
+            width: `${((member.weight ?? 1) / total) * 100}%`,
+            background: WEIGHT_COLORS[idx % WEIGHT_COLORS.length],
+          }}
+        />
+      ))}
+    </div>
   );
 }
 
@@ -207,11 +300,20 @@ function HostsFields() {
       <Form.Item name="format" label="Hosts 格式" rules={[{ required: true }]}><Select options={[{ label: "Hosts 行格式", value: "hosts" }, { label: "JSON", value: "json" }]} /></Form.Item>
       <Form.Item
         name="hosts"
-        label="内联映射"
+        label={
+          <>
+            内联映射
+            {format === "json" ? (
+              <InfoTip
+                label="JSON 语法提示"
+                text="JSON 条目之间用英文逗号分隔，键名和字符串使用双引号；不支持注释或末尾逗号。"
+              />
+            ) : null}
+          </>
+        }
         dependencies={["format"]}
         validateDebounce={300}
         validateTrigger={["onChange", "onBlur"]}
-        extra={format === "json" ? "JSON 条目之间用英文逗号分隔，键名和字符串使用双引号；不支持注释或末尾逗号。" : undefined}
         rules={[
           { required: true, whitespace: true },
           { max: 262144 },

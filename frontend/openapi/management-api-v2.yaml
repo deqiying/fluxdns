@@ -15,6 +15,7 @@ security:
 x-implementation: staged
 x-implemented-operations:
   - getConfigState
+  - getConfigSummary
   - getSystemConfig
   - getConfigModule
   - saveConfig
@@ -23,11 +24,16 @@ x-implemented-operations:
   - getRetentionStatus
   - previewRetention
   - getServiceMetrics
+  - getServiceOverview
   - getProcessMetrics
   - getMemoryAnalysis
   - collectMemorySnapshot
   - searchQueries
   - getQueryDetail
+  - simulateRoute
+  - testUpstream
+  - refreshResources
+  - changePassword
   - issueWebSocketTicket
   - subscribeEvents
 x-limits:
@@ -148,6 +154,18 @@ paths:
           description: 当前认证信息
           content: {application/json: {schema: {$ref: "#/components/schemas/Session"}}}
         default: {$ref: "#/components/responses/Error"}
+  /auth/change-password:
+    post:
+      operationId: changePassword
+      description: 校验当前密码并更新当前管理员的 Argon2id 哈希，撤销既有会话后签发新会话。
+      requestBody:
+        required: true
+        content: {application/json: {schema: {$ref: "#/components/schemas/ChangePasswordRequest"}}}
+      responses:
+        "200":
+          description: 密码已更新并签发新会话
+          content: {application/json: {schema: {$ref: "#/components/schemas/AuthSession"}}}
+        default: {$ref: "#/components/responses/Error"}
   /config/state:
     get:
       operationId: getConfigState
@@ -155,6 +173,14 @@ paths:
         "200":
           description: 内存配置摘要、Runtime 代次和磁盘状态；只读取最近一次磁盘观测，不读文件
           content: {application/json: {schema: {$ref: "#/components/schemas/ConfigState"}}}
+        default: {$ref: "#/components/responses/Error"}
+  /config/summary:
+    get:
+      operationId: getConfigSummary
+      responses:
+        "200":
+          description: 轻量级全模块计数、名称索引与运行态摘要
+          content: {application/json: {schema: {$ref: "#/components/schemas/ConfigSummary"}}}
         default: {$ref: "#/components/responses/Error"}
   /config/system:
     get:
@@ -271,6 +297,52 @@ paths:
         "200":
           description: QPS 为近 60 秒请求数/60，RPM 为近 600 秒请求数/10；缺数不能填零
           content: {application/json: {schema: {$ref: "#/components/schemas/ServiceMetrics"}}}
+        default: {$ref: "#/components/responses/Error"}
+  /service/overview:
+    get:
+      operationId: getServiceOverview
+      parameters:
+        - {name: window, in: query, required: false, schema: {type: string, enum: [1h, 24h]}}
+      responses:
+        "200":
+          description: 解析来源、传输协议、RCODE、上游延迟与存储水位聚合概览
+          content: {application/json: {schema: {$ref: "#/components/schemas/ServiceOverview"}}}
+        default: {$ref: "#/components/responses/Error"}
+  /diagnostics/route-simulate:
+    post:
+      operationId: simulateRoute
+      description: 针对活跃 ResolvedConfig 纯内存干跑路由与策略匹配，不发出网络请求。
+      requestBody:
+        required: true
+        content: {application/json: {schema: {$ref: "#/components/schemas/RouteSimulateRequest"}}}
+      responses:
+        "200":
+          description: 路由与策略命中轨迹及生效覆盖
+          content: {application/json: {schema: {$ref: "#/components/schemas/RouteSimulateResult"}}}
+        default: {$ref: "#/components/responses/Error"}
+  /diagnostics/upstream-test:
+    post:
+      operationId: testUpstream
+      description: 有界主动探测指定上游或上游组（5s 超时、并发与频次限流），不写入缓存与历史。
+      requestBody:
+        required: true
+        content: {application/json: {schema: {$ref: "#/components/schemas/UpstreamTestRequest"}}}
+      responses:
+        "200":
+          description: 逐叶节点探测延迟与应答摘要
+          content: {application/json: {schema: {$ref: "#/components/schemas/UpstreamTestResult"}}}
+        default: {$ref: "#/components/responses/Error"}
+  /resources/refresh:
+    post:
+      operationId: refreshResources
+      description: 手动触发指定或全部 Hosts / 规则集资源刷新，复用后台防重入锁。
+      requestBody:
+        required: true
+        content: {application/json: {schema: {$ref: "#/components/schemas/ResourceRefreshRequest"}}}
+      responses:
+        "200":
+          description: 各目标资源的刷新状态与诊断
+          content: {application/json: {schema: {$ref: "#/components/schemas/ResourceRefreshResult"}}}
         default: {$ref: "#/components/responses/Error"}
   /system/runtime:
     get:
@@ -434,6 +506,10 @@ components:
           additionalProperties: false
           required: [action, original_name, value]
           properties: {action: {const: update}, original_name: {$ref: "#/components/schemas/Name"}, value: {$ref: "#/components/schemas/Listener"}}
+        - type: object
+          additionalProperties: false
+          required: [action, name]
+          properties: {action: {const: delete}, name: {$ref: "#/components/schemas/Name"}}
     UpstreamMutation:
       oneOf:
         - type: object
@@ -444,6 +520,10 @@ components:
           additionalProperties: false
           required: [action, original_name, value]
           properties: {action: {const: update}, original_name: {$ref: "#/components/schemas/Name"}, value: {$ref: "#/components/schemas/Upstream"}}
+        - type: object
+          additionalProperties: false
+          required: [action, name]
+          properties: {action: {const: delete}, name: {$ref: "#/components/schemas/Name"}}
     StrategyMutation:
       oneOf:
         - type: object
@@ -454,6 +534,10 @@ components:
           additionalProperties: false
           required: [action, original_name, value]
           properties: {action: {const: update}, original_name: {$ref: "#/components/schemas/Name"}, value: {$ref: "#/components/schemas/Strategy"}}
+        - type: object
+          additionalProperties: false
+          required: [action, name]
+          properties: {action: {const: delete}, name: {$ref: "#/components/schemas/Name"}}
     HostsMutation:
       oneOf:
         - type: object
@@ -464,6 +548,10 @@ components:
           additionalProperties: false
           required: [action, original_name, value]
           properties: {action: {const: update}, original_name: {$ref: "#/components/schemas/Name"}, value: {$ref: "#/components/schemas/Hosts"}}
+        - type: object
+          additionalProperties: false
+          required: [action, name]
+          properties: {action: {const: delete}, name: {$ref: "#/components/schemas/Name"}}
     OutboundMutation:
       oneOf:
         - type: object
@@ -474,6 +562,10 @@ components:
           additionalProperties: false
           required: [action, original_name, value]
           properties: {action: {const: update}, original_name: {$ref: "#/components/schemas/Name"}, value: {$ref: "#/components/schemas/Outbound"}}
+        - type: object
+          additionalProperties: false
+          required: [action, name]
+          properties: {action: {const: delete}, name: {$ref: "#/components/schemas/Name"}}
     RuleSetMutation:
       oneOf:
         - type: object
@@ -484,6 +576,10 @@ components:
           additionalProperties: false
           required: [action, original_name, value]
           properties: {action: {const: update}, original_name: {$ref: "#/components/schemas/Name"}, value: {$ref: "#/components/schemas/RuleSet"}}
+        - type: object
+          additionalProperties: false
+          required: [action, name]
+          properties: {action: {const: delete}, name: {$ref: "#/components/schemas/Name"}}
     ClientMutation:
       oneOf:
         - type: object
@@ -494,6 +590,10 @@ components:
           additionalProperties: false
           required: [action, original_name, value]
           properties: {action: {const: update}, original_name: {$ref: "#/components/schemas/Name"}, value: {$ref: "#/components/schemas/ClientEdit"}}
+        - type: object
+          additionalProperties: false
+          required: [action, name]
+          properties: {action: {const: delete}, name: {$ref: "#/components/schemas/Name"}}
     ModuleSource:
       oneOf:
         - type: object
@@ -1018,7 +1118,7 @@ components:
     ConfigRead:
       type: object
       additionalProperties: false
-      required: [state, values, effective, references, runtime]
+      required: [state, values, effective, references, inbound_references, runtime]
       properties:
         state: {$ref: "#/components/schemas/ConfigState"}
         values: {type: array, maxItems: 1024, items: {$ref: "#/components/schemas/ModuleSource"}}
@@ -1045,7 +1145,225 @@ components:
               from_name: {$ref: "#/components/schemas/Name"}
               path: {type: string, maxLength: 512}
               to_name: {$ref: "#/components/schemas/Name"}
+        inbound_references:
+          type: array
+          maxItems: 8192
+          items:
+            type: object
+            additionalProperties: false
+            required: [from_module, from_name, path, to_name]
+            properties:
+              from_module: {$ref: "#/components/schemas/ConfigModule"}
+              from_name: {$ref: "#/components/schemas/Name"}
+              path: {type: string, maxLength: 512}
+              to_name: {$ref: "#/components/schemas/Name"}
         runtime: {type: array, maxItems: 1024, items: {$ref: "#/components/schemas/ModuleRuntime"}}
+    ModuleSummary:
+      type: object
+      additionalProperties: false
+      required: [module, count, names]
+      properties:
+        module: {$ref: "#/components/schemas/ConfigModule"}
+        count: {type: integer, minimum: 0, maximum: 1024}
+        names: {type: array, maxItems: 1024, items: {$ref: "#/components/schemas/Name"}}
+    ConfigSummary:
+      type: object
+      additionalProperties: false
+      required: [state, modules, listeners_accepting, listeners_total, resources_ready, resources_total, cache_snapshot, restart_required]
+      properties:
+        state: {$ref: "#/components/schemas/ConfigState"}
+        modules: {type: array, maxItems: 16, items: {$ref: "#/components/schemas/ModuleSummary"}}
+        listeners_accepting: {type: integer, minimum: 0}
+        listeners_total: {type: integer, minimum: 0}
+        resources_ready: {type: integer, minimum: 0}
+        resources_total: {type: integer, minimum: 0}
+        cache_snapshot: {$ref: "#/components/schemas/CacheSnapshotStatus"}
+        restart_required:
+          type: array
+          uniqueItems: true
+          maxItems: 3
+          items: {type: string, enum: [database, webui, dns.resolve_log]}
+    ChangePasswordRequest:
+      type: object
+      additionalProperties: false
+      required: [current_password, new_password]
+      properties:
+        current_password: {type: string, minLength: 1, maxLength: 1024, writeOnly: true}
+        new_password: {type: string, minLength: 12, maxLength: 1024, writeOnly: true}
+    OverviewSourceBreakdown:
+      type: object
+      additionalProperties: false
+      required: [cache_hit, optimistic_hit, hosts, upstream, other]
+      properties:
+        cache_hit: {$ref: "#/components/schemas/DecimalU64"}
+        optimistic_hit: {$ref: "#/components/schemas/DecimalU64"}
+        hosts: {$ref: "#/components/schemas/DecimalU64"}
+        upstream: {$ref: "#/components/schemas/DecimalU64"}
+        other: {$ref: "#/components/schemas/DecimalU64"}
+    OverviewTransportBreakdown:
+      type: object
+      additionalProperties: false
+      required: [udp, tcp, doh]
+      properties:
+        udp: {$ref: "#/components/schemas/DecimalU64"}
+        tcp: {$ref: "#/components/schemas/DecimalU64"}
+        doh: {$ref: "#/components/schemas/DecimalU64"}
+    OverviewRcodeCount:
+      type: object
+      additionalProperties: false
+      required: [rcode, count]
+      properties:
+        rcode: {type: string, maxLength: 16}
+        count: {$ref: "#/components/schemas/DecimalU64"}
+    OverviewUpstreamStat:
+      type: object
+      additionalProperties: false
+      required: [name, queries, success_rate, avg_duration_ms]
+      properties:
+        name: {$ref: "#/components/schemas/Name"}
+        queries: {$ref: "#/components/schemas/DecimalU64"}
+        success_rate: {type: number, minimum: 0, maximum: 100}
+        avg_duration_ms: {type: number, minimum: 0}
+    ServiceOverview:
+      type: object
+      additionalProperties: false
+      required: [window, sampled_at_ms, available, total_queries, cache_hit_rate, sources, transports, rcodes, upstreams, detail_bytes, reference_size_bytes]
+      properties:
+        window: {type: string, enum: [1h, 24h]}
+        sampled_at_ms: {$ref: "#/components/schemas/SafeInteger"}
+        available: {type: boolean}
+        total_queries: {$ref: "#/components/schemas/DecimalU64"}
+        cache_hit_rate: {oneOf: [{type: number, minimum: 0, maximum: 100}, {type: "null"}]}
+        sources: {$ref: "#/components/schemas/OverviewSourceBreakdown"}
+        transports: {$ref: "#/components/schemas/OverviewTransportBreakdown"}
+        rcodes: {type: array, maxItems: 16, items: {$ref: "#/components/schemas/OverviewRcodeCount"}}
+        upstreams: {type: array, maxItems: 8, items: {$ref: "#/components/schemas/OverviewUpstreamStat"}}
+        detail_bytes: {oneOf: [{$ref: "#/components/schemas/DecimalU64"}, {type: "null"}]}
+        reference_size_bytes: {oneOf: [{$ref: "#/components/schemas/DecimalU64"}, {type: "null"}]}
+    RouteSimulateRequest:
+      type: object
+      additionalProperties: false
+      required: [qname]
+      properties:
+        qname: {type: string, minLength: 1, maxLength: 253}
+        qtype: {type: string, minLength: 1, maxLength: 16}
+        listener: {$ref: "#/components/schemas/Name"}
+        client_ip: {type: string, maxLength: 64}
+        client_id: {$ref: "#/components/schemas/ClientId"}
+    SimulatedClient:
+      type: object
+      additionalProperties: false
+      required: [source, name, client_id]
+      properties:
+        source: {type: string, enum: [id, ip, none]}
+        name: {oneOf: [{$ref: "#/components/schemas/Name"}, {type: "null"}]}
+        client_id: {oneOf: [{$ref: "#/components/schemas/ClientId"}, {type: "null"}]}
+    SimulatedRule:
+      type: object
+      additionalProperties: false
+      required: [kind, ordinal, resource, matcher]
+      properties:
+        kind: {type: string, enum: [listener_hosts, hosts, rule_set, default]}
+        ordinal: {oneOf: [{type: integer, minimum: 1}, {type: "null"}]}
+        resource: {oneOf: [{type: string, maxLength: 512}, {type: "null"}]}
+        matcher: {oneOf: [{type: string, maxLength: 256}, {type: "null"}]}
+    SimulatedCache:
+      type: object
+      additionalProperties: false
+      required: [enabled, optimistic]
+      properties:
+        enabled: {type: boolean}
+        optimistic: {type: boolean}
+    SimulatedTtl:
+      type: object
+      additionalProperties: false
+      required: [enabled, min, max, source]
+      properties:
+        enabled: {type: boolean}
+        min: {oneOf: [{$ref: "#/components/schemas/Duration"}, {type: "null"}]}
+        max: {oneOf: [{$ref: "#/components/schemas/Duration"}, {type: "null"}]}
+        source: {type: string, enum: [default, global, strategy, client, explicit]}
+    SimulatedEcs:
+      type: object
+      additionalProperties: false
+      required: [mode, custom_ip, source]
+      properties:
+        mode: {type: string, enum: [disabled, client, custom, client_or_custom]}
+        custom_ip: {oneOf: [{type: string, maxLength: 64}, {type: "null"}]}
+        source: {type: string, enum: [default, global, upstream, client, strategy, rule]}
+    RouteSimulateResult:
+      type: object
+      additionalProperties: false
+      required: [qname, qtype, listener, client, strategy, matched_rule, target_upstream, target_kind, target_members, effective_cache, effective_ttl, effective_ecs, duration_us]
+      properties:
+        qname: {type: string, maxLength: 253}
+        qtype: {type: string, maxLength: 16}
+        listener: {$ref: "#/components/schemas/Name"}
+        client: {$ref: "#/components/schemas/SimulatedClient"}
+        strategy: {$ref: "#/components/schemas/Name"}
+        matched_rule: {$ref: "#/components/schemas/SimulatedRule"}
+        target_upstream: {oneOf: [{$ref: "#/components/schemas/Name"}, {type: "null"}]}
+        target_kind: {type: string, enum: [hosts_local, hosts, doh, group, unknown]}
+        target_members: {type: array, maxItems: 64, items: {type: string, maxLength: 160}}
+        effective_cache: {$ref: "#/components/schemas/SimulatedCache"}
+        effective_ttl: {$ref: "#/components/schemas/SimulatedTtl"}
+        effective_ecs: {$ref: "#/components/schemas/SimulatedEcs"}
+        duration_us: {$ref: "#/components/schemas/SafeInteger"}
+    UpstreamTestRequest:
+      type: object
+      additionalProperties: false
+      required: [upstream_name]
+      properties:
+        upstream_name: {$ref: "#/components/schemas/Name"}
+        qname: {type: string, minLength: 1, maxLength: 253}
+        qtype: {type: string, minLength: 1, maxLength: 16}
+    UpstreamProbeItem:
+      type: object
+      additionalProperties: false
+      required: [name, kind, status, rtt_ms, rcode, answers]
+      properties:
+        name: {$ref: "#/components/schemas/Name"}
+        kind: {type: string, enum: [doh, hosts]}
+        status: {type: string, enum: [ok, timeout, error]}
+        rtt_ms: {$ref: "#/components/schemas/SafeInteger"}
+        rcode: {oneOf: [{type: string, maxLength: 16}, {type: "null"}]}
+        answers: {type: array, maxItems: 8, items: {$ref: "#/components/schemas/DnsAnswer"}}
+        diagnostic: {$ref: "#/components/schemas/Diagnostic"}
+    UpstreamTestResult:
+      type: object
+      additionalProperties: false
+      required: [upstream_name, qname, qtype, tested_at_ms, items]
+      properties:
+        upstream_name: {$ref: "#/components/schemas/Name"}
+        qname: {type: string, maxLength: 253}
+        qtype: {type: string, maxLength: 16}
+        tested_at_ms: {$ref: "#/components/schemas/SafeInteger"}
+        items: {type: array, maxItems: 8, items: {$ref: "#/components/schemas/UpstreamProbeItem"}}
+    ResourceRefreshRequest:
+      type: object
+      additionalProperties: false
+      required: [module]
+      properties:
+        module: {type: string, enum: [hosts, rule_set]}
+        name: {$ref: "#/components/schemas/Name"}
+    ResourceRefreshItem:
+      type: object
+      additionalProperties: false
+      required: [name, condition, refreshed, busy, duration_ms]
+      properties:
+        name: {$ref: "#/components/schemas/Name"}
+        condition: {type: string, enum: [ready, stale, failed, unavailable]}
+        refreshed: {type: boolean}
+        busy: {type: boolean}
+        duration_ms: {$ref: "#/components/schemas/SafeInteger"}
+        diagnostic: {$ref: "#/components/schemas/Diagnostic"}
+    ResourceRefreshResult:
+      type: object
+      additionalProperties: false
+      required: [module, items]
+      properties:
+        module: {type: string, enum: [hosts, rule_set]}
+        items: {type: array, maxItems: 1024, items: {$ref: "#/components/schemas/ResourceRefreshItem"}}
     ModuleRuntime:
       oneOf:
         - type: object

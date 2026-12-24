@@ -369,7 +369,32 @@ pub struct ConfigRead {
     pub values: Vec<ModuleSource>,
     pub effective: Vec<EffectiveField>,
     pub references: Vec<ResourceReference>,
+    /// 全量配置中所有指向当前模块条目的入站引用，用于展示“被引用”与删除前影响拦截。
+    #[serde(default)]
+    pub inbound_references: Vec<ResourceReference>,
     pub runtime: Vec<ModuleRuntime>,
+}
+
+/// 轻量级全模块配置与运行态摘要，供侧栏微标、命令面板与 Dashboard 数据面卡使用。
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ConfigSummary {
+    pub state: ConfigState,
+    pub modules: Vec<ModuleSummary>,
+    pub listeners_accepting: u32,
+    pub listeners_total: u32,
+    pub resources_ready: u32,
+    pub resources_total: u32,
+    pub cache_snapshot: CacheSnapshotStatus,
+    pub restart_required: Vec<RestartComponent>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ModuleSummary {
+    pub module: ConfigModule,
+    pub count: u32,
+    pub names: Vec<String>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -1003,6 +1028,212 @@ pub struct RetentionPreview {
 #[serde(deny_unknown_fields)]
 pub struct RetentionPreviewRequest {
     pub policy: StatisticsV2,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ChangePasswordRequest {
+    pub current_password: String,
+    pub new_password: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct OverviewSourceBreakdown {
+    pub cache_hit: DecimalU64,
+    pub optimistic_hit: DecimalU64,
+    pub hosts: DecimalU64,
+    pub upstream: DecimalU64,
+    pub other: DecimalU64,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct OverviewTransportBreakdown {
+    pub udp: DecimalU64,
+    pub tcp: DecimalU64,
+    pub doh: DecimalU64,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct OverviewRcodeCount {
+    pub rcode: String,
+    pub count: DecimalU64,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct OverviewUpstreamStat {
+    pub name: String,
+    pub queries: DecimalU64,
+    pub success_rate: f64,
+    pub avg_duration_ms: f64,
+}
+
+/// 服务概览与解析分布：复用详情日分片与保留状态，无详情记录时通过 `available: false` 显式标识。
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ServiceOverview {
+    pub window: String,
+    pub sampled_at_ms: u64,
+    pub available: bool,
+    pub total_queries: DecimalU64,
+    pub cache_hit_rate: Option<f64>,
+    pub sources: OverviewSourceBreakdown,
+    pub transports: OverviewTransportBreakdown,
+    pub rcodes: Vec<OverviewRcodeCount>,
+    pub upstreams: Vec<OverviewUpstreamStat>,
+    pub detail_bytes: Option<DecimalU64>,
+    pub reference_size_bytes: Option<DecimalU64>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RouteSimulateRequest {
+    pub qname: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub qtype: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub listener: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub client_ip: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub client_id: Option<String>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SimulatedClient {
+    pub source: String,
+    pub name: Option<String>,
+    pub client_id: Option<String>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SimulatedRule {
+    pub kind: String,
+    pub ordinal: Option<u32>,
+    pub resource: Option<String>,
+    pub matcher: Option<String>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SimulatedCache {
+    pub enabled: bool,
+    pub optimistic: bool,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SimulatedTtl {
+    pub enabled: bool,
+    pub min: Option<String>,
+    pub max: Option<String>,
+    pub source: ValueOrigin,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SimulatedEcs {
+    pub mode: EcsPolicyMode,
+    pub custom_ip: Option<String>,
+    pub source: EcsPolicySource,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RouteSimulateResult {
+    pub qname: String,
+    pub qtype: String,
+    pub listener: String,
+    pub client: SimulatedClient,
+    pub strategy: String,
+    pub matched_rule: SimulatedRule,
+    pub target_upstream: Option<String>,
+    pub target_kind: String,
+    pub target_members: Vec<String>,
+    pub effective_cache: SimulatedCache,
+    pub effective_ttl: SimulatedTtl,
+    pub effective_ecs: SimulatedEcs,
+    pub duration_us: u64,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct UpstreamTestRequest {
+    pub upstream_name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub qname: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub qtype: Option<String>,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ProbeStatus {
+    Ok,
+    Timeout,
+    Error,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct UpstreamProbeItem {
+    pub name: String,
+    pub kind: String,
+    pub status: ProbeStatus,
+    pub rtt_ms: u64,
+    pub rcode: Option<String>,
+    pub answers: Vec<DnsAnswer>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub diagnostic: Option<crate::diagnostics::Diagnostic>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct UpstreamTestResult {
+    pub upstream_name: String,
+    pub qname: String,
+    pub qtype: String,
+    pub tested_at_ms: u64,
+    pub items: Vec<UpstreamProbeItem>,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RefreshModule {
+    Hosts,
+    RuleSet,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ResourceRefreshRequest {
+    pub module: RefreshModule,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ResourceRefreshItem {
+    pub name: String,
+    pub condition: ResourceCondition,
+    pub refreshed: bool,
+    pub busy: bool,
+    pub duration_ms: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub diagnostic: Option<crate::diagnostics::Diagnostic>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ResourceRefreshResult {
+    pub module: RefreshModule,
+    pub items: Vec<ResourceRefreshItem>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]

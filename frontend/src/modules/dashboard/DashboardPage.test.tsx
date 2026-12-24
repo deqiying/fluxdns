@@ -1,66 +1,85 @@
 import { fireEvent, render, screen, within } from "@testing-library/react";
+import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { beforeEach, describe, expect, it, vi } from "vitest";
-import { serviceMetricsFixture } from "@/mocks/fixtures";
+import { configSummaryFixture, serviceMetricsFixture, serviceOverviewFixture } from "@/mocks/fixtures";
 import { DashboardPage } from "./DashboardPage";
-import { useServiceMetrics } from "./hooks";
+import { useDashboardSummary, useServiceMetrics, useServiceOverview } from "./hooks";
 
-vi.mock("./hooks", () => ({ useServiceMetrics: vi.fn() }));
+vi.mock("./hooks", () => ({
+  useServiceMetrics: vi.fn(),
+  useServiceOverview: vi.fn(),
+  useDashboardSummary: vi.fn(),
+}));
+
+function renderDashboard() {
+  const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+  return render(
+    <QueryClientProvider client={client}>
+      <DashboardPage />
+    </QueryClientProvider>,
+  );
+}
 
 function mockMetrics(overrides: Partial<ReturnType<typeof useServiceMetrics>> = {}) {
   vi.mocked(useServiceMetrics).mockReturnValue({
     data: serviceMetricsFixture, connectionState: "open", stale: false, isLoading: false, error: null,
     refetch: vi.fn(), ...overrides,
   } as ReturnType<typeof useServiceMetrics>);
+  vi.mocked(useServiceOverview).mockReturnValue({
+    data: serviceOverviewFixture, isLoading: false, error: null,
+  } as ReturnType<typeof useServiceOverview>);
+  vi.mocked(useDashboardSummary).mockReturnValue({
+    data: configSummaryFixture, isLoading: false, error: null,
+  } as unknown as ReturnType<typeof useDashboardSummary>);
 }
 
 describe("DashboardPage", () => {
   beforeEach(() => mockMetrics());
 
   it("连接打开但快照过期时显示延迟，断开与重连不显示正常", () => {
-    const { rerender } = render(<DashboardPage />);
+    const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    const wrap = () => <QueryClientProvider client={client}><DashboardPage /></QueryClientProvider>;
+    const { rerender } = render(wrap());
     expect(screen.getByRole("status")).toHaveTextContent("实时连接正常");
     mockMetrics({ stale: true });
-    rerender(<DashboardPage />);
+    rerender(wrap());
     expect(screen.getByRole("status")).toHaveTextContent("指标更新延迟");
     expect(screen.getByRole("alert")).toHaveTextContent("最后一次有效快照");
     mockMetrics({ connectionState: "closed" });
-    rerender(<DashboardPage />);
+    rerender(wrap());
     expect(screen.getByRole("status")).toHaveTextContent("实时连接中断");
     mockMetrics({ connectionState: "reconnecting" });
-    rerender(<DashboardPage />);
+    rerender(wrap());
     expect(screen.getByRole("status")).toHaveTextContent("正在重新连接");
   });
 
   it("卡片保留不可用原因，不显示单位或零值", () => {
     mockMetrics({ data: { ...serviceMetricsFixture, rss_bytes: { state: "unavailable", reason: "sampling_failed", observed_seconds: null } } });
-    render(<DashboardPage />);
+    renderDashboard();
     const memory = screen.getByRole("group", { name: "当前内存" });
     expect(within(memory).getByText("采样失败")).toBeInTheDocument();
     expect(within(memory).queryByText("MB")).not.toBeInTheDocument();
     expect(within(memory).queryByText("0")).not.toBeInTheDocument();
   });
 
-  it("深色切换保留指标与图表，重新挂载恢复浅色", () => {
-    const { container, unmount } = render(<DashboardPage />);
-    const chart = screen.getByRole("img", { name: /QPS 与 RPM 请求趋势/ });
-    fireEvent.click(screen.getByRole("button", { name: "深色样例" }));
-    expect(screen.getByRole("button", { name: "浅色显示" })).toHaveAttribute("aria-pressed", "true");
-    expect(container.querySelector(".service-status-preview-dark")).not.toBeNull();
-    expect(screen.getByRole("img", { name: /QPS 与 RPM 请求趋势/ })).toBe(chart);
-    expect(screen.getByRole("group", { name: "当前内存" })).toHaveTextContent("186.4 MB");
-    unmount();
-    render(<DashboardPage />);
-    expect(screen.getByRole("button", { name: "深色样例" })).toHaveAttribute("aria-pressed", "false");
+  it("展示解析来源分布、上游延迟与数据面摘要卡片", () => {
+    renderDashboard();
+    expect(screen.getByRole("img", { name: /QPS 与 RPM 请求趋势/ })).toBeInTheDocument();
+    expect(screen.getByRole("region", { name: "解析来源分布" })).toHaveTextContent("84.5%");
+    expect(screen.getByRole("region", { name: "上游延迟" })).toHaveTextContent("secure-dns");
+    expect(screen.getByRole("region", { name: "数据面摘要" })).toHaveTextContent("2/2");
   });
 
   it("CPU 卡片按进程百分比显示，不可用时保留原因和单位口径", () => {
-    const { rerender } = render(<DashboardPage />);
+    const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    const wrap = () => <QueryClientProvider client={client}><DashboardPage /></QueryClientProvider>;
+    const { rerender } = render(wrap());
     const cpu = screen.getByRole("group", { name: "CPU 占用" });
     expect(within(cpu).getByText("1.25")).toBeInTheDocument();
     expect(within(cpu).getByText("%")).toBeInTheDocument();
 
     mockMetrics({ data: { ...serviceMetricsFixture, cpu_percent: { state: "unavailable", reason: "sampling_failed", observed_seconds: null } } });
-    rerender(<DashboardPage />);
+    rerender(wrap());
     const unavailable = screen.getByRole("group", { name: "CPU 占用" });
     expect(within(unavailable).getByText("采样失败")).toBeInTheDocument();
     expect(within(unavailable).queryByText("%")).not.toBeInTheDocument();
@@ -73,12 +92,14 @@ describe("DashboardPage", () => {
       value: { state: "available" as const, value: 2 },
     }));
     mockMetrics({ data: { ...serviceMetricsFixture, sampled_at_ms: sampled, qps_trend: perSecond(sampled - 120_000, 120) } });
-    const { rerender } = render(<DashboardPage />);
+    const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    const wrap = () => <QueryClientProvider client={client}><DashboardPage /></QueryClientProvider>;
+    const { rerender } = render(wrap());
     expect(screen.getByRole("group", { name: /^13:16:14 UTC/ })).toHaveAttribute("aria-label", "13:16:14 UTC，QPS 2，RPM 120");
 
     // 快照只带同一秒点网格上的最新 30 秒，其余 60 秒窗口由本地缓存的 120 秒补齐。
     mockMetrics({ data: { ...serviceMetricsFixture, sampled_at_ms: sampled + 30_000, qps_trend: perSecond(sampled, 30) } });
-    rerender(<DashboardPage />);
+    rerender(wrap());
     expect(screen.getByRole("group", { name: /^13:16:44 UTC/ })).toHaveAttribute("aria-label", "13:16:44 UTC，QPS 2，RPM 120");
   });
 
@@ -89,7 +110,7 @@ describe("DashboardPage", () => {
       value: { state: "available" as const, value: 2 },
     }));
     mockMetrics({ data: { ...serviceMetricsFixture, sampled_at_ms: sampled, qps_trend: perSecond(sampled - 660_000, 660) } });
-    render(<DashboardPage />);
+    renderDashboard();
     const chart = screen.getByRole("group", { name: /^13:16:14 UTC/ });
     fireEvent.keyDown(chart, { key: "Home" });
     expect(chart).toHaveAttribute("aria-label", "13:06:15 UTC，QPS 2，RPM 120");
@@ -104,7 +125,7 @@ describe("DashboardPage", () => {
     mockMetrics({
       data: { ...serviceMetricsFixture, sampled_at_ms: sampled, rpm: { state: "available", value: 600 }, qps_trend: perSecond(sampled - 660_000, 660) },
     });
-    render(<DashboardPage />);
+    renderDashboard();
 
     // 主值是末位逐秒桶的原始计数，不是近 60 秒均值；平均值才除以窗口长度（600 ÷ 60 = 10）。
     const qps = screen.getByRole("group", { name: "实时 QPS" });
@@ -130,7 +151,7 @@ describe("DashboardPage", () => {
     mockMetrics({
       data: { ...serviceMetricsFixture, sampled_at_ms: sampled, rpm: { state: "unavailable", reason: "warmup", observed_seconds: 42 }, qps_trend: perSecond },
     });
-    render(<DashboardPage />);
+    renderDashboard();
 
     const qps = screen.getByRole("group", { name: "实时 QPS" });
     expect(within(qps).getByText("3")).toBeInTheDocument();
@@ -140,7 +161,7 @@ describe("DashboardPage", () => {
 
   it("没有逐秒样本时速率卡片按暖机降级，不显示零值", () => {
     mockMetrics({ data: { ...serviceMetricsFixture, qps_trend: [] } });
-    render(<DashboardPage />);
+    renderDashboard();
 
     const qps = screen.getByRole("group", { name: "实时 QPS" });
     expect(within(qps).getByText("暖机中")).toBeInTheDocument();

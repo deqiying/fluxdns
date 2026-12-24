@@ -1,30 +1,42 @@
-import { useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import type { MenuProps } from "antd";
-import { Avatar, Breadcrumb, Button, Drawer, Flex, Layout, Menu, Tooltip, Typography, message } from "antd";
+import { Avatar, Breadcrumb, Button, Drawer, Layout, Menu, Tooltip, Typography, message } from "antd";
 import {
   Activity,
   FileCode2,
   Gauge,
+  KeyRound,
   Laptop,
   Layers3,
   ListFilter,
   LogOut,
   Menu as MenuIcon,
+  Moon,
   Network,
   PanelLeftClose,
   PanelLeftOpen,
   Radio,
+  Search,
   Settings2,
   SlidersHorizontal,
+  Sun,
   Waypoints,
   Workflow,
   type LucideIcon,
 } from "lucide-react";
 import { Outlet, useLocation, useNavigate } from "react-router-dom";
 import { managementRoutes, type ManagementPath } from "@/app/route-contract";
+import { useTheme } from "@/app/theme";
 import { getSafeErrorMessage } from "@/shared/api/errors";
 import { useAuth } from "@/modules/auth/AuthProvider";
+import { useConfigState, useConfigSummary } from "@/shared/config/hooks";
+import { useServerTimeZone } from "@/shared/time/TimeZoneContext";
+import { timeZoneLabel } from "@/shared/time/time-zone";
+import { ConfigSyncBadge } from "./ConfigStateSummary";
 import { DiskStatusBanner } from "./DiskStatusBanner";
+import { CommandPaletteModal } from "./CommandPaletteModal";
+import { RouteSimulateModal, UpstreamTestModal } from "./DiagnosticModals";
+import { ChangePasswordModal } from "./ChangePasswordModal";
 import brandIcon from "@/assets/fluxdns-icon.svg?no-inline";
 
 const { Header, Content, Sider } = Layout;
@@ -50,35 +62,71 @@ const routeIcons: Record<ManagementPath, LucideIcon> = {
   "/system-runtime": Gauge,
 };
 
-const menuItems: MenuProps["items"] = navigationGroups.map((group) => ({
-  key: group.key,
-  type: "group",
-  label: group.label,
-  children: managementRoutes
-    .filter((route) => route.group === group.key)
-    .map((route) => {
-      const Icon = routeIcons[route.path];
-      return {
-        key: route.path,
-        icon: <Icon size={18} strokeWidth={1.8} aria-hidden="true" />,
-        label: route.title,
-      };
-    }),
-}));
-
 export function AppLayout() {
   const [collapsed, setCollapsed] = useState(false);
   const [mobileNavigationOpen, setMobileNavigationOpen] = useState(false);
+  const [cmdkOpen, setCmdkOpen] = useState(false);
+  const [simulateOpen, setSimulateOpen] = useState(false);
+  const [probeOpen, setProbeOpen] = useState(false);
+  const [passwordOpen, setPasswordOpen] = useState(false);
   const [messageApi, messageContext] = message.useMessage();
   const location = useLocation();
   const navigate = useNavigate();
   const auth = useAuth();
+  const { isDark, toggle: toggleTheme } = useTheme();
+  const configState = useConfigState();
+  const summary = useConfigSummary();
+  const { timeZone } = useServerTimeZone();
+
+  useEffect(() => {
+    const onKeyDown = (event: KeyboardEvent) => {
+      if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === "k") {
+        event.preventDefault();
+        setCmdkOpen((value) => !value);
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, []);
+
   const current = managementRoutes.find(
     (route) => location.pathname === route.path || location.pathname === `${route.path}/`,
   );
   const currentGroup = navigationGroups.find((group) => group.key === current?.group);
   const userName = auth.session?.user.name ?? "Administrator";
   const userInitial = userName.trim().charAt(0).toUpperCase() || "A";
+
+  const moduleCounts = useMemo(() => {
+    const map = new Map<string, number>();
+    for (const item of summary.data?.modules ?? []) map.set(item.module, item.count);
+    return map;
+  }, [summary.data]);
+
+  const menuItems: MenuProps["items"] = useMemo(
+    () =>
+      navigationGroups.map((group) => ({
+        key: group.key,
+        type: "group",
+        label: group.label,
+        children: managementRoutes
+          .filter((route) => route.group === group.key)
+          .map((route) => {
+            const Icon = routeIcons[route.path];
+            const count = route.modules.length === 1 ? moduleCounts.get(route.modules[0]) : undefined;
+            return {
+              key: route.path,
+              icon: <Icon size={16} strokeWidth={1.85} aria-hidden="true" />,
+              label: (
+                <span className="fx-nav-label">
+                  <span>{route.title}</span>
+                  {!collapsed && count !== undefined ? <span className="fx-nav-count">{count}</span> : null}
+                </span>
+              ),
+            };
+          }),
+      })),
+    [collapsed, moduleCounts],
+  );
 
   const handleLogout = async () => {
     try {
@@ -106,18 +154,29 @@ export function AppLayout() {
 
   const accountPanel = (compact = false) => (
     <div className={`sidebar-account${compact ? " sidebar-account-compact" : ""}`}>
-      <Avatar size={32}>{userInitial}</Avatar>
+      <Avatar size={28}>{userInitial}</Avatar>
       {!compact ? (
         <div className="sidebar-account-copy">
           <Typography.Text ellipsis title={userName}>{userName}</Typography.Text>
-          <Typography.Text type="secondary">管理员</Typography.Text>
         </div>
+      ) : null}
+      {!compact ? (
+        <Tooltip title="修改密码" placement="top">
+          <Button
+            aria-label="修改密码"
+            type="text"
+            size="small"
+            icon={<KeyRound size={15} aria-hidden="true" />}
+            onClick={() => setPasswordOpen(true)}
+          />
+        </Tooltip>
       ) : null}
       <Tooltip title="退出登录" placement="top">
         <Button
           aria-label="退出登录"
           type="text"
-          icon={<LogOut size={18} aria-hidden="true" />}
+          size="small"
+          icon={<LogOut size={15} aria-hidden="true" />}
           loading={auth.isLoggingOut}
           onClick={() => void handleLogout()}
         />
@@ -125,35 +184,39 @@ export function AppLayout() {
     </div>
   );
 
+  const tzBrief = timeZoneLabel(timeZone, Date.now(), "offset");
+
   return (
     <Layout className="app-shell">
       {messageContext}
-      <Sider className="app-sider" theme="light" width={232} collapsedWidth={72} collapsed={collapsed} trigger={null}>
+      <Sider
+        className="app-sider"
+        theme={isDark ? "dark" : "light"}
+        width={224}
+        collapsedWidth={64}
+        collapsed={collapsed}
+        trigger={null}
+      >
         <div className="app-sidebar-content">
+          {/* 品牌区只放图标与名称，折叠态居中零遮挡；折叠按钮统一放在顶栏左侧。 */}
           <div className="brand">
-            <img className="brand-mark" src={brandIcon} alt={collapsed ? "FluxDNS" : ""} width={40} height={40} />
+            <img className="brand-mark" src={brandIcon} alt={collapsed ? "FluxDNS" : ""} width={30} height={30} />
             {!collapsed ? <strong>FluxDNS</strong> : null}
           </div>
           <div className="sidebar-navigation">{navigationMenu("app-menu")}</div>
-          <div className="sidebar-footer">
-            {accountPanel(collapsed)}
-            <Tooltip title={collapsed ? "展开导航" : "收起导航"} placement="right">
-              <Button
-                className="sidebar-collapse"
-                aria-label={collapsed ? "展开导航" : "收起导航"}
-                type="text"
-                icon={collapsed ? <PanelLeftOpen size={18} aria-hidden="true" /> : <PanelLeftClose size={18} aria-hidden="true" />}
-                onClick={() => setCollapsed((value) => !value)}
-              />
-            </Tooltip>
-          </div>
+          <div className="sidebar-footer">{accountPanel(collapsed)}</div>
         </div>
       </Sider>
       <Drawer
         className="mobile-navigation-drawer"
-        title={<div className="brand brand-mobile"><img className="brand-mark" src={brandIcon} alt="" width={40} height={40} /><strong>FluxDNS</strong></div>}
+        title={
+          <div className="brand brand-mobile">
+            <img className="brand-mark" src={brandIcon} alt="" width={28} height={28} />
+            <strong>FluxDNS</strong>
+          </div>
+        }
         placement="left"
-        size={280}
+        size={260}
         open={mobileNavigationOpen}
         onClose={() => setMobileNavigationOpen(false)}
       >
@@ -162,27 +225,60 @@ export function AppLayout() {
       </Drawer>
       <Layout className="app-workspace">
         <Header className="app-header">
-          <Flex align="center" justify="space-between" gap={16} style={{ height: "100%" }}>
-            <Flex align="center" gap={12} className="header-location">
+          <div className="fx-header-bar">
+            <div className="fx-header-left">
               <Button
                 className="mobile-nav-trigger"
                 aria-label="打开导航"
                 type="text"
-                icon={<MenuIcon size={20} aria-hidden="true" />}
+                size="small"
+                icon={<MenuIcon size={18} aria-hidden="true" />}
                 onClick={() => setMobileNavigationOpen(true)}
               />
+              <Tooltip title={collapsed ? "展开导航" : "收起导航"}>
+                <Button
+                  className="sidebar-collapse"
+                  aria-label={collapsed ? "展开导航" : "收起导航"}
+                  type="text"
+                  size="small"
+                  icon={collapsed ? <PanelLeftOpen size={17} aria-hidden="true" /> : <PanelLeftClose size={17} aria-hidden="true" />}
+                  onClick={() => setCollapsed((value) => !value)}
+                />
+              </Tooltip>
+              <span className="fx-header-divider" aria-hidden="true" />
               <Breadcrumb
                 items={[
                   { title: currentGroup?.label ?? "Management" },
                   { title: current?.title ?? "页面不存在" },
                 ]}
               />
-            </Flex>
-            <Flex align="center" gap={8} className="header-account">
-              <Avatar size={30}>{userInitial}</Avatar>
-              <Typography.Text ellipsis title={userName}>{userName}</Typography.Text>
-            </Flex>
-          </Flex>
+            </div>
+
+            <div className="fx-header-right">
+              <button
+                type="button"
+                className="fx-cmdk-trigger"
+                aria-label="打开命令面板"
+                onClick={() => setCmdkOpen(true)}
+              >
+                <span><Search size={13} aria-hidden="true" />搜索...</span>
+                <kbd className="fx-kbd">⌘K</kbd>
+              </button>
+              {configState.data ? <ConfigSyncBadge state={configState.data} /> : null}
+              <Tooltip title={`服务端展示时区：${timeZone}`}>
+                <span className="fx-tz-pill fx-mono">{tzBrief}</span>
+              </Tooltip>
+              <Tooltip title={isDark ? "切换浅色主题" : "切换深色主题"}>
+                <Button
+                  aria-label={isDark ? "切换浅色主题" : "切换深色主题"}
+                  type="text"
+                  size="small"
+                  icon={isDark ? <Sun size={16} aria-hidden="true" /> : <Moon size={16} aria-hidden="true" />}
+                  onClick={toggleTheme}
+                />
+              </Tooltip>
+            </div>
+          </div>
         </Header>
         <Content>
           <DiskStatusBanner />
@@ -191,6 +287,16 @@ export function AppLayout() {
           </div>
         </Content>
       </Layout>
+
+      <CommandPaletteModal
+        open={cmdkOpen}
+        onClose={() => setCmdkOpen(false)}
+        onOpenSimulate={() => setSimulateOpen(true)}
+        onOpenProbe={() => setProbeOpen(true)}
+      />
+      <RouteSimulateModal open={simulateOpen} onClose={() => setSimulateOpen(false)} />
+      <UpstreamTestModal open={probeOpen} onClose={() => setProbeOpen(false)} />
+      <ChangePasswordModal open={passwordOpen} onClose={() => setPasswordOpen(false)} />
     </Layout>
   );
 }

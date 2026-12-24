@@ -47,7 +47,7 @@ describe("上游 JSON 内联映射", () => {
     const requests = mount();
     const dialog = await editLocal(user);
     const editor = within(dialog).getByLabelText("内联映射");
-    expect(within(dialog).getByText(/JSON 条目之间用英文逗号分隔/)).toBeInTheDocument();
+    expect(within(dialog).getByRole("button", { name: "JSON 语法提示" })).toBeInTheDocument();
     expect(editor).toHaveAttribute("spellcheck", "false");
     expect(editor).toHaveAttribute("placeholder", expect.stringContaining('"first.example"'));
     await user.clear(editor);
@@ -91,7 +91,7 @@ describe("上游 JSON 内联映射", () => {
 
     await selectFormat(user, dialog, "Hosts 行格式");
     await waitFor(() => expect(within(dialog).queryByText(/JSON 格式错误/)).not.toBeInTheDocument());
-    expect(within(dialog).queryByText(/JSON 条目之间用英文逗号分隔/)).not.toBeInTheDocument();
+    expect(within(dialog).queryByRole("button", { name: "JSON 语法提示" })).not.toBeInTheDocument();
     expect(editor).toHaveValue(hosts);
     await selectFormat(user, dialog, "JSON");
     expect(await within(dialog).findByText(/JSON 格式错误/)).toBeInTheDocument();

@@ -288,6 +288,11 @@ impl PolicyDnsCore {
         self.upstreams.len()
     }
 
+    /// 获取已构建的直接上游 connector，供管理面主动连通性探测复用真实代理与 TLS 链路。
+    pub(crate) fn direct_exchange(&self, id: &ConfigId) -> Option<Arc<dyn DnsExchange>> {
+        self.upstreams.direct.get(id).map(Arc::clone)
+    }
+
     pub fn cache(&self) -> &Arc<CacheFacade> {
         &self.cache
     }

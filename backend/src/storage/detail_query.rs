@@ -690,6 +690,179 @@ impl DetailShardStore {
         Ok(result)
     }
 
+    /// 针对近 1h/24h 窗口聚合来源分布、传输协议、RCODE 与上游延迟摘要；仅扫描窗口覆盖的日分片。
+    pub async fn aggregate_overview(
+        &self,
+        from_utc_millis: u64,
+        to_utc_millis: u64,
+        deadline: Deadline,
+    ) -> Result<DetailOverviewAggregate, PortError> {
+        if from_utc_millis >= to_utc_millis || to_utc_millis - from_utc_millis > 2 * 86_400_000 {
+            return Err(invalid("detail_overview.range"));
+        }
+        let from_i64 =
+            i64::try_from(from_utc_millis).map_err(|_| invalid("detail_overview.range"))?;
+        let to_i64 = i64::try_from(to_utc_millis).map_err(|_| invalid("detail_overview.range"))?;
+        let start_day = utc_day(from_utc_millis)?;
+        let end_day = utc_day(to_utc_millis.saturating_sub(1))?;
+        let mut agg = DetailOverviewAggregate::default();
+        let mut rcode_map: std::collections::BTreeMap<u8, u64> = std::collections::BTreeMap::new();
+        let mut upstream_map: std::collections::BTreeMap<String, (u64, u64, u64)> =
+            std::collections::BTreeMap::new();
+
+        for day in start_day..=end_day {
+            let Some(lease) = self.acquire_read(day, deadline).await? else {
+                continue;
+            };
+            agg.shards_scanned += 1;
+            let source_rows = deadline_future(
+                deadline,
+                "detail_overview.sources",
+                sqlx::query(
+                    "SELECT source, cache_status, COUNT(*) AS cnt \
+                     FROM resolve_log \
+                     WHERE event_time_utc_millis >= ? AND event_time_utc_millis < ? \
+                     GROUP BY source, cache_status",
+                )
+                .bind(from_i64)
+                .bind(to_i64)
+                .fetch_all(lease.pool()),
+            )
+            .await;
+            let source_rows = match source_rows {
+                Ok(Ok(rows)) => rows,
+                Ok(Err(_)) | Err(_) => {
+                    let _ = lease.close(deadline).await;
+                    return Err(unavailable("detail_overview.sources"));
+                }
+            };
+            for row in source_rows {
+                let source: String = row.try_get("source").unwrap_or_default();
+                let cache_status: String = row.try_get("cache_status").unwrap_or_default();
+                let cnt = row.try_get::<i64, _>("cnt").unwrap_or(0).max(0) as u64;
+                agg.total_queries = agg.total_queries.saturating_add(cnt);
+                if source == "cache" && cache_status == "stale" {
+                    agg.optimistic_hits = agg.optimistic_hits.saturating_add(cnt);
+                } else if source == "cache" {
+                    agg.cache_hits = agg.cache_hits.saturating_add(cnt);
+                } else if source == "hosts" {
+                    agg.hosts_hits = agg.hosts_hits.saturating_add(cnt);
+                } else if source == "upstream" {
+                    agg.upstream_queries = agg.upstream_queries.saturating_add(cnt);
+                } else {
+                    agg.other_queries = agg.other_queries.saturating_add(cnt);
+                }
+            }
+
+            let transport_rows = deadline_future(
+                deadline,
+                "detail_overview.transports",
+                sqlx::query(
+                    "SELECT transport, COUNT(*) AS cnt \
+                     FROM resolve_log \
+                     WHERE event_time_utc_millis >= ? AND event_time_utc_millis < ? \
+                     GROUP BY transport",
+                )
+                .bind(from_i64)
+                .bind(to_i64)
+                .fetch_all(lease.pool()),
+            )
+            .await;
+            if let Ok(Ok(rows)) = transport_rows {
+                for row in rows {
+                    let transport: String = row.try_get("transport").unwrap_or_default();
+                    let cnt = row.try_get::<i64, _>("cnt").unwrap_or(0).max(0) as u64;
+                    match transport.as_str() {
+                        "udp" => agg.transport_udp = agg.transport_udp.saturating_add(cnt),
+                        "tcp" => agg.transport_tcp = agg.transport_tcp.saturating_add(cnt),
+                        "doh" => agg.transport_doh = agg.transport_doh.saturating_add(cnt),
+                        _ => {}
+                    }
+                }
+            }
+
+            let rcode_rows = deadline_future(
+                deadline,
+                "detail_overview.rcodes",
+                sqlx::query(
+                    "SELECT rcode, COUNT(*) AS cnt \
+                     FROM resolve_log \
+                     WHERE event_time_utc_millis >= ? AND event_time_utc_millis < ? \
+                     GROUP BY rcode",
+                )
+                .bind(from_i64)
+                .bind(to_i64)
+                .fetch_all(lease.pool()),
+            )
+            .await;
+            if let Ok(Ok(rows)) = rcode_rows {
+                for row in rows {
+                    let code = row.try_get::<i64, _>("rcode").unwrap_or(0).clamp(0, 15) as u8;
+                    let cnt = row.try_get::<i64, _>("cnt").unwrap_or(0).max(0) as u64;
+                    *rcode_map.entry(code).or_default() += cnt;
+                }
+            }
+
+            let upstream_rows = deadline_future(
+                deadline,
+                "detail_overview.upstreams",
+                sqlx::query(
+                    "SELECT upstream_used_id, COUNT(*) AS cnt, \
+                            SUM(CASE WHEN failure_class IS NULL THEN 1 ELSE 0 END) AS ok_cnt, \
+                            SUM(duration_millis) AS sum_ms \
+                     FROM resolve_log \
+                     WHERE event_time_utc_millis >= ? AND event_time_utc_millis < ? \
+                       AND upstream_used_id IS NOT NULL \
+                     GROUP BY upstream_used_id",
+                )
+                .bind(from_i64)
+                .bind(to_i64)
+                .fetch_all(lease.pool()),
+            )
+            .await;
+            if let Ok(Ok(rows)) = upstream_rows {
+                for row in rows {
+                    let Ok(name) = row.try_get::<String, _>("upstream_used_id") else {
+                        continue;
+                    };
+                    if name.is_empty() {
+                        continue;
+                    }
+                    let cnt = row.try_get::<i64, _>("cnt").unwrap_or(0).max(0) as u64;
+                    let ok_cnt = row.try_get::<i64, _>("ok_cnt").unwrap_or(0).max(0) as u64;
+                    let sum_ms = row.try_get::<i64, _>("sum_ms").unwrap_or(0).max(0) as u64;
+                    let entry = upstream_map.entry(name).or_default();
+                    entry.0 = entry.0.saturating_add(cnt);
+                    entry.1 = entry.1.saturating_add(ok_cnt);
+                    entry.2 = entry.2.saturating_add(sum_ms);
+                }
+            }
+
+            lease.close(deadline).await?;
+        }
+
+        agg.rcodes = rcode_map.into_iter().collect();
+        let mut upstreams: Vec<DetailUpstreamOverview> = upstream_map
+            .into_iter()
+            .map(
+                |(name, (queries, successes, sum_ms))| DetailUpstreamOverview {
+                    name,
+                    queries,
+                    successes,
+                    avg_duration_ms: if queries > 0 {
+                        (sum_ms as f64) / (queries as f64)
+                    } else {
+                        0.0
+                    },
+                },
+            )
+            .collect();
+        upstreams.sort_by(|a, b| b.queries.cmp(&a.queries).then_with(|| a.name.cmp(&b.name)));
+        upstreams.truncate(8);
+        agg.upstreams = upstreams;
+        Ok(agg)
+    }
+
     fn available_from_utc_millis(&self) -> Result<Option<u64>, PortError> {
         let retired_before = self.retired_before();
         let entries = match std::fs::read_dir(self.root()) {
@@ -791,6 +964,30 @@ impl DetailShardStore {
             location: RecordLocation { day_utc, row_id },
         })
     }
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct DetailUpstreamOverview {
+    pub name: String,
+    pub queries: u64,
+    pub successes: u64,
+    pub avg_duration_ms: f64,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct DetailOverviewAggregate {
+    pub shards_scanned: u32,
+    pub total_queries: u64,
+    pub cache_hits: u64,
+    pub optimistic_hits: u64,
+    pub hosts_hits: u64,
+    pub upstream_queries: u64,
+    pub other_queries: u64,
+    pub transport_udp: u64,
+    pub transport_tcp: u64,
+    pub transport_doh: u64,
+    pub rcodes: Vec<(u8, u64)>,
+    pub upstreams: Vec<DetailUpstreamOverview>,
 }
 
 const SELECT_COLUMNS: &str = "SELECT * FROM resolve_log WHERE id = ?";

@@ -33,6 +33,8 @@
 > 2026-11-13 内存分析增量核对：基线 `ddbc49b` 加工作树，范围限系统页新增内存卡片、查询/采集状态、真实样本趋势与口径；本批证据和平台限制见下方内存分析小节，其余页面沿历史范围。
 >
 > 2026-11-26 配置读写增量核对：基线 `be19359` 加工作树，仅更新配置读取失败表现、操作 ID/未决操作删除及两条能力表行；保存结果与磁盘状态见[前端应用实现](application.md#配置保存与磁盘状态2026-11-26)，其余页面沿历史范围。
+>
+> 2026-12-24 全站 UI 重构增量核对：12 个受保护页面及登录/初始化页全部去除装饰性副标题与内联长段说明，配置模块统一迁移至右侧 `ConfigFormDrawer`、`SafeDeleteModal` 与真实入站引用计数，并接入 `service/overview`、`config/summary`、`route-simulate`、`upstream-test`、`resources/refresh` 与 `change-password`；验证边界见下方证据表。
 
 ## 路由与数据源
 
@@ -174,6 +176,7 @@ DNS 全局、上游、客户端、策略和规则各 ECS 编辑入口均支持 `
 | 局域网 HTTP 配置保存 | [共享 UUID v4](../../../frontend/src/shared/uuid/index.ts)、[client-view.ts](../../../frontend/src/modules/clients/client-view.ts) | 客户端 ID 经共享随机生成器生成，不依赖 `randomUUID`；当时配置保存、外部变化采用和文件还原的 `createOperationId` 已于 2026-11-26 随 operation 删除，配置保存不再需要操作 ID | 2026-11-07 Windows：完整前端 38 文件 223 项 Vitest、typecheck 与生产构建通过；新增固定随机字节与真实随机源用例，断言 UUID 版本/variant 位、零填充和调用关系；App 用例禁用 `randomUUID` 后完成上游组编辑、只发出一次 apply 并显示成功，操作回读和确认测试保持通过 | 保存验证使用 jsdom/MSW，不代表用户部署实例或真实局域网浏览器验收；未改动 Clipboard API 兼容性 |
 | 上游 JSON 格式提示与保存拦截 | [UpstreamsPage](../../../frontend/src/modules/upstreams/UpstreamsPage.tsx)、[hosts-json](../../../frontend/src/modules/upstreams/hosts-json.ts) | `/upstreams` 的 Hosts JSON 内联映射增加格式说明、示例、语法位置提示和顶层对象检查；仅表单校验成功后提交，格式切换重新校验 | 2026-11-07 Windows：新增 19 项校验单测与 3 项页面用例通过，完整前端 40 文件 245 项 Vitest、typecheck 和生产构建通过；覆盖缺逗号、尾逗号、单引号、注释、未闭合括号、非对象顶层、位置文案差异、错误零请求、修正后原文提交和 Hosts/JSON 切换 | 页面验证为 jsdom/MSW；未进行真实浏览器或线上部署验收；不替代后端记录语义校验 |
 | DoH 路由提示与客户端 ID 地址生成 | [ListenersPage](../../../frontend/src/modules/listeners/ListenersPage.tsx)、[App.test.tsx](../../../frontend/src/app/App.test.tsx)、[client-view](../../../frontend/src/modules/clients/client-view.ts) | `/listeners` 说明裸路径可选 ID、显式模板必填及优先级；客户端确认弹窗同时支持裸路由和显式模板地址，按序去重、不改配置 | 2026-11-08 Windows，`bfece26` 加本次工作树，Node 26.8.1 / pnpm 11.25.0：`pnpm run typecheck` 通过，`pnpm run test --maxWorkers=1` 完整 42 文件 256 项通过。应用用例保留真实点击、弹窗及四项说明断言；辅助函数测试覆盖隐式/显式去重、根路径、尾随斜杠、中间占位符和原配置不变 | 首次与后端并发跑全量时，初始化和旧分片恢复两个用例未在等待期内找到 Dashboard 标题（254 通过、2 失败）；单 worker 复测全部通过，未放宽超时或断言。验证为 jsdom/MSW，未复跑生产构建、Ubuntu Actions、真实浏览器或线上服务；后端证据见[DNS 管线](../backend/dns-pipeline.md#能力与证据) |
+| 全站低噪音 UI 与二级交互升级（2026-12-24） | 12 业务页面 + `LoginPage` / `InitializePage` + `MetricsTrendChart` + `MemoryAnalysisCard` + 6 类二级弹窗组件 | `DashboardPage` 去除局部深色开关并新增三列分析行（1h/24h 来源分布环形图、上游平均延迟与测速入口、数据面摘要与存储占比条）、趋势图支持图例显隐切换；`StrategiesPage`/`UpstreamsPage`/`ListenersPage`/`DnsSettingsPage`/`RuleSetsPage`/`HostsPage`/`ClientsPage`/`ProxiesPage`/`SystemSettingsPage` 统一去除副标题标语，改用右侧抽屉、安全删除、真实 `inbound_references`、`InfoTip` 悬浮说明，并分别接入路由模拟、上游测速、手动刷新资源与管理员改密；`MemoryAnalysisCard` 去除行内冗余长句 | 2026-12-24 Windows（Node 26.8.1 / pnpm 11.25.0）：`pnpm run typecheck`、`pnpm run test:contract:v2`（10 项）、全量 `pnpm run test`（47 文件 333 项）与 `pnpm run build` 通过；`App.test.tsx`、`UpstreamsPage.test.tsx`、`DashboardPage.test.tsx`、`Overlays.test.tsx` 覆盖 InfoTip 悬浮、安全删除拦截/提交、路由模拟、上游测速、命令面板与改密 | 均为 jsdom/MSW 与构建期验证，未执行真实浏览器四视口目视或 live 后端联合交互验收 |
 
 P4 完整 Vitest 为 23 文件 99 项，v2 schema contract 4 项、typecheck 与 production build 通过。Windows 使用 `_fluxdns/p4-live/` ConfigV2 和内嵌 debug binary 完成真实登录、Bearer ticket、UDP/SQLite/HTTP/WS、断线 replay、会话失效、稳定详情以及桌面/390×844 验收，浏览器 Console 无 error/warning。P3 配置验收仍见[前端应用](application.md#p3-联合验收2026-09-08)，P4 安全和实时证据见[共享实时连接](application.md#p4-共享实时连接2026-09-09)。
 

@@ -251,6 +251,10 @@ impl Writer<'_> {
         else {
             return Ok(false);
         };
+        // 删空列表时需写成 `[]`，交给整段替换以避免留下空值 null。
+        if next_items.is_empty() {
+            return Ok(false);
+        }
         let Some((indent, spans)) = layout::scan_items(self.text, section) else {
             return Ok(false);
         };

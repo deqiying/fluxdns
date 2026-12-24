@@ -59,3 +59,11 @@ export async function logout(): Promise<void> {
     clearAccessSession();
   }
 }
+
+export async function changePassword(payload: { current_password: string; new_password: string }): Promise<Session> {
+  const response = await apiV2Request<AuthSession>("/auth/change-password", {
+    method: "POST",
+    body: payload,
+  });
+  return acceptAuthSession(response);
+}

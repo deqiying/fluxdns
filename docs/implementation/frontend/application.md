@@ -17,6 +17,8 @@
 > 2026-11-08 错误传递增量核对：基线 `d208820` 加本次工作树，仅核对 HTTP/operation 诊断解析与前端错误入口；其余范围沿用原记录。
 >
 > 2026-11-26 配置读写增量核对：基线 `be19359` 加工作树，重写配置交互基础、配置保存与磁盘状态、系统页需重启提示及相关能力表行；外部差异与组合采用说明随实现删除。
+>
+> 2026-12-24 UI 交互重构增量核对：工作树新增全站浅/深色 `ThemeProvider` 与 `design-tokens.css`、重构 `AppLayout` 零遮挡顶栏/侧栏壳层及六类二级弹窗/抽屉组件（`ConfigFormDrawer`、`SafeDeleteModal`、`RouteSimulateModal`、`UpstreamTestModal`、`CommandPaletteModal`、`ChangePasswordModal`、`InfoTip`），同步更新 `diagnostics.ts`、`config/api.ts`、`auth/api.ts` 与 MSW 夹具；本轮验证为类型检查、OpenAPI v2 契约、全量 Vitest、生产构建及内嵌二进制编译，未做真实浏览器视觉与跨平台验收。
 
 ## 入口
 
@@ -208,6 +210,7 @@ FC-02 定向 Vitest 共 27 项，覆盖 v2 Bearer 路径、字段错误、配置
 | 磁盘状态与冲突处理 | DiskStatusBanner、`useConfigDiskAction`、`useConfigSave` 冲突分支 | `AppLayout` 全局提示条、各配置页同步徽标 | [DiskStatusBanner 测试](../../../frontend/src/shared/components/DiskStatusBanner.test.tsx)、[保存测试](../../../frontend/src/shared/config/save.test.tsx)；2026-11-26 真实浏览器外改提示、重新加载与“重新加载后继续编辑” | 文件变化以 HTTP 轮询/聚焦刷新发现，WS 只推送摘要变化 |
 | 系统运行状态 | system Page/hooks/api、共享 formatters | `/system-runtime` 读取唯一 v2 进程指标及基础信息 | FC-14 测试及 Windows 真实浏览器/后端可用样本；P3 窄屏无溢出 | 真实不可用 OS 样本和 Linux 未做浏览器验收 |
 | 测试定时器收尾清理 | [setup.ts](../../../frontend/src/test/setup.ts) 的 `pendingTimers` 包装与 `afterAll` 清理 | `vitest run` 的每个测试文件 setup 生效；release workflow 的 frontend job 在该 setup 上执行 `pnpm run test` | 2026-09-30：改前用临时观测统计，31 个文件中 10 个在收尾时仍有未清理定时器（延迟 0/10/100ms，单文件最多 191 个）；改后 `pnpm run test` 连续两次 31 文件 176 项通过，`pnpm run typecheck` 与生产构建通过，收尾均为清除后归零 | 只包装 `setTimeout`，未覆盖 `requestAnimationFrame`／`setInterval`；本机未复现 CI 的未处理错误（本地观测到 0 次拆除后触发），修复效果需下一次 Actions 运行确认 |
+| 全站主题与二级弹窗体系（2026-12-24） | [theme.tsx](../../../frontend/src/app/theme.tsx)、[design-tokens.css](../../../frontend/src/styles/design-tokens.css)、[AppLayout.tsx](../../../frontend/src/shared/components/AppLayout.tsx)、[ConfigFormDrawer.tsx](../../../frontend/src/shared/components/ConfigFormDrawer.tsx)、[SafeDeleteModal.tsx](../../../frontend/src/shared/components/SafeDeleteModal.tsx)、[DiagnosticModals.tsx](../../../frontend/src/shared/components/DiagnosticModals.tsx)、[CommandPaletteModal.tsx](../../../frontend/src/shared/components/CommandPaletteModal.tsx)、[ChangePasswordModal.tsx](../../../frontend/src/shared/components/ChangePasswordModal.tsx)、[InfoTip.tsx](../../../frontend/src/shared/components/InfoTip.tsx) | `AppProviders` 包装全站浅/深色 Ant Design 与 CSS 令牌；`AppLayout` 顶栏左侧提供折叠按钮、`⌘K` 命令面板、全局 `ConfigSyncBadge`、服务端时区偏移与主题切换，侧栏折叠态仅保留居中品牌图标，底部提供改密与登出；9 个配置页统一采用抽屉与安全删除弹窗，[diagnostics.ts](../../../frontend/src/shared/api/diagnostics.ts) 接入新增 6 个 v2 端点 | 2026-12-24 Windows（Node 26.8.1 / pnpm 11.25.0 / Rust 1.98.0）：`pnpm run generate:api`、`pnpm run typecheck`、`pnpm run test:contract:v2`（10 项）、全量 `pnpm run test`（47 文件 333 项，含新增 [Overlays.test.tsx](../../../frontend/src/shared/components/Overlays.test.tsx) 5 项）与 `pnpm run build` 均通过；仅用户显式切换主题时写入 `localStorage`，初始加载保持 `localStorage.length === 0` | 本轮未执行真实浏览器多视口目视、深浅色对比度实测或独立 live 进程端到端验收；既有 jsdom Node `localStorage` 实验性警告与 Ant Design `Alert` 弃用提示仍存在 |
 
 当前完整前端、release、浏览器及端到端证据统一见 [WebUI 联合验收](../webui-acceptance.md)。上节带日期的 P1-P4 数量是历史批次结果；平台与原生触控限制不由 mock 或组件测试替代。
 

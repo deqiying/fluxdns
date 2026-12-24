@@ -271,34 +271,32 @@ describe("application routes", () => {
     expect(screen.getAllByText("1/1 接受中")).toHaveLength(2);
   });
 
-  it("DoH 编辑器说明裸路径可选 ID 和显式模板必填规则", async () => {
+  it("DoH 编辑器通过 InfoTip 提示裸路径可选 ID 和显式模板必填规则", async () => {
     const user = userEvent.setup();
     setMockAuthenticated(true);
     renderApp("/listeners");
-    // 使用显式 aria-label，避免异步加载期间的全页角色枚举拖慢 CI；仍点击真实编辑按钮。
     await user.click(await screen.findByLabelText("编辑监听入口 https"));
     const dialog = await screen.findByRole("dialog", { name: "编辑监听入口" });
-    expect(within(dialog).getByText(/裸路径可直接访问（按来源 IP 识别客户端），也可追加一个非空客户端 ID/)).toBeInTheDocument();
-    expect(within(dialog).getByText("{client_id}")).toBeInTheDocument();
-    expect(within(dialog).getByText(/必须填写，不接受省略该段的短路径/)).toBeInTheDocument();
-    expect(within(dialog).getByText(/固定路径段优先，同形时显式模板优先/)).toBeInTheDocument();
+    const tipTrigger = within(dialog).getByRole("button", { name: "DoH 路由路径说明" });
+    await user.hover(tipTrigger);
+    expect(await screen.findByText(/裸路径可直接访问（按来源 IP 识别客户端），也可追加一个非空客户端 ID/)).toBeInTheDocument();
   });
 
-  it("监听入口标题区只保留同构短句和同步状态", async () => {
+  it("监听入口标题区去除冗余副标题并由全局顶栏展示同步状态", async () => {
     const user = userEvent.setup();
     setMockAuthenticated(true);
     renderApp("/listeners");
-    expect(await screen.findByText("每一处监听，稳定待命。")).toBeInTheDocument();
-    const badge = await screen.findByRole("status", { name: "配置同步状态：已同步" });
+    expect(await screen.findByPlaceholderText("搜索监听入口名称")).toBeInTheDocument();
+    expect(screen.getByRole("heading", { name: "监听入口", level: 2 })).toBeInTheDocument();
+    expect(screen.queryByText("每一处监听，稳定待命。")).not.toBeInTheDocument();
+    const badge = await screen.findByLabelText("配置同步状态：已同步");
+    expect(badge).toHaveAttribute("role", "status");
     expect(badge).toHaveClass("config-sync-badge-synced");
-    // 标题区不再暴露 revision，避免与 服务状态／解析记录 的标题区风格分叉。
     expect(screen.queryByText(/活动版本|文件版本/)).not.toBeInTheDocument();
-    expect(screen.getByRole("button", { name: "添加监听入口" })).toBeInTheDocument();
-    // 搜索、空态与弹窗标题同批转为中文，防止只改按钮的半途状态回归。
-    expect(screen.getByPlaceholderText("搜索监听入口名称")).toBeInTheDocument();
-    await user.click(screen.getByRole("button", { name: "添加监听入口" }));
+    const addBtn = screen.getByText("添加监听入口").closest("button")!;
+    expect(addBtn).toBeInTheDocument();
+    await user.click(addBtn);
     expect(await screen.findByRole("dialog", { name: "添加监听入口" })).toBeInTheDocument();
-    // 样式钩子：页面级与胶囊 class 必须存在，否则标题区规则会静默失效。
     expect(document.querySelector(".listener-page .page-heading")).not.toBeNull();
     expect(document.querySelector(".config-sync-badge")).not.toBeNull();
   });
@@ -385,9 +383,9 @@ describe("application routes", () => {
     setMockAuthenticated(true);
     renderApp("/system-settings");
     expect(await screen.findByRole("heading", { name: "系统配置", level: 2 })).toBeInTheDocument();
-    expect(await screen.findByText("活动源配置中的只读路径表达")).toBeInTheDocument();
     expect(await screen.findByText("D:/Projects/Rust/fluxdns/_fluxdns/statistics.db")).toBeInTheDocument();
     expect(screen.getByText("http://127.0.0.1:8080")).toBeInTheDocument();
+    expect(within(screen.getByRole("main")).getByRole("button", { name: "修改密码" })).toBeInTheDocument();
     await user.click(screen.getByRole("button", { name: "编辑日志" }));
     expect(await screen.findByRole("dialog", { name: "编辑日志" })).toBeInTheDocument();
     expect(screen.getByLabelText("日志文件")).toHaveValue("./logs/fluxdns.log");

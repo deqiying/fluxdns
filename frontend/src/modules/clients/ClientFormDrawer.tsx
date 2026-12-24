@@ -1,10 +1,11 @@
 import { useEffect, useState, type ReactNode } from "react";
-import { Alert, App, Button, Drawer, Form, Input, Segmented, Select, Space, Typography, type FormProps } from "antd";
+import { Alert, App, Button, Drawer, Form, Input, Segmented, Select, Space, type FormProps } from "antd";
 import type { Rule } from "antd/es/form";
-import { Check, Lock, Pencil, RefreshCw, Save, Undo2 } from "lucide-react";
+import { Check, Lock, Pencil, RefreshCw, Save, Trash2, Undo2 } from "lucide-react";
 import type { components } from "@/shared/api/generated-v2";
 import { ConfigFormFeedback } from "@/shared/components/ConfigFormModal";
 import { DurationInput, durationOptionalRules } from "@/shared/components/DurationInput";
+import { InfoTip } from "@/shared/components/InfoTip";
 import { clientEditValue } from "@/shared/config/contract";
 import { normalizeDuration } from "@/shared/config/form-values";
 import { useConfigSave } from "@/shared/config/hooks";
@@ -38,6 +39,7 @@ interface ClientFormDrawerProps {
   routeTemplates: string[];
   configDigest?: string;
   moduleDigest?: string;
+  onDelete?: () => void;
   onClose: () => void;
   /** 保存成功后回传最终名称，由列表负责关闭抽屉与短暂高亮。 */
   onSaved: (name: string) => void;
@@ -73,7 +75,7 @@ const requiredMark: FormProps["requiredMark"] = (label, { required }) => (
   </>
 );
 
-export function ClientFormDrawer({ target, items, strategyOptions, routeTemplates, configDigest, moduleDigest, onClose, onSaved }: ClientFormDrawerProps) {
+export function ClientFormDrawer({ target, items, strategyOptions, routeTemplates, configDigest, moduleDigest, onDelete, onClose, onSaved }: ClientFormDrawerProps) {
   const { modal, message } = App.useApp();
   const mutation = useConfigSave();
   const [form] = Form.useForm<ClientFormValues>();
@@ -154,7 +156,6 @@ export function ClientFormDrawer({ target, items, strategyOptions, routeTemplate
   };
 
   const revalidateClientId = () => {
-    // 校验结果直接显示在字段下方，这里无需再处理拒绝。
     void form.validateFields(["client_id"]).catch(() => undefined);
   };
 
@@ -186,7 +187,6 @@ export function ClientFormDrawer({ target, items, strategyOptions, routeTemplate
     try {
       values = await form.validateFields();
     } catch {
-      // 字段错误已内联展示，保留草稿等待修正。
       return;
     }
     const common = {
@@ -221,9 +221,9 @@ export function ClientFormDrawer({ target, items, strategyOptions, routeTemplate
         {idChanged && originalId ? <span title={originalId}>原 ID：<code>{abbreviateId(originalId)}</code></span> : null}
       </span>
     )
-    : "终端的请求身份：DoH 路径中的 {client_id} 段或精确 ID 匹配";
+    : undefined;
 
-  const footerStatus = dirty ? (idChanged ? "客户端 ID 将被修改，保存时需确认" : "有未保存的修改") : "";
+  const footerStatus = dirty ? (idChanged ? "ID 已修改，保存需确认" : "未保存") : "";
 
   return (
     <Drawer
@@ -235,18 +235,20 @@ export function ClientFormDrawer({ target, items, strategyOptions, routeTemplate
       mask={{ closable: !busy }}
       closable={{ placement: "end", disabled: busy }}
       onClose={requestClose}
-      title={(
-        <div className="client-drawer-title">
-          <span>{creating ? "添加客户端" : "编辑客户端"}</span>
-          <Typography.Text type="secondary">修改先应用到运行时，再写入配置文件</Typography.Text>
-        </div>
-      )}
+      title={creating ? "添加客户端" : "编辑客户端"}
       footer={(
         <div className="client-drawer-footer">
-          <span className={`client-drawer-status${dirty ? " client-drawer-status-dirty" : ""}`}>{footerStatus}</span>
+          <div className="fx-drawer-footer-left">
+            {onDelete ? (
+              <Button danger type="text" icon={<Trash2 size={15} aria-hidden="true" />} disabled={busy} onClick={onDelete}>
+                删除
+              </Button>
+            ) : null}
+            <span className={`client-drawer-status${dirty ? " client-drawer-status-dirty" : ""}`}>{footerStatus}</span>
+          </div>
           <Space>
             <Button disabled={busy} onClick={requestClose}>取消</Button>
-            <Button type="primary" icon={<Save size={16} aria-hidden="true" />} loading={busy} disabled={busy || !!pendingConfirm} onClick={() => void submit()}>保存</Button>
+            <Button type="primary" icon={<Save size={15} aria-hidden="true" />} loading={busy} disabled={busy || !!pendingConfirm} onClick={() => void submit()}>保存</Button>
           </Space>
         </div>
       )}
@@ -254,7 +256,11 @@ export function ClientFormDrawer({ target, items, strategyOptions, routeTemplate
       <ConfigFormFeedback open={target !== null} error={mutation.error} form={form} module="clients" fieldAliases={clientFieldAliases} configDigest={configDigest} moduleDigest={moduleDigest} />
       <Form form={form} layout="vertical" requiredMark={requiredMark} onValuesChange={() => setDirty(true)} onFieldsChange={trackIdMeta}>
         <div className="client-form-section">基本信息</div>
-        <Form.Item name="name" label="管理名称" rules={[{ required: true, message: "管理名称不能为空" }, { max: 128, message: "最多 128 个字符" }]} extra="界面展示与策略引用使用的唯一名称，最多 128 字符">
+        <Form.Item
+          name="name"
+          label={<>管理名称<InfoTip text="界面展示与策略引用使用的唯一名称，最多 128 字符" /></>}
+          rules={[{ required: true, message: "管理名称不能为空" }, { max: 128, message: "最多 128 个字符" }]}
+        >
           <Input />
         </Form.Item>
 
@@ -263,6 +269,7 @@ export function ClientFormDrawer({ target, items, strategyOptions, routeTemplate
           <span className="client-id-head-label">
             <label htmlFor="client_id">客户端 ID</label>
             <span className="client-required-mark" aria-hidden="true" />
+            <InfoTip text="终端请求身份：DoH 路径中的 {client_id} 段或精确 ID 匹配" />
             {idChanged ? <span className="client-id-changed">已修改</span> : null}
           </span>
           {creating ? null : idUnlocked
@@ -308,7 +315,10 @@ export function ClientFormDrawer({ target, items, strategyOptions, routeTemplate
         ) : null}
 
         <div className="client-form-section">匹配规则</div>
-        <Form.Item name="ips" label={<>IP / CIDR<span className="client-optional-mark">（可选）</span></>} extra="优先按客户端 ID 匹配；未命中时按最长 CIDR 前缀匹配">
+        <Form.Item
+          name="ips"
+          label={<>IP / CIDR<span className="client-optional-mark">（可选）</span><InfoTip text="优先按客户端 ID 匹配；未命中时按最长 CIDR 前缀匹配" /></>}
+        >
           <Select mode="tags" tokenSeparators={[","]} placeholder="输入地址后回车" className="client-ip-select" />
         </Form.Item>
 
@@ -318,7 +328,7 @@ export function ClientFormDrawer({ target, items, strategyOptions, routeTemplate
         </Form.Item>
         <div className="client-override-panel">
           <OverrideRow label="缓存" name="cache_mode" options={CACHE_OPTIONS} />
-          <OverrideRow label="TTL" name="ttl_mode" options={TTL_OPTIONS}>
+          <OverrideRow label="TTL" name="ttl_mode" options={TTL_OPTIONS} tip="留空表示不设置，0s 表示不设限">
             {ttlMode === "enabled" ? (
               <div className="client-override-pair">
                 <Form.Item name="ttl_min" label="最小 TTL" rules={durationOptionalRules}><DurationInput label="最小 TTL" /></Form.Item>
@@ -334,9 +344,6 @@ export function ClientFormDrawer({ target, items, strategyOptions, routeTemplate
             ) : null}
           </OverrideRow>
         </div>
-        <Typography.Paragraph type="secondary" className="client-override-note">
-          “继承”表示沿用策略或全局配置；留空 TTL 边界表示不设置，0s 表示不设限
-        </Typography.Paragraph>
       </Form>
       <ClientIdConfirmModal
         open={pendingConfirm !== null}
@@ -354,16 +361,20 @@ interface OverrideRowProps {
   label: string;
   name: "cache_mode" | "ttl_mode" | "ecs_mode";
   options: { label: string; value: string }[];
+  tip?: string;
   children?: ReactNode;
 }
 
 /** 常用覆盖项使用分段控件；ECS 选项较长，使用下拉框避免窄屏横向溢出。 */
-function OverrideRow({ label, name, options, children }: OverrideRowProps) {
+function OverrideRow({ label, name, options, tip, children }: OverrideRowProps) {
   const labelId = `client-${name}-label`;
   return (
     <div className="client-override-row">
       <div className="client-override-head">
-        <span id={labelId}>{label}</span>
+        <span id={labelId} style={{ display: "inline-flex", alignItems: "center" }}>
+          {label}
+          {tip ? <InfoTip text={tip} /> : null}
+        </span>
         <Form.Item name={name} noStyle>
           {name === "ecs_mode" ? <Select size="small" options={options} aria-labelledby={labelId} style={{ flex: 1, minWidth: 0, maxWidth: 260 }} /> : <Segmented size="small" options={options} aria-labelledby={labelId} />}
         </Form.Item>

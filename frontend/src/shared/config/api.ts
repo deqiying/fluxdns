@@ -6,6 +6,7 @@ type Schemas = components["schemas"];
 export type ConfigModule = Schemas["ConfigModule"];
 export type ConfigRead = Schemas["ConfigRead"];
 export type ConfigState = Schemas["ConfigState"];
+export type ConfigSummary = Schemas["ConfigSummary"];
 export type SystemConfigRead = Schemas["SystemConfigRead"];
 // OpenAPI 的默认布尔值由后端填充；生成类型将其视为已填充。
 type GeneratedSaveRequest = Schemas["SaveRequest"];
@@ -16,6 +17,10 @@ const PREPARE_TIMEOUT_MS = 40_000;
 
 export function fetchConfigState(signal?: AbortSignal): Promise<ConfigState> {
   return apiV2Request("/config/state", { signal });
+}
+
+export function fetchConfigSummary(signal?: AbortSignal): Promise<ConfigSummary> {
+  return apiV2Request("/config/summary", { signal });
 }
 
 export function fetchConfigModule(module: ConfigModule, signal?: AbortSignal): Promise<ConfigRead> {

@@ -113,9 +113,8 @@ function ModuleTable({ data }: { data: MemoryAnalysis }) {
         return <tr key={id}><th scope="row"><span>{moduleLabels[id]}</span>{id === "rules" && module && module.rules.length > 0 ? <RulesDetails module={module} /> : null}</th>
           <td data-label="实测 / 已知载荷" className="memory-module-value">{bytes !== null ? formatMemoryBytes(bytes) : module?.state === "busy" ? "忙碌，暂不可用" : "未采集"}</td>
           <td data-label="较上次" className="memory-module-delta">{delta === null ? "不可比" : `${delta > 0n ? "+" : ""}${formatMemoryBytes(delta)}`}</td>
-          <td data-label="采集口径" className="memory-module-basis"><span className="memory-badge" data-kind={badge.kind}>{badge.label}</span>
+          <td data-label="采集口径" className="memory-module-basis"><span className="memory-badge" data-kind={badge.kind} title={note}>{badge.label}</span>
             {module ? <ModuleCounters module={module} /> : null}
-            {note ? <p>{note}</p> : null}
           </td></tr>;
       })}
     </tbody></table>

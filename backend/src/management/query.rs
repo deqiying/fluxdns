@@ -13,9 +13,9 @@ use time::Date;
 
 use super::config_query;
 use super::contract::{
-    ConfigModule, ConfigRead, ConfigState, DecimalU64, ErrorCode, ProcessMetrics, RetentionPreview,
-    RetentionPreviewRequest, RetentionStatus as RetentionStatusResponse, ServiceMetrics,
-    SystemConfigRead,
+    ConfigModule, ConfigRead, ConfigState, ConfigSummary, DecimalU64, ErrorCode, ProcessMetrics,
+    RetentionPreview, RetentionPreviewRequest, RetentionStatus as RetentionStatusResponse,
+    ServiceMetrics, SystemConfigRead,
 };
 use super::metrics::MetricsOwner;
 use super::router::{AuthServices, RequestId, internal_error, v2_error_response};
@@ -83,6 +83,21 @@ impl ManagementQueryService {
         Arc::clone(&self.detail_store)
     }
 
+    pub(super) fn coordinator(&self) -> Arc<RuntimeCoordinator> {
+        Arc::clone(&self.coordinator)
+    }
+
+    pub(super) async fn retention_overview(
+        &self,
+        store: &Arc<crate::config::store::ConfigStore>,
+    ) -> Option<(u64, u64)> {
+        let status = self.retention(store).await.ok()?;
+        Some((
+            status.detail_bytes.as_u64(),
+            status.policy.retention.reference_size_bytes,
+        ))
+    }
+
     pub(super) async fn project_committed_records(
         &self,
         store: &Arc<crate::config::store::ConfigStore>,
@@ -97,6 +112,13 @@ impl ManagementQueryService {
         store: &Arc<crate::config::store::ConfigStore>,
     ) -> Result<ConfigState, ErrorCode> {
         config_query::configuration_state(store)
+    }
+
+    async fn config_summary(
+        &self,
+        store: &Arc<crate::config::store::ConfigStore>,
+    ) -> Result<ConfigSummary, ErrorCode> {
+        config_query::configuration_summary(store, &self.coordinator)
     }
 
     async fn config_module(
@@ -199,6 +221,7 @@ pub(crate) fn routes() -> Router<Arc<AuthServices>> {
         .route("/api/v2/system/memory", get(get_memory_analysis))
         .route("/api/v2/system/memory/snapshot", post(post_memory_snapshot))
         .route("/api/v2/config/state", get(get_config_state))
+        .route("/api/v2/config/summary", get(get_config_summary))
         .route("/api/v2/config/system", get(get_system_config))
         .route("/api/v2/config/modules/{module}", get(get_config_module))
         .route("/api/v2/retention", get(get_retention))
@@ -275,6 +298,19 @@ async fn get_config_state(
     };
     v2_result(
         queries.config_state(&services.config_store).await,
+        &request_id,
+    )
+}
+
+async fn get_config_summary(
+    State(services): State<Arc<AuthServices>>,
+    Extension(request_id): Extension<RequestId>,
+) -> Response {
+    let Some(queries) = &services.queries else {
+        return v2_error_response(ErrorCode::ServiceUnavailable, &request_id);
+    };
+    v2_result(
+        queries.config_summary(&services.config_store).await,
         &request_id,
     )
 }

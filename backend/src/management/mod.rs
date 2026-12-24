@@ -6,6 +6,7 @@ mod auth;
 mod config_api;
 mod config_query;
 pub(crate) mod contract;
+mod diagnostics;
 mod errors;
 mod events;
 mod memory;

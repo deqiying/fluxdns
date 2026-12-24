@@ -3,7 +3,7 @@ import { useMutation, useQuery, useQueryClient, type QueryClient } from "@tansta
 import { App, Button, Space } from "antd";
 import { getSummaryPollInterval } from "@/app/query-client";
 import { ApiError, getSafeErrorMessage, parseDiagnostic } from "@/shared/api/errors";
-import { fetchConfigModule, fetchConfigState, persistConfig, reloadConfig, saveConfig, type ConfigModule, type ConfigState, type SaveRequest } from "./api";
+import { fetchConfigModule, fetchConfigState, fetchConfigSummary, persistConfig, reloadConfig, saveConfig, type ConfigModule, type ConfigState, type SaveRequest } from "./api";
 import { configInvalidationKeys, configKeys } from "./query-keys";
 
 type Confirm = ReturnType<typeof App.useApp>["modal"]["confirm"];
@@ -22,6 +22,15 @@ export function useConfigState() {
     queryFn: ({ signal }) => fetchConfigState(signal),
     refetchInterval: () => getSummaryPollInterval(),
     refetchOnWindowFocus: "always",
+  });
+}
+
+/** 轻量全模块计数与数据面摘要，供侧栏、命令面板与 Dashboard 使用。 */
+export function useConfigSummary() {
+  return useQuery({
+    queryKey: configKeys.summary(),
+    queryFn: ({ signal }) => fetchConfigSummary(signal),
+    refetchInterval: () => getSummaryPollInterval(),
   });
 }
 

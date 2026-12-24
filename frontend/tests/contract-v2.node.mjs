@@ -55,6 +55,8 @@ test("内存分析区分 OS 实测、已知载荷和计费权重，未采集不�
 
 test("schema 拒绝只读字段、非法身份、旧字段和类型残留", () => {
   const saveValidator = ajv.getSchema("fluxdns-v2#/$defs/SaveRequest");
+  assert.equal(saveValidator({...fixtures.save_request, changes: [{module: "clients", change: {action: "delete", name: "desktop"}}]}), true);
+  assert.equal(saveValidator({...fixtures.save_request, changes: [{module: "strategy", change: {action: "delete", name: "default"}}]}), true);
   const invalidChanges = [
     {module: "work", change: {path: "other"}},
     {module: "clients", change: {action: "update", original_name: "desktop", value: {name: "renamed", client_id: "bad id"}}},
@@ -84,6 +86,7 @@ test("全部 schema 可编译，v2 不声明角色/通用 YAML/顶层删除接�
   assert.equal(openapi["x-implementation"], "staged");
   assert.deepEqual(openapi["x-implemented-operations"], [
     "getConfigState",
+    "getConfigSummary",
     "getSystemConfig",
     "getConfigModule",
     "saveConfig",
@@ -92,11 +95,16 @@ test("全部 schema 可编译，v2 不声明角色/通用 YAML/顶层删除接�
     "getRetentionStatus",
     "previewRetention",
     "getServiceMetrics",
+    "getServiceOverview",
     "getProcessMetrics",
     "getMemoryAnalysis",
     "collectMemorySnapshot",
     "searchQueries",
     "getQueryDetail",
+    "simulateRoute",
+    "testUpstream",
+    "refreshResources",
+    "changePassword",
     "issueWebSocketTicket",
     "subscribeEvents",
   ]);

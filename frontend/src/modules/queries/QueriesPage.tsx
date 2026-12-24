@@ -305,7 +305,6 @@ function QueriesContent({ timeZone, preferences, updatePreferences }: { timeZone
     <div className="query-page">
     <PageFrame
       title="解析记录"
-      description="每一次请求，清晰可循。"
       actions={(
         <Space className="query-live-control" size={10} wrap>
           <Switch aria-label="自动刷新" checked={autoRefresh} onChange={(autoRefresh) => updatePreferences({ autoRefresh })} />

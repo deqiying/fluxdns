@@ -2,10 +2,11 @@ import { useEffect, useMemo, useState } from "react";
 import { Button, Form, Input, InputNumber, Segmented, Select, Space, Table, Tag, Tooltip, Typography, type TableColumnsType } from "antd";
 import { Pencil, Plus, Search, Trash2 } from "lucide-react";
 import type { components } from "@/shared/api/generated-v2";
-import { ConfigFormModal } from "@/shared/components/ConfigFormModal";
-import { ConfigSyncBadge } from "@/shared/components/ConfigStateSummary";
+import { ConfigFormDrawer } from "@/shared/components/ConfigFormDrawer";
+import { InfoTip } from "@/shared/components/InfoTip";
 import { PageFrame } from "@/shared/components/PageFrame";
 import { PageState } from "@/shared/components/PageState";
+import { SafeDeleteModal } from "@/shared/components/SafeDeleteModal";
 import { useConfigSave, useConfigModule, useConfigState } from "@/shared/config/hooks";
 
 type Schemas = components["schemas"];
@@ -58,9 +59,11 @@ export function ListenersPage() {
   const [form] = Form.useForm<ListenerFormValues>();
   const formType = Form.useWatch("type", form);
   const [editing, setEditing] = useState<Listener | "create" | null>(null);
+  const [deleting, setDeleting] = useState<string | null>(null);
   const [dirty, setDirty] = useState(false);
   const [search, setSearch] = useState("");
   const items = useMemo(() => query.data?.values.flatMap((item) => item.module === "listener" ? [item.value] : []) ?? [], [query.data]);
+  const inboundRefs = query.data?.inbound_references ?? [];
   const visible = items.filter((item) => item.name.toLocaleLowerCase().includes(search.trim().toLocaleLowerCase()));
   const strategyOptions = strategies.data?.values.flatMap((item) => item.module === "strategy" ? [{ label: item.value.name, value: item.value.name }] : []) ?? [];
   const hostsOptions = hosts.data?.values.flatMap((item) => item.module === "hosts" ? [{ label: item.value.name, value: item.value.name }] : []) ?? [];
@@ -87,17 +90,33 @@ export function ListenersPage() {
   const columns: TableColumnsType<Listener> = [
     { title: "名称", dataIndex: "name", width: 210, render: (value: string) => <Typography.Text strong>{value}</Typography.Text> },
     { title: "协议", width: 90, render: (_, item) => <Tag color={item.type === "doh" ? "blue" : undefined}>{item.type.toUpperCase()}</Tag> },
-    { title: "绑定", render: (_, item) => bindingSummary(item) },
+    { title: "绑定", render: (_, item) => <span className="fx-mono">{bindingSummary(item)}</span> },
     { title: "策略", width: 190, render: (_, item) => item.type === "doh" ? `${item.routes.length} 条路由` : item.strategy },
     {
-      title: "运行状态", width: 140, render: (_, item) => {
+      title: "运行状态",
+      width: 140,
+      render: (_, item) => {
         const runtime = query.data?.runtime.find((value) => value.module === "listener" && value.name === item.name);
         if (!runtime || runtime.module !== "listener") return <Tag>未知</Tag>;
         const accepting = runtime.bindings.filter((binding) => binding.accepting).length;
         return <Tag color={accepting === runtime.bindings.length ? "success" : "warning"}>{accepting}/{runtime.bindings.length} 接受中</Tag>;
       },
     },
-    { title: "操作", width: 72, align: "center", render: (_, item) => <Tooltip title="编辑监听入口"><Button type="text" aria-label={`编辑监听入口 ${item.name}`} icon={<Pencil size={17} />} onClick={() => setEditing(item)} /></Tooltip> },
+    {
+      title: "操作",
+      width: 112,
+      align: "center",
+      render: (_, item) => (
+        <span className="fx-table-actions">
+          <Tooltip title="编辑监听入口">
+            <Button type="text" aria-label={`编辑监听入口 ${item.name}`} icon={<Pencil size={16} />} onClick={() => setEditing(item)} />
+          </Tooltip>
+          <Tooltip title="删除监听入口">
+            <Button type="text" danger aria-label={`删除监听入口 ${item.name}`} icon={<Trash2 size={16} />} onClick={() => setDeleting(item.name)} />
+          </Tooltip>
+        </span>
+      ),
+    },
   ];
 
   const submit = (values: ListenerFormValues) => {
@@ -115,44 +134,104 @@ export function ListenersPage() {
     <div className="listener-page">
       <PageFrame
         title="监听入口"
-        description="每一处监听，稳定待命。"
-        actions={(
-          <Space size={12}>
-            {state.data ? <ConfigSyncBadge state={state.data} /> : null}
-            <Button type="primary" icon={<Plus size={17} />} disabled={!query.data} onClick={() => setEditing("create")}>添加监听入口</Button>
-          </Space>
-        )}
+        actions={
+          <Button type="primary" icon={<Plus size={16} />} disabled={!query.data} onClick={() => setEditing("create")}>添加监听入口</Button>
+        }
       >
         <PageState loading={query.isLoading} error={query.error} hasData={!!query.data} onRetry={() => void query.refetch()} />
         <PageState error={strategies.error ?? hosts.error} hasData={!!query.data} onRetry={() => { void strategies.refetch(); void hosts.refetch(); }} />
-        {query.data ? <div className="config-module-content"><div className="config-table-toolbar"><Input allowClear value={search} prefix={<Search size={16} />} placeholder="搜索监听入口名称" onChange={(event) => setSearch(event.target.value)} /></div><Table rowKey="name" columns={columns} dataSource={visible} pagination={{ pageSize: 20, hideOnSinglePage: true }} scroll={{ x: 900 }} locale={{ emptyText: search ? "没有匹配的监听入口" : "尚未配置监听入口" }} /></div> : null}
-        <ConfigFormModal open={editing !== null} title={editing === "create" ? "添加监听入口" : "编辑监听入口"} dirty={dirty} busy={mutation.isPending} error={mutation.error} form={form} module="listener" mapField={listenerFieldPath} configDigest={state.data?.config_digest} moduleDigest={query.data?.state.config_digest} onCancel={() => setEditing(null)} onSubmit={() => form.submit()}>
+        {query.data ? (
+          <div className="config-module-content">
+            <div className="config-table-toolbar">
+              <Input allowClear value={search} prefix={<Search size={16} />} placeholder="搜索监听入口名称" onChange={(event) => setSearch(event.target.value)} />
+            </div>
+            <Table rowKey="name" columns={columns} dataSource={visible} pagination={{ pageSize: 20, hideOnSinglePage: true }} scroll={{ x: 900 }} locale={{ emptyText: search ? "没有匹配的监听入口" : "尚未配置监听入口" }} />
+          </div>
+        ) : null}
+        <ConfigFormDrawer
+          open={editing !== null}
+          title={editing === "create" ? "添加监听入口" : "编辑监听入口"}
+          layout={formType === "doh" ? "wide" : "default"}
+          onDelete={editing && editing !== "create" ? () => setDeleting(editing.name) : undefined}
+          dirty={dirty}
+          busy={mutation.isPending}
+          error={mutation.error}
+          form={form}
+          module="listener"
+          mapField={listenerFieldPath}
+          configDigest={state.data?.config_digest}
+          moduleDigest={query.data?.state.config_digest}
+          onCancel={() => setEditing(null)}
+          onSubmit={() => form.submit()}
+        >
           <Form form={form} layout="vertical" requiredMark="optional" onValuesChange={() => setDirty(true)} onFinish={submit}>
-            <Form.Item name="name" label="名称" rules={[{ required: true }, { max: 128 }]}><Input /></Form.Item>
-            <Form.Item name="type" label="协议" rules={[{ required: true }]}><Segmented block options={[{ label: "UDP", value: "udp" }, { label: "TCP", value: "tcp" }, { label: "DoH", value: "doh" }]} /></Form.Item>
+            <div className="fx-form-grid-2">
+              <Form.Item name="name" label="名称" rules={[{ required: true }, { max: 128 }]}><Input /></Form.Item>
+              <Form.Item name="type" label="协议" rules={[{ required: true }]}><Segmented block options={[{ label: "UDP", value: "udp" }, { label: "TCP", value: "tcp" }, { label: "DoH", value: "doh" }]} /></Form.Item>
+            </div>
             {formType === "doh" ? <DohFields strategyOptions={strategyOptions} /> : <SocketFields strategyOptions={strategyOptions} hostsOptions={hostsOptions} />}
           </Form>
-        </ConfigFormModal>
+        </ConfigFormDrawer>
+        <SafeDeleteModal
+          open={deleting !== null}
+          module="listener"
+          itemName={deleting}
+          inboundReferences={inboundRefs}
+          onClose={() => setDeleting(null)}
+          onDeleted={() => { if (editing && editing !== "create" && editing.name === deleting) setEditing(null); }}
+        />
       </PageFrame>
     </div>
   );
 }
 
 function SocketFields({ strategyOptions, hostsOptions }: { strategyOptions: Array<{ label: string; value: string }>; hostsOptions: Array<{ label: string; value: string }> }) {
-  return <><Form.Item name="addresses" label="监听地址" rules={[{ required: true }]}><Select mode="tags" tokenSeparators={[","]} /></Form.Item><Form.Item name="port" label="端口" rules={[{ required: true }]}><InputNumber min={1} max={65535} /></Form.Item><Form.Item name="strategy" label="策略" rules={[{ required: true }]}><Select showSearch options={strategyOptions} /></Form.Item><Form.Item name="hosts" label="Hosts"><Select allowClear showSearch options={hostsOptions} /></Form.Item></>;
+  return (
+    <>
+      <Form.Item name="addresses" label="监听地址" rules={[{ required: true }]}><Select mode="tags" tokenSeparators={[","]} /></Form.Item>
+      <div className="fx-form-grid-2">
+        <Form.Item name="port" label="端口" rules={[{ required: true }]}><InputNumber min={1} max={65535} style={{ width: "100%" }} /></Form.Item>
+        <Form.Item name="strategy" label="策略" rules={[{ required: true }]}><Select showSearch options={strategyOptions} /></Form.Item>
+      </div>
+      <Form.Item name="hosts" label="Hosts"><Select allowClear showSearch options={hostsOptions} /></Form.Item>
+    </>
+  );
 }
 
 function DohFields({ strategyOptions }: { strategyOptions: Array<{ label: string; value: string }> }) {
   return (
     <>
       <Form.List name="routes" rules={[{ validator: async (_, routes) => { if (!routes?.length) throw new Error("至少需要一条 DoH 路由"); } }]}>
-        {(fields, { add, remove }, { errors }) => <div className="nested-form-list"><Typography.Text strong>路由</Typography.Text>{fields.map((field, index) => <Space key={field.key} className="doh-route-row" align="start"><Form.Item name={[field.name, "path"]} rules={[{ required: true }]}><Input placeholder="/dns-query" /></Form.Item><Form.Item name={[field.name, "strategy"]} rules={[{ required: true }]}><Select options={strategyOptions} placeholder="策略" /></Form.Item><Tooltip title="移除"><Button type="text" danger aria-label={`移除路由 ${index + 1}`} icon={<Trash2 size={16} />} onClick={() => remove(index)} /></Tooltip></Space>)}<Button icon={<Plus size={16} />} onClick={() => add({ path: "/dns-query", strategy: "" })}>添加路由</Button><Form.ErrorList errors={errors} /></div>}
+        {(fields, { add, remove }, { errors }) => (
+          <div className="nested-form-list">
+            <Space size={4}>
+              <Typography.Text strong>路由</Typography.Text>
+              <InfoTip
+                label="DoH 路由路径说明"
+                text="裸路径可直接访问（按来源 IP 识别客户端），也可追加一个非空客户端 ID；显式 {client_id} 必须填写，不接受省略该段的短路径。固定路径段优先，同形时显式模板优先。"
+              />
+            </Space>
+            {fields.map((field, index) => (
+              <Space key={field.key} className="doh-route-row" align="start">
+                <Form.Item name={[field.name, "path"]} rules={[{ required: true }]}><Input placeholder="/dns-query 或 /dns/{client_id}" /></Form.Item>
+                <Form.Item name={[field.name, "strategy"]} rules={[{ required: true }]}><Select options={strategyOptions} placeholder="策略" /></Form.Item>
+                <Tooltip title="移除"><Button type="text" danger aria-label={`移除路由 ${index + 1}`} icon={<Trash2 size={16} />} onClick={() => remove(index)} /></Tooltip>
+              </Space>
+            ))}
+            <Button icon={<Plus size={16} />} onClick={() => add({ path: "/dns-query", strategy: "" })}>添加路由</Button>
+            <Form.ErrorList errors={errors} />
+          </div>
+        )}
       </Form.List>
-      <Typography.Paragraph type="secondary">
-        裸路径可直接访问（按来源 IP 识别客户端），也可追加一个非空客户端 ID；显式 <Typography.Text code>{"{client_id}"}</Typography.Text> 必须填写，不接受省略该段的短路径。固定路径段优先，同形时显式模板优先。
-      </Typography.Paragraph>
       <Form.List name="endpoints" rules={[{ validator: async (_, endpoints) => { if (!endpoints?.length) throw new Error("至少需要一个 DoH endpoint"); } }]}>
-        {(fields, { add, remove }, { errors }) => <div className="nested-form-list"><Typography.Text strong>Endpoints</Typography.Text>{fields.map((field, index) => <EndpointFields key={field.key} field={field} index={index} remove={remove} />)}<Button icon={<Plus size={16} />} onClick={() => add({ name: "", addresses: ["127.0.0.1"], port: 443, tls_mode: "external", client_ip_source: "peer" })}>添加 Endpoint</Button><Form.ErrorList errors={errors} /></div>}
+        {(fields, { add, remove }, { errors }) => (
+          <div className="nested-form-list">
+            <Typography.Text strong>Endpoints</Typography.Text>
+            {fields.map((field, index) => <EndpointFields key={field.key} field={field} index={index} remove={remove} />)}
+            <Button icon={<Plus size={16} />} onClick={() => add({ name: "", addresses: ["127.0.0.1"], port: 443, tls_mode: "external", client_ip_source: "peer" })}>添加 Endpoint</Button>
+            <Form.ErrorList errors={errors} />
+          </div>
+        )}
       </Form.List>
     </>
   );
@@ -161,10 +240,12 @@ function DohFields({ strategyOptions }: { strategyOptions: Array<{ label: string
 function EndpointFields({ field, index, remove }: { field: { key: number; name: number }; index: number; remove: (index: number) => void }) {
   return (
     <div className="doh-endpoint-fields">
-      <div className="doh-endpoint-heading"><Typography.Text>Endpoint {index + 1}</Typography.Text><Tooltip title="移除"><Button type="text" danger aria-label={`移除 Endpoint ${index + 1}`} icon={<Trash2 size={16} />} onClick={() => remove(index)} /></Tooltip></div>
-      <Form.Item name={[field.name, "name"]} label="名称" rules={[{ required: true }]}><Input /></Form.Item>
+      <div className="doh-endpoint-heading"><Typography.Text strong>Endpoint {index + 1}</Typography.Text><Tooltip title="移除"><Button type="text" danger aria-label={`移除 Endpoint ${index + 1}`} icon={<Trash2 size={16} />} onClick={() => remove(index)} /></Tooltip></div>
+      <div className="fx-form-grid-2">
+        <Form.Item name={[field.name, "name"]} label="名称" rules={[{ required: true }]}><Input /></Form.Item>
+        <Form.Item name={[field.name, "port"]} label="端口" rules={[{ required: true }]}><InputNumber min={1} max={65535} style={{ width: "100%" }} /></Form.Item>
+      </div>
       <Form.Item name={[field.name, "addresses"]} label="地址" rules={[{ required: true }]}><Select mode="tags" tokenSeparators={[","]} /></Form.Item>
-      <Form.Item name={[field.name, "port"]} label="端口" rules={[{ required: true }]}><InputNumber min={1} max={65535} /></Form.Item>
       <Form.Item name={[field.name, "tls_mode"]} label="TLS" rules={[{ required: true }]}><Select options={[{ label: "FluxDNS 终止 TLS", value: "terminate" }, { label: "外部终止 TLS", value: "external" }]} /></Form.Item>
       <Form.Item noStyle shouldUpdate={(previous, current) => previous.endpoints?.[index]?.tls_mode !== current.endpoints?.[index]?.tls_mode}>
         {({ getFieldValue }) => getFieldValue(["endpoints", index, "tls_mode"]) === "terminate" ? <Space className="paired-fields" align="start"><Form.Item name={[field.name, "certificate_file"]} label="证书文件" rules={[{ required: true }]}><Input /></Form.Item><Form.Item name={[field.name, "private_key_file"]} label="私钥文件" rules={[{ required: true }]}><Input /></Form.Item></Space> : null}

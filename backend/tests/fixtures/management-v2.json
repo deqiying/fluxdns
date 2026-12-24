@@ -105,6 +105,7 @@
     "values": [{"module":"listener","value":{"name":"dns","type":"udp","addresses":["127.0.0.1"],"port":15353,"strategy":"default"}}],
     "effective": [{"path":"listener[0].cache.enabled","source":"global","value":false}],
     "references": [{"from_module":"listener","from_name":"dns","path":"strategy","to_name":"default"}],
+    "inbound_references": [],
     "runtime": [{"module":"listener","name":"dns","bindings":[{"endpoint_name":null,"address":"127.0.0.1","port":15353,"transport":"udp","accepting":true}]}]
   },
   "save_result": {

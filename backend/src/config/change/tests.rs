@@ -710,3 +710,28 @@ fn missing_original_name_and_duplicate_targets_are_reported_before_writing() {
         Err(EditError::DuplicateTarget)
     ));
 }
+
+#[test]
+fn delete_removes_unused_item_and_rejects_referenced_or_last_required_item() {
+    let del_client =
+        changes(r#"[{"module":"clients","change":{"action":"delete","name":"desktop"}}]"#);
+    let candidate = build(FIXTURE, &del_client).unwrap();
+    assert!(candidate.config.clients.is_empty());
+    assert!(candidate.source.contains("clients: []"));
+
+    // 被策略引用的 hosts 删除会被完整校验拒绝。
+    let del_referenced =
+        changes(r#"[{"module":"hosts","change":{"action":"delete","name":"local"}}]"#);
+    assert!(matches!(
+        build(FIXTURE, &del_referenced),
+        Err(EditError::Validation(_))
+    ));
+
+    // 删除不存在的条目返回 NotFound。
+    let del_missing =
+        changes(r#"[{"module":"clients","change":{"action":"delete","name":"ghost"}}]"#);
+    assert!(matches!(
+        build(FIXTURE, &del_missing),
+        Err(EditError::NotFound)
+    ));
+}

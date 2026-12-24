@@ -67,7 +67,7 @@ describe("五层 ECS 编辑器", () => {
       const change = requests.at(-1)!.changes[0];
       expect(change.module).toBe(scenario.module);
       if (change.module === "dns") return change.change.edns_client_subnet;
-      if (change.module === "clients" || change.module === "upstreams" || change.module === "strategy") {
+      if ((change.module === "clients" || change.module === "upstreams" || change.module === "strategy") && "value" in change.change) {
         const value = change.change.value;
         if (change.module === "strategy" && isRule && "rules" in value) return value.rules[0].edns_client_subnet;
         return "edns_client_subnet" in value ? value.edns_client_subnet : undefined;

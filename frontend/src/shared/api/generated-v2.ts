@@ -87,6 +87,23 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/auth/change-password": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** @description 校验当前密码并更新当前管理员的 Argon2id 哈希，撤销既有会话后签发新会话。 */
+        post: operations["changePassword"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/config/state": {
         parameters: {
             query?: never;
@@ -95,6 +112,22 @@ export interface paths {
             cookie?: never;
         };
         get: operations["getConfigState"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/config/summary": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["getConfigSummary"];
         put?: never;
         post?: never;
         delete?: never;
@@ -262,6 +295,73 @@ export interface paths {
         get: operations["getServiceMetrics"];
         put?: never;
         post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/service/overview": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["getServiceOverview"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/diagnostics/route-simulate": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** @description 针对活跃 ResolvedConfig 纯内存干跑路由与策略匹配，不发出网络请求。 */
+        post: operations["simulateRoute"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/diagnostics/upstream-test": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** @description 有界主动探测指定上游或上游组（5s 超时、并发与频次限流），不写入缓存与历史。 */
+        post: operations["testUpstream"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/resources/refresh": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** @description 手动触发指定或全部 Hosts / 规则集资源刷新，复用后台防重入锁。 */
+        post: operations["refreshResources"];
         delete?: never;
         options?: never;
         head?: never;
@@ -442,6 +542,10 @@ export interface components {
             action: "update";
             original_name: components["schemas"]["Name"];
             value: components["schemas"]["Listener"];
+        } | {
+            /** @constant */
+            action: "delete";
+            name: components["schemas"]["Name"];
         };
         UpstreamMutation: {
             /** @constant */
@@ -452,6 +556,10 @@ export interface components {
             action: "update";
             original_name: components["schemas"]["Name"];
             value: components["schemas"]["Upstream"];
+        } | {
+            /** @constant */
+            action: "delete";
+            name: components["schemas"]["Name"];
         };
         StrategyMutation: {
             /** @constant */
@@ -462,6 +570,10 @@ export interface components {
             action: "update";
             original_name: components["schemas"]["Name"];
             value: components["schemas"]["Strategy"];
+        } | {
+            /** @constant */
+            action: "delete";
+            name: components["schemas"]["Name"];
         };
         HostsMutation: {
             /** @constant */
@@ -472,6 +584,10 @@ export interface components {
             action: "update";
             original_name: components["schemas"]["Name"];
             value: components["schemas"]["Hosts"];
+        } | {
+            /** @constant */
+            action: "delete";
+            name: components["schemas"]["Name"];
         };
         OutboundMutation: {
             /** @constant */
@@ -482,6 +598,10 @@ export interface components {
             action: "update";
             original_name: components["schemas"]["Name"];
             value: components["schemas"]["Outbound"];
+        } | {
+            /** @constant */
+            action: "delete";
+            name: components["schemas"]["Name"];
         };
         RuleSetMutation: {
             /** @constant */
@@ -492,6 +612,10 @@ export interface components {
             action: "update";
             original_name: components["schemas"]["Name"];
             value: components["schemas"]["RuleSet"];
+        } | {
+            /** @constant */
+            action: "delete";
+            name: components["schemas"]["Name"];
         };
         ClientMutation: {
             /** @constant */
@@ -502,6 +626,10 @@ export interface components {
             action: "update";
             original_name: components["schemas"]["Name"];
             value: components["schemas"]["ClientEdit"];
+        } | {
+            /** @constant */
+            action: "delete";
+            name: components["schemas"]["Name"];
         };
         ModuleSource: {
             /** @constant */
@@ -944,7 +1072,164 @@ export interface components {
                 path: string;
                 to_name: components["schemas"]["Name"];
             }[];
+            inbound_references: {
+                from_module: components["schemas"]["ConfigModule"];
+                from_name: components["schemas"]["Name"];
+                path: string;
+                to_name: components["schemas"]["Name"];
+            }[];
             runtime: components["schemas"]["ModuleRuntime"][];
+        };
+        ModuleSummary: {
+            module: components["schemas"]["ConfigModule"];
+            count: number;
+            names: components["schemas"]["Name"][];
+        };
+        ConfigSummary: {
+            state: components["schemas"]["ConfigState"];
+            modules: components["schemas"]["ModuleSummary"][];
+            listeners_accepting: number;
+            listeners_total: number;
+            resources_ready: number;
+            resources_total: number;
+            cache_snapshot: components["schemas"]["CacheSnapshotStatus"];
+            restart_required: ("database" | "webui" | "dns.resolve_log")[];
+        };
+        ChangePasswordRequest: {
+            current_password: string;
+            new_password: string;
+        };
+        OverviewSourceBreakdown: {
+            cache_hit: components["schemas"]["DecimalU64"];
+            optimistic_hit: components["schemas"]["DecimalU64"];
+            hosts: components["schemas"]["DecimalU64"];
+            upstream: components["schemas"]["DecimalU64"];
+            other: components["schemas"]["DecimalU64"];
+        };
+        OverviewTransportBreakdown: {
+            udp: components["schemas"]["DecimalU64"];
+            tcp: components["schemas"]["DecimalU64"];
+            doh: components["schemas"]["DecimalU64"];
+        };
+        OverviewRcodeCount: {
+            rcode: string;
+            count: components["schemas"]["DecimalU64"];
+        };
+        OverviewUpstreamStat: {
+            name: components["schemas"]["Name"];
+            queries: components["schemas"]["DecimalU64"];
+            success_rate: number;
+            avg_duration_ms: number;
+        };
+        ServiceOverview: {
+            /** @enum {string} */
+            window: "1h" | "24h";
+            sampled_at_ms: components["schemas"]["SafeInteger"];
+            available: boolean;
+            total_queries: components["schemas"]["DecimalU64"];
+            cache_hit_rate: number | null;
+            sources: components["schemas"]["OverviewSourceBreakdown"];
+            transports: components["schemas"]["OverviewTransportBreakdown"];
+            rcodes: components["schemas"]["OverviewRcodeCount"][];
+            upstreams: components["schemas"]["OverviewUpstreamStat"][];
+            detail_bytes: components["schemas"]["DecimalU64"] | null;
+            reference_size_bytes: components["schemas"]["DecimalU64"] | null;
+        };
+        RouteSimulateRequest: {
+            qname: string;
+            qtype?: string;
+            listener?: components["schemas"]["Name"];
+            client_ip?: string;
+            client_id?: components["schemas"]["ClientId"];
+        };
+        SimulatedClient: {
+            /** @enum {string} */
+            source: "id" | "ip" | "none";
+            name: components["schemas"]["Name"] | null;
+            client_id: components["schemas"]["ClientId"] | null;
+        };
+        SimulatedRule: {
+            /** @enum {string} */
+            kind: "listener_hosts" | "hosts" | "rule_set" | "default";
+            ordinal: number | null;
+            resource: string | null;
+            matcher: string | null;
+        };
+        SimulatedCache: {
+            enabled: boolean;
+            optimistic: boolean;
+        };
+        SimulatedTtl: {
+            enabled: boolean;
+            min: components["schemas"]["Duration"] | null;
+            max: components["schemas"]["Duration"] | null;
+            /** @enum {string} */
+            source: "default" | "global" | "strategy" | "client" | "explicit";
+        };
+        SimulatedEcs: {
+            /** @enum {string} */
+            mode: "disabled" | "client" | "custom" | "client_or_custom";
+            custom_ip: string | null;
+            /** @enum {string} */
+            source: "default" | "global" | "upstream" | "client" | "strategy" | "rule";
+        };
+        RouteSimulateResult: {
+            qname: string;
+            qtype: string;
+            listener: components["schemas"]["Name"];
+            client: components["schemas"]["SimulatedClient"];
+            strategy: components["schemas"]["Name"];
+            matched_rule: components["schemas"]["SimulatedRule"];
+            target_upstream: components["schemas"]["Name"] | null;
+            /** @enum {string} */
+            target_kind: "hosts_local" | "hosts" | "doh" | "group" | "unknown";
+            target_members: string[];
+            effective_cache: components["schemas"]["SimulatedCache"];
+            effective_ttl: components["schemas"]["SimulatedTtl"];
+            effective_ecs: components["schemas"]["SimulatedEcs"];
+            duration_us: components["schemas"]["SafeInteger"];
+        };
+        UpstreamTestRequest: {
+            upstream_name: components["schemas"]["Name"];
+            qname?: string;
+            qtype?: string;
+        };
+        UpstreamProbeItem: {
+            name: components["schemas"]["Name"];
+            /** @enum {string} */
+            kind: "doh" | "hosts";
+            /** @enum {string} */
+            status: "ok" | "timeout" | "error";
+            rtt_ms: components["schemas"]["SafeInteger"];
+            rcode: string | null;
+            answers: components["schemas"]["DnsAnswer"][];
+            diagnostic?: components["schemas"]["Diagnostic"];
+        };
+        UpstreamTestResult: {
+            upstream_name: components["schemas"]["Name"];
+            qname: string;
+            qtype: string;
+            tested_at_ms: components["schemas"]["SafeInteger"];
+            items: components["schemas"]["UpstreamProbeItem"][];
+        };
+        ResourceRefreshRequest: {
+            /** @enum {string} */
+            module: "hosts" | "rule_set";
+            name?: components["schemas"]["Name"];
+        };
+        ResourceRefreshItem: {
+            name: components["schemas"]["Name"];
+            /** @enum {string} */
+            condition: "ready" | "stale" | "failed" | "unavailable";
+            refreshed: boolean;
+            busy: boolean;
+            duration_ms: components["schemas"]["SafeInteger"];
+            diagnostic?: components["schemas"]["Diagnostic"];
+        };
+        ResourceRefreshResult: {
+            /** @enum {string} */
+            module: "hosts" | "rule_set";
+            items: components["schemas"]["ResourceRefreshItem"][];
         };
         ModuleRuntime: {
             /** @constant */
@@ -1554,6 +1839,31 @@ export interface operations {
             default: components["responses"]["Error"];
         };
     };
+    changePassword: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["ChangePasswordRequest"];
+            };
+        };
+        responses: {
+            /** @description 密码已更新并签发新会话 */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["AuthSession"];
+                };
+            };
+            default: components["responses"]["Error"];
+        };
+    };
     getConfigState: {
         parameters: {
             query?: never;
@@ -1570,6 +1880,27 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["ConfigState"];
+                };
+            };
+            default: components["responses"]["Error"];
+        };
+    };
+    getConfigSummary: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description 轻量级全模块计数、名称索引与运行态摘要 */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ConfigSummary"];
                 };
             };
             default: components["responses"]["Error"];
@@ -1802,6 +2133,104 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["ServiceMetrics"];
+                };
+            };
+            default: components["responses"]["Error"];
+        };
+    };
+    getServiceOverview: {
+        parameters: {
+            query?: {
+                window?: "1h" | "24h";
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description 解析来源、传输协议、RCODE、上游延迟与存储水位聚合概览 */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ServiceOverview"];
+                };
+            };
+            default: components["responses"]["Error"];
+        };
+    };
+    simulateRoute: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["RouteSimulateRequest"];
+            };
+        };
+        responses: {
+            /** @description 路由与策略命中轨迹及生效覆盖 */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["RouteSimulateResult"];
+                };
+            };
+            default: components["responses"]["Error"];
+        };
+    };
+    testUpstream: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["UpstreamTestRequest"];
+            };
+        };
+        responses: {
+            /** @description 逐叶节点探测延迟与应答摘要 */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["UpstreamTestResult"];
+                };
+            };
+            default: components["responses"]["Error"];
+        };
+    };
+    refreshResources: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["ResourceRefreshRequest"];
+            };
+        };
+        responses: {
+            /** @description 各目标资源的刷新状态与诊断 */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ResourceRefreshResult"];
                 };
             };
             default: components["responses"]["Error"];

@@ -1,6 +1,5 @@
 import { useRef, useState } from "react";
 import { Alert, Button, Form, Input, Space, Spin, Typography } from "antd";
-import { Activity, RefreshCw, ShieldCheck, type LucideIcon } from "lucide-react";
 import { Navigate, useLocation, useNavigate } from "react-router-dom";
 import brandIcon from "@/assets/fluxdns-icon.svg?no-inline";
 import { getSafeErrorMessage } from "@/shared/api/errors";
@@ -11,13 +10,6 @@ interface LoginLocationState {
   from?: string;
   sessionExpired?: boolean;
 }
-
-/** 左栏三条能力都与当前实现一致，不做未接线的承诺。 */
-const loginHighlights: { icon: LucideIcon; title: string; description: string }[] = [
-  { icon: Activity, title: "实时运行状态", description: "查询速率、缓存命中与上游延迟在同一视图集中呈现。" },
-  { icon: ShieldCheck, title: "配置变更可追溯", description: "改动经过校验后应用，页面持续显示运行与文件同步状态。" },
-  { icon: RefreshCw, title: "会话自动续期", description: "访问凭据在到期前静默刷新，长时间停留不会被打断。" },
-];
 
 export function LoginPage() {
   const [form] = Form.useForm<LoginRequest>();
@@ -67,59 +59,21 @@ export function LoginPage() {
   };
 
   return (
-    <main className="login-page">
-      <section className="login-visual" aria-label="FluxDNS 介绍">
-        <div className="login-brand">
-          <img className="login-brand-mark" src={brandIcon} alt="" width={40} height={40} />
-          <strong>FluxDNS</strong>
-        </div>
-
-        <div>
-          <span className="login-kicker">Secure DNS observability</span>
-          <h1>清晰掌握每一次运行状态。</h1>
-          <p>
-            查看服务状态与解析记录，管理 DNS 配置。配置变更经过校验后应用，页面持续显示运行与文件同步状态。
-          </p>
-          <ul className="login-highlights">
-            {loginHighlights.map(({ icon: Icon, title, description }) => (
-              <li key={title}>
-                <span className="login-highlight-icon">
-                  <Icon size={18} strokeWidth={1.8} aria-hidden="true" />
-                </span>
-                <div className="login-highlight-copy">
-                  <strong>{title}</strong>
-                  <span className="login-highlight-text">{description}</span>
-                </div>
-              </li>
-            ))}
-          </ul>
-        </div>
-
-        <span className="login-footnote">FluxDNS Management Console</span>
-      </section>
-
-      <section className="login-panel">
-        <div className="login-brand login-brand-mobile">
-          <img className="login-brand-mark" src={brandIcon} alt="" width={32} height={32} />
-          <strong>FluxDNS</strong>
-        </div>
-
-        <div className="login-card">
-          <Space orientation="vertical" size={6} style={{ width: "100%", marginBottom: 28 }}>
-            <Typography.Text type="secondary">DNS 管理界面</Typography.Text>
-            <Typography.Title level={2} style={{ margin: 0 }}>
+    <main className="login-page auth-page">
+      <section className="login-panel" style={{ gridColumn: "1 / -1" }}>
+        <div className="login-card auth-card">
+          <Space align="center" size={10} style={{ marginBottom: 24 }}>
+            <img className="login-brand-mark" src={brandIcon} alt="" width={34} height={34} />
+            <Typography.Title level={2} style={{ margin: 0, fontSize: 22 }}>
               登录 FluxDNS
             </Typography.Title>
-            <Typography.Paragraph type="secondary" style={{ margin: 0 }}>
-              使用服务端配置的管理账号继续。
-            </Typography.Paragraph>
           </Space>
 
           {state?.sessionExpired || auth.sessionExpired ? (
-            <Alert type="warning" showIcon message="登录状态已过期，请重新登录。" style={{ marginBottom: 20 }} />
+            <Alert type="warning" showIcon message="登录状态已过期，请重新登录。" style={{ marginBottom: 16 }} />
           ) : null}
           {submitError ? (
-            <Alert type="error" showIcon message={getSafeErrorMessage(submitError)} style={{ marginBottom: 20 }} />
+            <Alert type="error" showIcon message={getSafeErrorMessage(submitError)} style={{ marginBottom: 16 }} />
           ) : null}
 
           <Form form={form} layout="vertical" requiredMark={false} onFinish={handleSubmit}>
@@ -141,8 +95,6 @@ export function LoginPage() {
               登录
             </Button>
           </Form>
-
-          <p className="login-card-note">会话在有效期内自动续期，长时间操作不会中断。</p>
         </div>
       </section>
     </main>

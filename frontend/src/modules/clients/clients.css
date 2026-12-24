@@ -1,4 +1,4 @@
-/* 客户端配置页：概览卡、列表与编辑抽屉。主题沿用 providers.tsx：主色 #007aff、圆角 6px。 */
+/* 客户端配置页：概览卡、列表与编辑抽屉，统一使用 --fx-* 设计令牌适配浅/深色主题。 */
 
 .client-summary {
   display: grid;
@@ -9,35 +9,37 @@
 
 .client-summary-card {
   display: grid;
-  gap: 10px;
-  padding: 16px 20px;
-  border: 1px solid #e0e2e6;
-  border-radius: 6px;
-  background: #fff;
+  gap: 8px;
+  padding: 14px 18px;
+  border: 1px solid var(--fx-border);
+  border-radius: 12px;
+  background: var(--fx-surface);
+  box-shadow: var(--fx-shadow-sm);
 }
 
 .client-summary-label {
-  color: #4b5563;
-  font-size: 13px;
+  color: var(--fx-text-3);
+  font-size: 12.5px;
 }
 
 .client-summary-body {
   display: flex;
   align-items: baseline;
-  gap: 12px;
+  gap: 10px;
   min-width: 0;
 }
 
 .client-summary-body strong {
-  color: #202124;
+  color: var(--fx-text);
   font-size: 22px;
   font-weight: 650;
   line-height: 1;
+  font-variant-numeric: tabular-nums;
 }
 
 .client-summary-body span {
   overflow: hidden;
-  color: #73737d;
+  color: var(--fx-text-3);
   font-size: 12px;
   text-overflow: ellipsis;
   white-space: nowrap;
@@ -54,15 +56,15 @@
 
 .client-toolbar-count {
   margin-inline-start: auto;
-  font-size: 13px;
+  font-size: 12.5px;
 }
 
 .client-table .ant-table-tbody > tr.client-row-editing > td {
-  background: #f5f9ff;
+  background: var(--fx-accent-soft);
 }
 
 .client-table .ant-table-tbody > tr.client-row-highlight > td {
-  background: #eaf3ff;
+  background: var(--fx-accent-soft);
   transition: background-color 0.6s ease;
 }
 
@@ -85,11 +87,11 @@
   font-weight: 600;
 }
 
-.client-avatar-0 { color: #1d63c9; background: #e8f1fd; }
-.client-avatar-1 { color: #287642; background: #e9f5ec; }
-.client-avatar-2 { color: #b45f06; background: #fff1e0; }
-.client-avatar-3 { color: #6b4fbb; background: #f0ecfb; }
-.client-avatar-4 { color: #0f7a84; background: #e3f5f6; }
+.client-avatar-0 { color: #2563eb; background: rgb(37 99 235 / 12%); }
+.client-avatar-1 { color: #16a34a; background: rgb(22 163 74 / 12%); }
+.client-avatar-2 { color: #d97706; background: rgb(217 119 6 / 12%); }
+.client-avatar-3 { color: #6366f1; background: rgb(99 102 241 / 12%); }
+.client-avatar-4 { color: #0d9488; background: rgb(13 148 136 / 12%); }
 
 .client-identity-text {
   display: grid;
@@ -114,15 +116,15 @@
   flex-shrink: 0;
   padding: 0 4px;
   border-radius: 3px;
-  color: #8a8f98;
-  background: #f1f2f4;
+  color: var(--fx-text-3);
+  background: var(--fx-hover);
   font-size: 10px;
   line-height: 16px;
 }
 
 .client-id-value {
   overflow: hidden;
-  color: #4b5563;
+  color: var(--fx-text-2);
   font-family: "Cascadia Code", Consolas, monospace;
   font-size: 12px;
   text-overflow: ellipsis;
@@ -134,7 +136,7 @@
   width: 22px;
   min-width: 22px;
   height: 22px;
-  color: #8a8f98;
+  color: var(--fx-text-3);
 }
 
 .client-chip-list {
@@ -147,9 +149,10 @@
 .client-ip-more,
 .client-override-chip {
   padding: 2px 8px;
-  border: 1px solid #e3e5e8;
-  border-radius: 4px;
-  background: #f7f8f9;
+  border: 1px solid var(--fx-border);
+  border-radius: 6px;
+  background: var(--fx-subtle);
+  color: var(--fx-text-2);
   font-size: 12px;
   line-height: 18px;
   white-space: nowrap;
@@ -160,9 +163,9 @@
 }
 
 .client-ip-more {
-  border-color: #cfe2ff;
-  color: #007aff;
-  background: #eef5ff;
+  border-color: var(--fx-accent);
+  color: var(--fx-accent);
+  background: var(--fx-accent-soft);
   cursor: default;
 }
 
@@ -173,6 +176,7 @@
 
 .client-override-chip b {
   font-weight: 600;
+  color: var(--fx-text);
 }
 
 .client-strategy-tag {
@@ -181,9 +185,9 @@
   overflow: hidden;
   padding: 1px 10px;
   border: 1px solid transparent;
-  border-radius: 12px;
-  color: #0a5cc2;
-  background: #e8f1fd;
+  border-radius: 999px;
+  color: var(--fx-accent);
+  background: var(--fx-accent-soft);
   font-size: 12px;
   font-weight: 600;
   line-height: 20px;
@@ -192,32 +196,13 @@
 }
 
 .client-strategy-inherit {
-  border: 1px dashed #c9ccd1;
-  color: #73737d;
+  border: 1px dashed var(--fx-border-strong);
+  color: var(--fx-text-3);
   background: transparent;
   font-weight: 400;
 }
 
 /* 编辑抽屉 */
-
-.client-drawer .ant-drawer-header {
-  align-items: flex-start;
-}
-
-.client-drawer-title {
-  display: grid;
-  gap: 2px;
-}
-
-.client-drawer-title > span:first-child {
-  font-size: 18px;
-}
-
-.client-drawer-title .ant-typography {
-  font-size: 12px;
-  font-weight: 400;
-}
-
 .client-drawer .ant-drawer-body {
   padding-top: 12px;
 }
@@ -230,17 +215,17 @@
 }
 
 .client-drawer-status {
-  color: #8b6318;
-  font-size: 13px;
+  color: var(--fx-amber);
+  font-size: 12.5px;
 }
 
 .client-drawer-status-dirty::before {
   display: inline-block;
   width: 7px;
   height: 7px;
-  margin-inline-end: 8px;
+  margin-inline-end: 6px;
   border-radius: 50%;
-  background: #d48806;
+  background: var(--fx-amber);
   vertical-align: 1px;
   content: "";
 }
@@ -250,7 +235,7 @@
   align-items: center;
   gap: 12px;
   margin: 8px 0 12px;
-  color: #73737d;
+  color: var(--fx-text-3);
   font-size: 12px;
   font-weight: 600;
 }
@@ -258,19 +243,19 @@
 .client-form-section::after {
   flex: 1;
   height: 1px;
-  background: #ebedf0;
+  background: var(--fx-border);
   content: "";
 }
 
 .client-required-mark::after {
   margin-inline-start: 4px;
-  color: #ff4d4f;
+  color: var(--fx-red);
   content: "*";
 }
 
 .client-optional-mark {
   margin-inline-start: 4px;
-  color: #8a8f98;
+  color: var(--fx-text-3);
   font-weight: 400;
 }
 
@@ -291,8 +276,8 @@
   margin-inline-start: 8px;
   padding: 0 6px;
   border-radius: 4px;
-  color: #b45f06;
-  background: #fff1e0;
+  color: var(--fx-amber);
+  background: rgb(217 119 6 / 14%);
   font-size: 11px;
   line-height: 18px;
 }
@@ -308,21 +293,20 @@
 }
 
 .client-id-locked.ant-input-affix-wrapper {
-  color: #4b5563;
-  background: #f5f6f7;
+  color: var(--fx-text-2);
+  background: var(--fx-subtle);
 }
 
 .client-id-locked .ant-input-prefix {
-  color: #8a8f98;
+  color: var(--fx-text-3);
 }
 
 .client-id-generate.ant-btn {
   height: 22px;
   margin-inline-start: 4px;
-  padding-inline: 4px 0;
-  border-inline-start: 1px solid #e3e5e8;
+  padding-inline: 10px 0;
+  border-inline-start: 1px solid var(--fx-border);
   border-radius: 0;
-  padding-inline-start: 10px;
 }
 
 .client-id-extra {
@@ -339,14 +323,13 @@
   display: inline-flex;
   align-items: center;
   gap: 4px;
-  color: #287642;
+  color: var(--fx-green);
 }
 
 .client-id-impact {
   margin-bottom: 20px;
 }
 
-/* 影响提示与表单同级，标题不使用 antd 带描述时的放大字号。 */
 .client-id-impact .ant-alert-title {
   margin-bottom: 0;
   font-size: 14px;
@@ -381,19 +364,20 @@
 
 .client-id-impact-paths code {
   padding: 1px 8px;
-  border: 1px solid #f1d7a6;
+  border: 1px solid var(--fx-amber);
   border-radius: 4px;
-  background: #fff;
+  background: var(--fx-surface);
 }
 
 .client-override-panel {
   overflow: hidden;
-  border: 1px solid #e3e5e8;
-  border-radius: 6px;
+  border: 1px solid var(--fx-border);
+  border-radius: 10px;
+  background: var(--fx-surface);
 }
 
 .client-override-row + .client-override-row {
-  border-top: 1px solid #ebedf0;
+  border-top: 1px solid var(--fx-border);
 }
 
 .client-override-head {
@@ -401,11 +385,11 @@
   align-items: center;
   justify-content: space-between;
   gap: 12px;
-  padding: 12px 16px;
+  padding: 10px 14px;
 }
 
 .client-override-body {
-  padding: 0 16px 4px;
+  padding: 0 14px 4px;
 }
 
 .client-override-pair {
@@ -414,13 +398,7 @@
   grid-template-columns: repeat(2, minmax(0, 1fr));
 }
 
-.client-override-note.ant-typography {
-  margin: 8px 0 0;
-  font-size: 12px;
-}
-
 /* ID 修改确认 */
-
 .client-id-confirm-title {
   display: flex;
   align-items: flex-start;
@@ -440,8 +418,8 @@
   width: 32px;
   height: 32px;
   border-radius: 50%;
-  color: #d46b08;
-  background: #fff4e5;
+  color: var(--fx-amber);
+  background: rgb(217 119 6 / 14%);
 }
 
 .client-id-confirm-ids {
@@ -451,12 +429,12 @@
   grid-template-columns: auto minmax(0, 1fr);
   margin: 12px 0 16px;
   padding: 14px 16px;
-  border-radius: 6px;
-  background: #f5f6f7;
+  border-radius: 8px;
+  background: var(--fx-subtle);
 }
 
 .client-id-confirm-ids dt {
-  color: #73737d;
+  color: var(--fx-text-3);
   font-size: 12px;
 }
 
@@ -476,14 +454,14 @@
 }
 
 .client-id-chip-old {
-  color: #b23b37;
-  background: #fceceb;
+  color: var(--fx-red);
+  background: rgb(220 38 38 / 12%);
   text-decoration: line-through;
 }
 
 .client-id-chip-new {
-  color: #287642;
-  background: #e9f5ec;
+  color: var(--fx-green);
+  background: rgb(22 163 74 / 12%);
 }
 
 .client-id-confirm-doh {
@@ -504,8 +482,8 @@
 .client-id-confirm-doh ul {
   margin: 0;
   padding: 0;
-  border: 1px solid #e3e5e8;
-  border-radius: 6px;
+  border: 1px solid var(--fx-border);
+  border-radius: 8px;
   list-style: none;
 }
 
@@ -518,7 +496,7 @@
 }
 
 .client-id-confirm-doh li + li {
-  border-top: 1px solid #ebedf0;
+  border-top: 1px solid var(--fx-border);
 }
 
 @media (max-width: 1100px) {

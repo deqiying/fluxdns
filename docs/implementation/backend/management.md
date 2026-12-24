@@ -27,6 +27,8 @@
 > 2026-11-13 内存分析增量核对：基线 `ddbc49b` 加工作树，范围限 OS 内存历史、规则载荷分析、生产模块计数与新 API；工程和平台证据见下方内存分析小节，不扩大历史验收结论。
 >
 > 2026-11-26 配置读写增量核对：基线 `be19359` 加工作树，重写入口、契约、诊断、配置状态、配置保存与磁盘操作、路由保护与首次用户写入各节；外部差异、配置事务与 2026-11-06 单次保存章节随实现删除。
+>
+> 2026-12-24 WebUI 配套 API 增量核对：新增列表项安全删除（`config::change` `Delete` + `writer::items` 空列表写回）、模块入站引用反查 `ConfigRead.inbound_references`、`GET /api/v2/config/summary`、`GET /api/v2/service/overview`、`POST /api/v2/diagnostics/route-simulate`、`POST /api/v2/diagnostics/upstream-test`、`POST /api/v2/resources/refresh` 与 `POST /api/v2/auth/change-password`；本轮完成 Rust 全量测试、Clippy、OpenAPI 契约测试与 `webui-embed` 构建，未做独立 live 进程/浏览器联合验收。
 
 ## 入口与生命周期
 
@@ -44,7 +46,8 @@ P1 会话回归（2026-09-07）：`AuthState::replace` 按名称规范排序后�
 
 | 契约 | 已落实的内部能力 | 正式接线与剩余边界 |
 | --- | --- | --- |
-| 模块配置 | 重用配置 DTO，严格 tagged union；创建/更新，无删除；客户端更新的 `client_id` 可选，缺省保留原值、显式提供时替换请求身份；系统只读投影不含 users/hash | `POST /config/save` 接受 1–128 项任意模块组合 |
+| 模块配置 | 重用配置 DTO，严格 tagged union；创建/更新/安全删除（`action: "delete"`，仍经完整依赖校验）；模块读取同时返回出站 `references` 与入站 `inbound_references`；客户端更新的 `client_id` 可选，缺省保留原值、显式提供时替换请求身份；系统只读投影不含 users/hash | `POST /config/save` 接受 1–128 项任意模块组合 |
+| 汇总、诊断与改密 | `GET /config/summary`、`GET /service/overview`、`POST /diagnostics/route-simulate`、`POST /diagnostics/upstream-test`、`POST /resources/refresh`、`POST /auth/change-password` | 正式路由均已接入 `router.rs` / `query.rs` / `diagnostics.rs`；`DiagnosticsGuard` 实施全局 4 并发槽位与每用户每分钟 12 次频控；改密经 `ConfigStore::update_user_password` 原子更新并撤销其他会话 |
 | 配置状态与磁盘 | 唯一版本 `config_digest`、runtime 代次、四态 `disk.status`；源表达、生效值/来源、引用和独立 runtime 投影；`restart_required` | 状态、reload、persist 已接线；DTO 不接受路径、整份 YAML 或 Secret 实际值 |
 | 保存结果 | 同步返回 `persisted` 与可选诊断；冲突、确认、校验、换代失败分别有错误码 | 无 operation、无结果未知；`persisted: false` 表示已生效未写盘 |
 | 历史与实时 | 原始 ID/IP、当时匹配、当前名称、稳定记录 ID、历史 cursor 与提交 cursor 分离；指标不可用状态、WS 判别消息 | BC-13 Bearer HTTP 与 BC-24/25 指标/记录 WS 均已接线；记录 subscription 绑定 snapshot cursor 和 retention revision |
@@ -295,6 +298,7 @@ Windows / `1c58a82` 加本次工作树：`cargo test --manifest-path backend/Car
 | v2 实时事件 | EventServices + ticket/session + replay owner | `/api/v2/events/ticket` 与 `/api/v2/events` | Rust 真实 socket；Windows UDP/HTTP/WS；浏览器 ticket/WS/reconnect | 外部 HTTPS、真实网络慢读饱和及跨平台未验证 |
 | v2 配置保存与磁盘操作 | ConfigStore 条目级写回 + ServiceHost/ServiceControl | `/api/v2/config/save`、`/reload`、`/persist` 同步返回 | 2026-11-26 真实进程条目级保存、外改重新加载、409 冲突/覆盖、只读文件 `persisted: false` 后 persist、启动级字段重启，见[配置保存与磁盘操作](#配置保存与磁盘操作2026-11-26) | Linux、磁盘满和外部 HTTPS 代理未验证 |
 | 内嵌 SPA | assets + build feature | bind 前 ensure_available | P5 release 三阶段打包、12 路由四档视口与浅深样例，见联合验收 | Actions/Linux/macOS 发布未验证 |
+| 列表删除、入站引用、诊断与改密 API（2026-12-24） | [change.rs](../../../backend/src/config/change.rs)、[writer.rs](../../../backend/src/config/writer.rs)、[store.rs](../../../backend/src/config/store.rs)、[config_query.rs](../../../backend/src/management/config_query.rs)、[diagnostics.rs](../../../backend/src/management/diagnostics.rs)、[detail_query.rs](../../../backend/src/storage/detail_query.rs)、[policy.rs](../../../backend/src/dns/policy.rs)、[session.rs](../../../backend/src/management/session.rs)、[router.rs](../../../backend/src/management/router.rs) | 全部注册于正式 `/api/v2/*` 路由，受 Bearer（写/诊断额外要求 Origin/Fetch Metadata）与 `DiagnosticsGuard` 保护；[management-api-v2.yaml](../../../frontend/openapi/management-api-v2.yaml) 与 [management-v2.json](../../../backend/tests/fixtures/management-v2.json) 同步 | 2026-12-24 Windows（Rust 1.98.0）：`cargo fmt --check`、`cargo clippy --offline --locked --all-targets --all-features -- -D warnings` 与 `cargo test --offline --locked -- --test-threads=1`（954 通过、0 失败、5 忽略，含 `config::change` 删除校验及 `management::` 73 项契约/路由测试）通过；`pnpm run test:contract:v2` 10 项通过 | 尚未针对新增诊断/改密/刷新接口执行独立 live 进程 HTTP 联调或跨平台（Linux/macOS）验收 |
 
 本页 2026-09-05 原核对仅有静态证据；后续 P1 的运行证据分别列在对应小节。已执行的 Bearer HTTP/浏览器验证不等于反向代理或完整配置事务故障矩阵均已验证。
 

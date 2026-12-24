@@ -174,11 +174,9 @@ export function SystemPage() {
   return (
     <PageFrame
       title="系统运行状态"
-      description="每一次采样，如实呈现。"
       actions={(
         <Flex align="center" gap={12}>
-          <Typography.Text type="secondary">每 30 秒自动刷新</Typography.Text>
-          <Button icon={<RefreshCw size={16} />} loading={refreshing} onClick={refresh}>
+          <Button icon={<RefreshCw size={15} />} loading={refreshing} onClick={refresh}>
             刷新
           </Button>
         </Flex>

@@ -1,6 +1,10 @@
 import { useEffect, useState } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
+import { getSummaryPollInterval } from "@/app/query-client";
+import { fetchServiceOverview, overviewKey } from "@/shared/api/diagnostics";
 import { managementEvents, type EventConnectionState } from "@/shared/api/events";
+import { fetchConfigSummary } from "@/shared/config/api";
+import { configKeys } from "@/shared/config/query-keys";
 import { getServiceMetrics, serviceMetricsKey } from "./api";
 
 /** 后端每秒推送一次指标；连续三个推送周期没有新数据才视为延迟。 */
@@ -74,4 +78,20 @@ export function useServiceMetrics() {
     connectionState,
   });
   return { ...query, connectionState, stale };
+}
+
+export function useServiceOverview(window: "1h" | "24h" = "24h") {
+  return useQuery({
+    queryKey: overviewKey(window),
+    queryFn: ({ signal }) => fetchServiceOverview(window, signal),
+    refetchInterval: () => getSummaryPollInterval(),
+  });
+}
+
+export function useDashboardSummary() {
+  return useQuery({
+    queryKey: configKeys.summary(),
+    queryFn: ({ signal }) => fetchConfigSummary(signal),
+    refetchInterval: () => getSummaryPollInterval(),
+  });
 }

@@ -53,6 +53,7 @@ pub(crate) struct AuthServices {
     pub(crate) config_host: Option<Arc<ServiceHost>>,
     pub(crate) queries: Option<Arc<ManagementQueryService>>,
     pub(crate) events: Option<Arc<super::events::EventHub>>,
+    pub(crate) diagnostics: Arc<super::diagnostics::DiagnosticsGuard>,
     pub(crate) public_origin: String,
     attempts: Arc<AttemptLimiter>,
 }
@@ -72,6 +73,7 @@ impl AuthServices {
             config_host: None,
             queries,
             events: None,
+            diagnostics: Arc::new(super::diagnostics::DiagnosticsGuard::default()),
             public_origin,
             attempts: Arc::new(AttemptLimiter::default()),
         }
@@ -143,7 +145,9 @@ struct BoundaryState {
 pub(crate) fn build_router(services: Arc<AuthServices>) -> Router {
     let protected = Router::new()
         .route("/api/v2/auth/session", get(get_session))
+        .route("/api/v2/auth/change-password", post(post_change_password))
         .merge(query::routes())
+        .merge(super::diagnostics::routes())
         .merge(super::config_api::routes())
         .merge(super::events::protected_routes())
         .route_layer(middleware::from_fn_with_state(
@@ -466,6 +470,79 @@ async fn post_logout(
 
 async fn get_session(Extension(session): Extension<SessionView>) -> Json<SessionView> {
     Json(session)
+}
+
+/// 管理员自助修改自身密码：校验当前密码后原子更新配置并撤销该用户的既有会话，重新签发当前会话。
+async fn post_change_password(
+    State(services): State<Arc<AuthServices>>,
+    Extension(request_id): Extension<RequestId>,
+    Extension(session): Extension<SessionView>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    payload: Result<Json<super::contract::ChangePasswordRequest>, JsonRejection>,
+) -> Response {
+    if let Some(response) =
+        validate_mutating_request(&headers, &services.public_origin, &request_id)
+    {
+        return response;
+    }
+    let Json(payload) = match payload {
+        Ok(payload) => payload,
+        Err(_) => return invalid_json(&request_id),
+    };
+    let username = session.user.name.clone();
+    if !services.attempts.allow(
+        "change_password",
+        peer.ip(),
+        &username,
+        SETUP_ATTEMPTS_PER_WINDOW,
+    ) {
+        return rate_limited(&request_id);
+    }
+    if validate_setup_credentials(&username, &payload.new_password).is_err() {
+        return error_response(
+            StatusCode::BAD_REQUEST,
+            ErrorCode::InvalidArgument,
+            "new password does not satisfy password policy",
+            false,
+            &request_id,
+        );
+    }
+    let auth = Arc::clone(&services.auth);
+    let verify_user = username.clone();
+    let current_password = payload.current_password;
+    match tokio::task::spawn_blocking(move || auth.authenticate(&verify_user, &current_password))
+        .await
+    {
+        Ok(Ok(_)) => {}
+        Ok(Err(AuthError::InvalidCredentials)) => {
+            return error_response(
+                StatusCode::UNAUTHORIZED,
+                ErrorCode::AuthInvalidCredentials,
+                "invalid credentials",
+                false,
+                &request_id,
+            );
+        }
+        _ => return internal_error(&request_id),
+    }
+    let new_password = payload.new_password;
+    let password_hash =
+        match tokio::task::spawn_blocking(move || hash_password(&new_password)).await {
+            Ok(Ok(hash)) => hash,
+            _ => return internal_error(&request_id),
+        };
+    let users = match services
+        .config_store
+        .update_user_password(&username, &password_hash)
+        .await
+    {
+        Ok(users) => users,
+        Err(error) => return config_store_error(error, &request_id),
+    };
+    services.auth.replace(&users);
+    services.sessions.revoke_user(&username);
+    issue_session(&services.sessions, username, StatusCode::OK, &request_id)
 }
 
 /// Cookie 只恢复访问凭据，不作为任何业务路由的鉴权后备。

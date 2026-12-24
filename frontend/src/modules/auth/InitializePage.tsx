@@ -57,41 +57,18 @@ export function InitializePage() {
   };
 
   return (
-    <main className="login-page">
-      <section className="login-visual" aria-label="FluxDNS 初始化介绍">
-        <div className="login-brand">
-          <img className="login-brand-mark" src={brandIcon} alt="" width={40} height={40} />
-          <strong>FluxDNS</strong>
-        </div>
-
-        <div>
-          <span className="login-kicker">Secure DNS observability</span>
-          <h1>先创建唯一的管理账号。</h1>
-          <p>首次初始化只会写入服务端配置中的 Argon2id hash，明文密码不会被保存或展示。</p>
-        </div>
-
-        <span className="login-footnote">FluxDNS Management Console</span>
-      </section>
-
-      <section className="login-panel">
-        <div className="login-brand login-brand-mobile">
-          <img className="login-brand-mark" src={brandIcon} alt="" width={32} height={32} />
-          <strong>FluxDNS</strong>
-        </div>
-
-        <div className="login-card">
-          <Space orientation="vertical" size={6} style={{ width: "100%", marginBottom: 28 }}>
-            <Typography.Text type="secondary">首次初始化</Typography.Text>
-            <Typography.Title level={2} style={{ margin: 0 }}>
+    <main className="login-page auth-page">
+      <section className="login-panel" style={{ gridColumn: "1 / -1" }}>
+        <div className="login-card auth-card">
+          <Space align="center" size={10} style={{ marginBottom: 24 }}>
+            <img className="login-brand-mark" src={brandIcon} alt="" width={34} height={34} />
+            <Typography.Title level={2} style={{ margin: 0, fontSize: 22 }}>
               初始化 FluxDNS
             </Typography.Title>
-            <Typography.Paragraph type="secondary" style={{ margin: 0 }}>
-              创建完成后会自动建立当前浏览器的管理 session。
-            </Typography.Paragraph>
           </Space>
 
           {submitError ? (
-            <Alert type="error" showIcon message={getSafeErrorMessage(submitError)} style={{ marginBottom: 20 }} />
+            <Alert type="error" showIcon message={getSafeErrorMessage(submitError)} style={{ marginBottom: 16 }} />
           ) : null}
 
           <Form form={form} layout="vertical" requiredMark={false} onFinish={handleSubmit}>
@@ -134,8 +111,6 @@ export function InitializePage() {
               创建管理账号
             </Button>
           </Form>
-
-          <p className="login-card-note">会话在有效期内自动续期，长时间操作不会中断。</p>
         </div>
       </section>
     </main>

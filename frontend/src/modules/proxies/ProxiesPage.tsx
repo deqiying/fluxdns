@@ -11,12 +11,13 @@ import {
   Typography,
   type TableColumnsType,
 } from "antd";
-import { Pencil, Plus, Search } from "lucide-react";
+import { Lock, Pencil, Plus, Search, Trash2 } from "lucide-react";
 import type { components } from "@/shared/api/generated-v2";
-import { ConfigFormModal } from "@/shared/components/ConfigFormModal";
-import { ConfigSyncBadge } from "@/shared/components/ConfigStateSummary";
+import { ConfigFormDrawer } from "@/shared/components/ConfigFormDrawer";
+import { InfoTip } from "@/shared/components/InfoTip";
 import { PageFrame } from "@/shared/components/PageFrame";
 import { PageState } from "@/shared/components/PageState";
+import { SafeDeleteModal } from "@/shared/components/SafeDeleteModal";
 import { useConfigSave, useConfigModule, useConfigState } from "@/shared/config/hooks";
 
 type Schemas = components["schemas"];
@@ -49,10 +50,12 @@ export function ProxiesPage() {
   const state = useConfigState();
   const [form] = Form.useForm<ProxyFormValues>();
   const [editing, setEditing] = useState<Outbound | "create" | null>(null);
+  const [deleting, setDeleting] = useState<string | null>(null);
   const [dirty, setDirty] = useState(false);
   const [search, setSearch] = useState("");
   const proxies = useMemo(() => query.data?.values.flatMap((item) =>
     item.module === "outbound" ? [item.value] : []) ?? [], [query.data]);
+  const inboundRefs = query.data?.inbound_references ?? [];
   const visible = proxies.filter((item) =>
     `${item.name} ${secretRefOf(item.proxy_url).value}`
       .toLocaleLowerCase()
@@ -75,34 +78,49 @@ export function ProxiesPage() {
   }, [editing, form]);
 
   const columns: TableColumnsType<Outbound> = [
-    { title: "名称", dataIndex: "name", width: 240, render: (value: string) => <Typography.Text strong>{value}</Typography.Text> },
-    { title: "类型", width: 120, render: () => <Tag>SOCKS5</Tag> },
+    { title: "名称", dataIndex: "name", width: 220, render: (value: string) => <Typography.Text strong>{value}</Typography.Text> },
+    { title: "类型", width: 100, render: () => <Tag>SOCKS5</Tag> },
     {
       title: "SecretRef",
       render: (_, item) => {
         const secret = secretRefOf(item.proxy_url);
         if (secret.kind === "url") {
-          const redacted = secret.value.includes(REDACTED_PASSWORD)
-            ? `${secret.value}（密码已脱敏；不改动则保留原密码，改动主机或端口时需重填完整 URL）`
-            : secret.value;
-          return <Typography.Text code>{redacted}</Typography.Text>;
+          const isRedacted = secret.value.includes(REDACTED_PASSWORD);
+          return (
+            <Space size={6} wrap>
+              <Typography.Text code>{secret.value}</Typography.Text>
+              {isRedacted ? (
+                <Tooltip title="密码已脱敏；不改动则保留原密码，改动主机或端口时需重填完整 URL">
+                  <Tag icon={<Lock size={11} style={{ marginRight: 3, verticalAlign: -1 }} />} color="default">已脱敏</Tag>
+                </Tooltip>
+              ) : null}
+            </Space>
+          );
         }
         return <Typography.Text code>{secret.kind}:{secret.value}</Typography.Text>;
       },
     },
     {
       title: "引用",
-      width: 110,
-      render: (_, item) => query.data?.references.filter((reference) => reference.to_name === item.name).length ?? 0,
+      width: 82,
+      render: (_, item) => {
+        const count = inboundRefs.filter((ref) => ref.to_name === item.name).length;
+        return <Tag color={count > 0 ? "blue" : undefined}>{count}</Tag>;
+      },
     },
     {
       title: "操作",
-      width: 80,
+      width: 112,
       align: "center",
       render: (_, item) => (
-        <Tooltip title="编辑代理">
-          <Button type="text" aria-label={`编辑代理 ${item.name}`} icon={<Pencil size={17} />} onClick={() => setEditing(item)} />
-        </Tooltip>
+        <span className="fx-table-actions">
+          <Tooltip title="编辑代理">
+            <Button type="text" aria-label={`编辑代理 ${item.name}`} icon={<Pencil size={16} />} onClick={() => setEditing(item)} />
+          </Tooltip>
+          <Tooltip title="删除代理">
+            <Button type="text" danger aria-label={`删除代理 ${item.name}`} icon={<Trash2 size={16} />} onClick={() => setDeleting(item.name)} />
+          </Tooltip>
+        </span>
       ),
     },
   ];
@@ -127,20 +145,16 @@ export function ProxiesPage() {
   return (
     <PageFrame
       title="代理配置"
-      description="每一条代理，凭据自守。"
-      actions={(
-        <Space size={12}>
-          {state.data ? <ConfigSyncBadge state={state.data} /> : null}
-          <Button
-            type="primary"
-            icon={<Plus size={17} />}
-            disabled={!query.data}
-            onClick={() => setEditing("create")}
-          >
-            添加代理
-          </Button>
-        </Space>
-      )}
+      actions={
+        <Button
+          type="primary"
+          icon={<Plus size={16} />}
+          disabled={!query.data}
+          onClick={() => setEditing("create")}
+        >
+          添加代理
+        </Button>
+      }
     >
       <PageState loading={query.isLoading} error={query.error} hasData={!!query.data} onRetry={() => void query.refetch()} />
       {query.data ? (
@@ -164,9 +178,10 @@ export function ProxiesPage() {
           />
         </div>
       ) : null}
-      <ConfigFormModal
+      <ConfigFormDrawer
         open={editing !== null}
         title={editing === "create" ? "添加代理" : "编辑代理"}
+        onDelete={editing && editing !== "create" ? () => setDeleting(editing.name) : undefined}
         dirty={dirty}
         busy={mutation.isPending}
         error={mutation.error}
@@ -182,7 +197,11 @@ export function ProxiesPage() {
           <Form.Item name="name" label="名称" rules={[{ required: true }, { max: 128 }]}>
             <Input autoComplete="off" />
           </Form.Item>
-          <Form.Item name="secretKind" label="SecretRef 来源" rules={[{ required: true }]}>
+          <Form.Item
+            name="secretKind"
+            label={<>SecretRef 来源<InfoTip text="环境变量与文件仅保存引用位置；内联 URL 密码已脱敏，未修改时保留原密码" /></>}
+            rules={[{ required: true }]}
+          >
             <Segmented
               block
               options={[
@@ -212,13 +231,16 @@ export function ProxiesPage() {
               );
             }}
           </Form.Item>
-          <Space size={6}>
-            <Typography.Text type="secondary">
-              环境变量与文件只保存引用位置；直接填写的 URL 会脱敏显示密码，未修改时保留原密码。
-            </Typography.Text>
-          </Space>
         </Form>
-      </ConfigFormModal>
+      </ConfigFormDrawer>
+      <SafeDeleteModal
+        open={deleting !== null}
+        module="outbound"
+        itemName={deleting}
+        inboundReferences={inboundRefs}
+        onClose={() => setDeleting(null)}
+        onDeleted={() => { if (editing && editing !== "create" && editing.name === deleting) setEditing(null); }}
+      />
     </PageFrame>
   );
 }

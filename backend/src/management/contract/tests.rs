@@ -109,9 +109,11 @@ fn mutation_shape_rejects_readonly_identity_delete_and_variant_residue() {
     let mut value = request;
     value["unexpected"] = json!(true);
     assert!(save(&value).is_err());
-    // 客户端更新允许显式提供新的 client_id；格式与唯一性由候选校验负责。
+    // 客户端更新允许显式提供新的 client_id；列表模块支持按 name 安全删除。
     value.as_object_mut().unwrap().remove("unexpected");
     value["changes"] = json!([{"module":"clients","change":{"action":"update","original_name":"desktop","value":{"name":"desktop","client_id":"altered"}}}]);
+    assert!(save(&value).is_ok());
+    value["changes"] = json!([{"module":"clients","change":{"action":"delete","name":"desktop"}}]);
     assert!(save(&value).is_ok());
 }
 
