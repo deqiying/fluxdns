@@ -796,6 +796,7 @@ fn resource_runtime(
     let id =
         crate::config::resolve::ConfigId::new(name).map_err(|_| ErrorCode::ServiceUnavailable)?;
     let snapshot = runtime.snapshot().resources().lookup(&id);
+    let rule_load_summary = snapshot.as_ref().and_then(|snap| snap.rule_load_summary());
     let (condition, last_updated_at_ms, next_update_at_ms, error) = snapshot.map_or(
         (
             ResourceCondition::Unavailable,
@@ -864,6 +865,18 @@ fn resource_runtime(
             last_refresh_diagnostic,
         }
     } else {
+        let (load_coverage, loaded_rules, ignored_rules) = match rule_load_summary {
+            Some(summary) => (
+                Some(if summary.is_partial() {
+                    super::contract::RuleLoadCoverage::Partial
+                } else {
+                    super::contract::RuleLoadCoverage::Full
+                }),
+                Some(summary.loaded_rules),
+                Some(summary.ignored_entries),
+            ),
+            None => (None, None, None),
+        };
         ModuleRuntime::RuleSet {
             name: name.to_owned(),
             condition,
@@ -874,6 +887,9 @@ fn resource_runtime(
             last_refresh_at_ms,
             consecutive_failures,
             last_refresh_diagnostic,
+            load_coverage,
+            loaded_rules,
+            ignored_rules,
         }
     })
 }

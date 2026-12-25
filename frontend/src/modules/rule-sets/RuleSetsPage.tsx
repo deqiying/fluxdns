@@ -293,6 +293,30 @@ export function RuleSetsPage() {
       },
     },
     {
+      title: "加载范围",
+      width: 108,
+      render: (_, item) => {
+        const runtime = query.data?.runtime.find(
+          (value): value is RuleSetRuntime => value.module === "rule_set" && value.name === item.name,
+        );
+        if (!runtime?.load_coverage) return <Typography.Text type="secondary">—</Typography.Text>;
+        const loaded = runtime.loaded_rules ?? 0;
+        const ignored = runtime.ignored_rules ?? 0;
+        if (runtime.load_coverage === "partial") {
+          return (
+            <Tooltip title={`已加载 ${loaded.toLocaleString("zh-CN")} 条规则，忽略 ${ignored.toLocaleString("zh-CN")} 项不支持的规则或字段`}>
+              <Tag color="warning">忽略部分</Tag>
+            </Tooltip>
+          );
+        }
+        return (
+          <Tooltip title={`已全量加载 ${loaded.toLocaleString("zh-CN")} 条规则`}>
+            <Tag color="green">全量</Tag>
+          </Tooltip>
+        );
+      },
+    },
+    {
       title: "状态",
       width: 84,
       render: (_, item) => {

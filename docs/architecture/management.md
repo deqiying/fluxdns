@@ -19,6 +19,8 @@
 > 2026-11-26 局部评审：配置读写重构——同步保存、reload/persist、摘要版本与磁盘状态、首用户写入；外部差异与组合采用下线。其余设计沿历史范围。
 >
 > 2026-12-24 局部评审：WebUI 交互重构配套 API 增量——配置模块列表项支持通过 `POST /api/v2/config/save` 内 `action: "delete"` 执行安全删除（不新增顶层 HTTP `DELETE`），模块读取补充 `inbound_references` 入站引用反查；新增 `GET /api/v2/config/summary`、`GET /api/v2/service/overview`、`POST /api/v2/diagnostics/route-simulate`、`POST /api/v2/diagnostics/upstream-test`、`POST /api/v2/resources/refresh` 与 `POST /api/v2/auth/change-password`。主动探测与刷新接口沿用 Bearer、Origin/Fetch Metadata 与并发/频控/超时上限，改密沿用写锁与全会话撤销后轮换当前会话语义。
+>
+> 2026-12-25 局部评审：实时指标暖机阈值统一缩短至 10 秒并新增 `no_samples` 区分无样本态（详规见[实时指标、规则集与 Hosts 交互规范](../rules/metrics-and-resources.md)）；Linux 运行目标切换至 `tikv-jemallocator` + `tikv-jemalloc-ctl` 探针以治理空闲堆滞留；新增按资源名寻址的受控本地文件型 Hosts 在线读写接口 `GET/POST /api/v2/hosts/{name}/content`（仅限已配置 `type: "file"` 资源、拒绝符号链接、带写锁与磁盘哈希冲突检测、原子写盘后立即热刷新）。
 
 ## 设计结论
 
@@ -36,7 +38,7 @@ v2 配置读写以 `ConfigStore` 的内存文档为唯一权威，模块严格�
 
 内存分析将 OS 实测、已知载荷估算、计费权重和预算分别建模，不能把模块合计解释为 RSS，也不能以未归因空间判断泄漏或碎片。OS 历史复用唯一进程 owner，30 秒一轮、最多一小时/121 份真实样本；缺测不补零。普通 GET 只读已存结果，完整模块遍历只由显式 POST 触发，沿用 Bearer、Origin/Fetch Metadata 与 no-store，不属于配置 mutation，不变更 runtime revision。
 
-完整分析在 DNS 热路径之外单槽执行，遍历与发布共用 2 秒预算；worker 持有槽位直到实际结束，但没有发布权。请求取消、超时或提交前 runtime revision 改变时，不发布半份或晚到快照。只保留最近两次成功模块快照，成功响应在释放槽位前冻结。规则按实际共享索引身份去重，仅估算算法可证明的载荷；SQLite/allocator 内存字节未接入时必须明确未采集，不替换 allocator、不维护/清空缓存、不重载规则。实现与验证边界见[内存分析](../implementation/backend/management.md#系统运行状态内存分析)。
+完整分析在 DNS 热路径之外单槽执行，遍历与发布共用 2 秒预算；worker 持有槽位直到实际结束，但没有发布权。请求取消、超时或提交前 runtime revision 改变时，不发布半份或晚到快照。只保留最近两次成功模块快照，成功响应在释放槽位前冻结。规则按实际共享索引身份去重，仅估算算法可证明的载荷；Linux 运行目标接入 `tikv-jemallocator` 与 `tikv-jemalloc-ctl` 采集真实活跃堆与未归还空闲页（版本标识 `jemalloc-stats-v1`）并支持周期/按需 `arena.4096.purge`，非 Linux 平台明确未采集；内存分析接口自身不维护/清空缓存、不重载规则。实现与验证边界见[内存分析](../implementation/backend/management.md#系统运行状态内存分析)。
 
 实时事件使用独立的有界 WS owner。浏览器先以业务 Bearer 向同源 ticket 端点换取 30 秒单次凭据，再通过 `Sec-WebSocket-Protocol` 传递；服务端协商响应只保留固定协议名，不能回显 ticket。upgrade 必须精确校验 `public_origin`，不接受 URL query token、业务 Cookie 或 Authorization 后备。握手后持续复核同一 SessionStore，登出、到期、用户认证变化和 shutdown 都回收连接；长连接不受普通 HTTP 15 秒 timeout 误杀，但仍受连接、订阅、帧、队列、心跳和写入预算约束。
 

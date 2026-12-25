@@ -40,5 +40,5 @@ pub use scheduler::{
 };
 pub use snapshot::{
     ResourcePublishError, ResourceRegistrySnapshot, ResourceSnapshot, ResourceSourceKind,
-    ResourceStaleStatus, ResourceSummary, ResourceVersion,
+    ResourceStaleStatus, ResourceSummary, ResourceVersion, RuleLoadSummary,
 };

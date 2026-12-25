@@ -328,6 +328,7 @@ pub async fn fetch_remote_rule_set(
             check_boundary(&options)?;
             persist_manifest(&options.manifest_path, &manifest)?;
             check_boundary(&options)?;
+            let summary = index.load_summary();
             let snapshot = ResourceSnapshot::new(
                 id.clone(),
                 0,
@@ -340,7 +341,8 @@ pub async fn fetch_remote_rule_set(
                 false,
                 ResourceStaleStatus::Fresh,
                 index,
-            );
+            )
+            .with_rule_load_summary(Some(summary));
             return Ok(LoadedRemoteRuleSet {
                 id: id.clone(),
                 manifest,
@@ -379,6 +381,7 @@ pub async fn fetch_remote_rule_set(
     persist_manifest(&options.manifest_path, &manifest)?;
     check_boundary(&options)?;
 
+    let summary = index.load_summary();
     let source_fingerprint = format!("remote:{}:{}", result.checksum, result.body.len());
     let snapshot = ResourceSnapshot::new(
         id.clone(),
@@ -392,7 +395,8 @@ pub async fn fetch_remote_rule_set(
         false,
         ResourceStaleStatus::Fresh,
         index,
-    );
+    )
+    .with_rule_load_summary(Some(summary));
     Ok(LoadedRemoteRuleSet {
         id: id.clone(),
         manifest,
@@ -416,6 +420,7 @@ pub fn restore_remote_rule_set(
     } = read_verified_pair(resource, &options)?;
     let index = parse_rule_content(&content, manifest.format, resource, options.rule_limits)?;
     drop(content);
+    let summary = index.load_summary();
     let snapshot = ResourceSnapshot::new(
         manifest.resource_id.clone(),
         0,
@@ -425,10 +430,11 @@ pub fn restore_remote_rule_set(
         PARSER_VERSION,
         modified_at.unwrap_or_else(SystemTime::now),
         ResourceSourceKind::Remote,
-        true,
+        false,
         ResourceStaleStatus::Fresh,
         index,
-    );
+    )
+    .with_rule_load_summary(Some(summary));
     Ok(LoadedRemoteRuleSet {
         id: manifest.resource_id.clone(),
         manifest,
@@ -1163,7 +1169,7 @@ mod tests {
         )
         .unwrap();
         assert!(
-            restore_remote_rule_set(&resource, options(&root))
+            !restore_remote_rule_set(&resource, options(&root))
                 .unwrap()
                 .snapshot()
                 .used_fallback()
@@ -1301,7 +1307,7 @@ mod tests {
             restored.manifest().content_hash(),
             loaded.manifest().content_hash()
         );
-        assert!(restored.snapshot().used_fallback());
+        assert!(!restored.snapshot().used_fallback());
         assert_eq!(restored.index().suffix_count(), 1);
         let _ = fs::remove_dir_all(root);
     }

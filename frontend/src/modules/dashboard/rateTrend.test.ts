@@ -79,12 +79,13 @@ describe("mergeQpsCache", () => {
 });
 
 describe("rollingRpm", () => {
-  it("每个秒点是该秒及前 59 秒 QPS 之和，历史不足时按 warmup 报已覆盖秒数", () => {
+  it("启动前 9 秒按 warmup 报已覆盖秒数，满 10 秒后按已覆盖秒数归一化推算 RPM，满 60 秒取精确和", () => {
     const samples = series(base, 120, 2);
     const rpm = rollingRpm(samples, base, base + 119_000);
     expect(rpm).toHaveLength(120);
     expect(rpm[0]?.value).toEqual({ state: "unavailable", reason: "warmup", observed_seconds: 1 });
-    expect(rpm[RPM_WINDOW_SECONDS - 2]?.value).toEqual({ state: "unavailable", reason: "warmup", observed_seconds: 59 });
+    expect(rpm[8]?.value).toEqual({ state: "unavailable", reason: "warmup", observed_seconds: 9 });
+    expect(rpm[9]?.value).toEqual({ state: "available", value: 120 });
     expect(rpm[RPM_WINDOW_SECONDS - 1]?.value).toEqual({ state: "available", value: 120 });
     expect(rpm.at(-1)?.value).toEqual({ state: "available", value: 120 });
   });

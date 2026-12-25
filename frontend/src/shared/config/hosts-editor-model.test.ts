@@ -51,13 +51,18 @@ describe("hosts-editor-model", () => {
     expect(unsupported.ok).toBe(false);
   });
 
-  it("校验域名通配与 IP 分类规则", () => {
+  it("校验域名通配与 IP 分类规则（支持下划线域名与纯禁用条目）", () => {
     expect(normalizeHostDomain("*.Example.COM.")).toBe("*.example.com");
+    expect(normalizeHostDomain("_acme-challenge.example.com")).toBe("_acme-challenge.example.com");
+    expect(normalizeHostDomain("my_nas.lan")).toBe("my_nas.lan");
     expect(normalizeHostDomain("*")).toBeNull();
     expect(normalizeHostDomain("*.a.*.com")).toBeNull();
     expect(classifyIp("192.168.0.1")).toBe("ipv4");
     expect(classifyIp("2001:db8::1")).toBe("ipv6");
     expect(classifyIp("999.1.1.1")).toBeNull();
+
+    const disabledOnly = parseHostsText('{"paused.lan":{"enable":false}}', "json");
+    expect(disabledOnly.ok).toBe(true);
   });
 });
 

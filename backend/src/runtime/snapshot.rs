@@ -134,7 +134,8 @@ impl RuntimeSnapshot {
             snapshot.used_fallback(),
             snapshot.stale_status(),
             (),
-        );
+        )
+        .with_rule_load_summary(snapshot.rule_load_summary());
         loop {
             let current = self.resources.load_full();
             if let Some(existing) = current.lookup(candidate.resource_id())
@@ -262,6 +263,7 @@ fn resource_metadata<T>(snapshot: &ResourceSnapshot<T>) -> ResourceSnapshot<()> 
         snapshot.stale_status(),
         (),
     )
+    .with_rule_load_summary(snapshot.rule_load_summary())
 }
 
 #[cfg(test)]

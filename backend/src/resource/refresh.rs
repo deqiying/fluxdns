@@ -266,6 +266,24 @@ impl<T> ResourceRefreshCoordinator<T> {
         resource_id: &ConfigId,
         now: u64,
     ) -> Result<RefreshPermit, RefreshBeginError> {
+        self.begin_inner(resource_id, now, false)
+    }
+
+    /// 手动强制刷新入口：跳过失败退避窗口，但严格保留 single-flight 并发互斥与 epoch 单调递增。
+    pub fn begin_force(
+        &self,
+        resource_id: &ConfigId,
+        now: u64,
+    ) -> Result<RefreshPermit, RefreshBeginError> {
+        self.begin_inner(resource_id, now, true)
+    }
+
+    fn begin_inner(
+        &self,
+        resource_id: &ConfigId,
+        now: u64,
+        ignore_backoff: bool,
+    ) -> Result<RefreshPermit, RefreshBeginError> {
         let mut state = self
             .state
             .lock()
@@ -291,7 +309,7 @@ impl<T> ResourceRefreshCoordinator<T> {
             .resources
             .get(resource_id)
             .map_or(0, |resource| resource.consecutive_failures);
-        if now < retry_not_before {
+        if !ignore_backoff && now < retry_not_before {
             return Err(RefreshBeginError::Backoff {
                 retry_not_before,
                 consecutive_failures,

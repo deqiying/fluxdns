@@ -233,7 +233,7 @@ where
 }
 
 const BIND_TIMEOUT: Duration = Duration::from_secs(10);
-const PREPARE_TIMEOUT: Duration = Duration::from_secs(30);
+const PREPARE_TIMEOUT: Duration = Duration::from_secs(120);
 const CONFIG_OBSERVATION_POLL_INTERVAL: Duration = Duration::from_secs(1);
 const SHUTDOWN_GRACE_PERIOD: Duration = Duration::from_secs(5);
 
@@ -452,6 +452,8 @@ async fn run_command(options: CliOptions) -> Result<(), AppError> {
             .await
             .map_err(|error| AppError::new(AppErrorKind::Prepare, bounded_message(error)))?;
             let cache_snapshot_status = cache_snapshot_owner.status();
+            // 启动期规则编译与缓存快照恢复结束后立即归还临时空闲页，降低常驻 RSS 起点。
+            crate::management::allocator::trim_allocator();
             tracing::info!(
                 event = "cache_snapshot_owner_ready",
                 component = "cache",

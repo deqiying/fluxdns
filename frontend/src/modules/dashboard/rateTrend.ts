@@ -12,6 +12,8 @@ export type RateMeasurement = RateSample["value"];
 export const TREND_WINDOW_MS = 10 * 60_000;
 /** RPM 口径：过去 60 秒内的请求次数，因此每秒都需要 60 个逐秒 QPS 样本。 */
 export const RPM_WINDOW_SECONDS = 60;
+/** 实时速率与暖机门控统一阈值（秒）；达到 10 秒后按已覆盖秒数归一化，不再死等完整窗口。 */
+export const METRICS_WARMUP_SECONDS = 10;
 /** 页面本地保留的逐秒 QPS 长度：2 倍于 60 秒窗口，用于在快照的逐秒样本缺失时补位。 */
 export const QPS_CACHE_SECONDS = 120;
 
@@ -51,10 +53,9 @@ export function mergeQpsCache(previous: RateSample[], incoming: RateSample[], ne
 }
 
 /**
- * 逐秒推导 RPM：每个秒点的值是该秒及其前 59 秒的 QPS 之和。
- * 这段窗口内只要有任一秒缺失或不可用就不给数值，避免用部分窗口伪造“过去 60 秒请求数”；
- * `samples` 可以包含窗口起点之前的 60 秒前瞻样本，它们只参与求和而不产生点。
- * 窗口起点早于已知最早样本时按 warmup 说明已覆盖秒数，其余缺口按 observation_gap 处理。
+ * 逐秒推导 RPM：满 60 秒时取该秒及前 59 秒 QPS 之和；
+ * 启动暖机期内不足 10 秒按 warmup 报已覆盖秒数，达到 10 秒后按已覆盖秒数归一化推算每分钟速率；
+ * 窗口内出现真实缺口仍按 observation_gap 降级，不伪造平滑曲线。
  */
 export function rollingRpm(samples: RateSample[], startAt: number, endAt: number): RateSample[] {
   const bySecond = new Map(samples.map((sample) => [sample.at_ms, sample.value]));
@@ -75,6 +76,13 @@ export function rollingRpm(samples: RateSample[], startAt: number, endAt: number
       continue;
     }
     const warming = at_ms - (RPM_WINDOW_SECONDS - 1) * 1_000 < earliest;
+    if (warming && covered >= METRICS_WARMUP_SECONDS) {
+      trend.push({
+        at_ms,
+        value: { state: "available", value: Math.round((total * RPM_WINDOW_SECONDS) / covered) },
+      });
+      continue;
+    }
     trend.push({
       at_ms,
       value: {

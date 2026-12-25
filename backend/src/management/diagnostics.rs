@@ -54,7 +54,8 @@ use crate::runtime::{
 use crate::upstream::{OutboundProfile, OutboundProfileError};
 
 const PROBE_TIMEOUT: Duration = Duration::from_secs(5);
-const RESOURCE_REFRESH_TIMEOUT: Duration = Duration::from_secs(12);
+const RESOURCE_REFRESH_TIMEOUT: Duration = Duration::from_secs(120);
+const MAX_CONCURRENT_RESOURCE_REFRESHES: usize = 4;
 const MAX_CONCURRENT_PROBES: usize = 4;
 const MAX_PROBE_LEAVES: usize = 8;
 const MAX_OUTBOUND_PROBES: usize = 16;
@@ -852,7 +853,7 @@ async fn post_resources_refresh(
     let runtime = queries.coordinator().load();
     let config = runtime.snapshot().config();
     let worker_ids: BTreeSet<String> = runtime
-        .resource_worker_ids()
+        .refreshable_resource_ids()
         .into_iter()
         .map(|id| id.as_str().to_owned())
         .collect();
@@ -893,98 +894,113 @@ async fn post_resources_refresh(
         RefreshModule::Hosts => RefreshHistoryModule::Hosts,
         RefreshModule::RuleSet => RefreshHistoryModule::RuleSet,
     };
-    let mut items = Vec::with_capacity(targets.len());
-    for id in targets {
-        let prev_hash = runtime
-            .snapshot()
-            .resources()
-            .lookup(&id)
-            .map(|snap| snap.content_hash().to_owned());
-        let source_type = resource_source_kind(config, req.module, &id);
-        let started = Instant::now();
-        let deadline = Deadline::new(Instant::now() + RESOURCE_REFRESH_TIMEOUT);
-        let result = runtime
-            .refresh_resource(&id, now_secs, deadline, Cancellation::new())
-            .await;
-        let duration_ms = started.elapsed().as_millis().min(u128::from(u64::MAX)) as u64;
-        let (current_cond, cond_snapshot) = runtime.snapshot().resources().lookup(&id).map_or(
-            (
-                ResourceCondition::Unavailable,
-                RefreshConditionSnapshot::Unavailable,
-            ),
-            |snap| match snap.stale_status() {
-                ResourceStaleStatus::Fresh => {
-                    (ResourceCondition::Ready, RefreshConditionSnapshot::Ready)
-                }
-                ResourceStaleStatus::Stale => {
-                    (ResourceCondition::Stale, RefreshConditionSnapshot::Stale)
-                }
-            },
-        );
-        match result {
-            Ok(refreshed) => {
-                let (new_hash, item_count) = match &refreshed {
-                    RefreshedResourceSnapshot::Hosts(snap) => (
-                        snap.content_hash(),
-                        Some(snap.compiled().record_count() as u64),
-                    ),
-                    RefreshedResourceSnapshot::RuleSet(snap) => (
-                        snap.content_hash(),
-                        Some(snap.compiled().rule_count() as u64),
-                    ),
-                };
-                let status = if prev_hash.as_deref() == Some(new_hash) {
-                    RefreshHistoryStatus::NotModified
-                } else {
-                    RefreshHistoryStatus::Succeeded
-                };
-                history.record_attempt(
-                    history_module,
-                    id.as_str().to_owned(),
-                    source_type,
-                    RefreshHistoryTrigger::Manual,
-                    status,
-                    duration_ms,
-                    RefreshConditionSnapshot::Ready,
-                    item_count,
-                    None,
-                );
-                items.push(ResourceRefreshItem {
-                    name: id.as_str().to_owned(),
-                    condition: ResourceCondition::Ready,
-                    refreshed: true,
-                    busy: false,
-                    duration_ms,
-                    diagnostic: None,
-                });
-            }
-            Err(error) => {
-                let diag = error.diagnostic();
-                let busy = diag.code == "RESOURCE_REFRESH_BUSY" || diag.code == "OPERATION_BUSY";
-                if !busy {
-                    history.record_attempt(
-                        history_module,
-                        id.as_str().to_owned(),
-                        source_type,
-                        RefreshHistoryTrigger::Manual,
-                        RefreshHistoryStatus::Failed,
-                        duration_ms,
-                        cond_snapshot,
-                        None,
-                        Some(diag.clone()),
+    let tasks: Vec<(ConfigId, Option<String>, ResourceSourceKind)> = targets
+        .into_iter()
+        .map(|id| {
+            let prev_hash = runtime
+                .snapshot()
+                .resources()
+                .lookup(&id)
+                .map(|snap| snap.content_hash().to_owned());
+            let source_type = resource_source_kind(config, req.module, &id);
+            (id, prev_hash, source_type)
+        })
+        .collect();
+    use futures_util::stream::{self, StreamExt};
+    let items: Vec<ResourceRefreshItem> =
+        stream::iter(tasks.into_iter().map(|(id, prev_hash, source_type)| {
+            let runtime = Arc::clone(&runtime);
+            async move {
+                let started = Instant::now();
+                let deadline = Deadline::new(Instant::now() + RESOURCE_REFRESH_TIMEOUT);
+                let result = runtime
+                    .refresh_resource_force(&id, now_secs, deadline, Cancellation::new())
+                    .await;
+                let duration_ms = started.elapsed().as_millis().min(u128::from(u64::MAX)) as u64;
+                let (current_cond, cond_snapshot) =
+                    runtime.snapshot().resources().lookup(&id).map_or(
+                        (
+                            ResourceCondition::Unavailable,
+                            RefreshConditionSnapshot::Unavailable,
+                        ),
+                        |snap| match snap.stale_status() {
+                            ResourceStaleStatus::Fresh => {
+                                (ResourceCondition::Ready, RefreshConditionSnapshot::Ready)
+                            }
+                            ResourceStaleStatus::Stale => {
+                                (ResourceCondition::Stale, RefreshConditionSnapshot::Stale)
+                            }
+                        },
                     );
+                match result {
+                    Ok(refreshed) => {
+                        let (new_hash, item_count) = match &refreshed {
+                            RefreshedResourceSnapshot::Hosts(snap) => (
+                                snap.content_hash(),
+                                Some(snap.compiled().record_count() as u64),
+                            ),
+                            RefreshedResourceSnapshot::RuleSet(snap) => (
+                                snap.content_hash(),
+                                Some(snap.compiled().rule_count() as u64),
+                            ),
+                        };
+                        let status = if prev_hash.as_deref() == Some(new_hash) {
+                            RefreshHistoryStatus::NotModified
+                        } else {
+                            RefreshHistoryStatus::Succeeded
+                        };
+                        history.record_attempt(
+                            history_module,
+                            id.as_str().to_owned(),
+                            source_type,
+                            RefreshHistoryTrigger::Manual,
+                            status,
+                            duration_ms,
+                            RefreshConditionSnapshot::Ready,
+                            item_count,
+                            None,
+                        );
+                        ResourceRefreshItem {
+                            name: id.as_str().to_owned(),
+                            condition: ResourceCondition::Ready,
+                            refreshed: true,
+                            busy: false,
+                            duration_ms,
+                            diagnostic: None,
+                        }
+                    }
+                    Err(error) => {
+                        let diag = error.diagnostic();
+                        let busy =
+                            diag.code == "RESOURCE_REFRESH_BUSY" || diag.code == "OPERATION_BUSY";
+                        if !busy {
+                            history.record_attempt(
+                                history_module,
+                                id.as_str().to_owned(),
+                                source_type,
+                                RefreshHistoryTrigger::Manual,
+                                RefreshHistoryStatus::Failed,
+                                duration_ms,
+                                cond_snapshot,
+                                None,
+                                Some(diag.clone()),
+                            );
+                        }
+                        ResourceRefreshItem {
+                            name: id.as_str().to_owned(),
+                            condition: current_cond,
+                            refreshed: false,
+                            busy,
+                            duration_ms,
+                            diagnostic: Some(diag),
+                        }
+                    }
                 }
-                items.push(ResourceRefreshItem {
-                    name: id.as_str().to_owned(),
-                    condition: current_cond,
-                    refreshed: false,
-                    busy,
-                    duration_ms,
-                    diagnostic: Some(diag),
-                });
             }
-        }
-    }
+        }))
+        .buffer_unordered(MAX_CONCURRENT_RESOURCE_REFRESHES)
+        .collect()
+        .await;
 
     Json(ResourceRefreshResult {
         module: req.module,

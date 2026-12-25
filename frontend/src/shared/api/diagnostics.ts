@@ -91,5 +91,5 @@ export function testOutbound(request: OutboundTestRequest): Promise<OutboundTest
 }
 
 export function refreshResources(request: ResourceRefreshRequest): Promise<ResourceRefreshResult> {
-  return apiV2Request("/resources/refresh", { method: "POST", body: request, timeoutMs: 20_000 });
+  return apiV2Request("/resources/refresh", { method: "POST", body: request, timeoutMs: 135_000 });
 }

@@ -244,6 +244,35 @@ paths:
           content: {application/json: {schema: {$ref: "#/components/schemas/PersistResult"}}}
         "409": {$ref: "#/components/responses/Error"}
         default: {$ref: "#/components/responses/Error"}
+  /hosts/{name}/content:
+    get:
+      operationId: getHostsFileContent
+      description: 读取已配置本地文件型 Hosts 的原文与哈希，供前端可视化编辑；拒绝符号链接且不回显绝对路径。
+      parameters:
+        - {name: name, in: path, required: true, schema: {$ref: "#/components/schemas/Name"}}
+      responses:
+        "200":
+          description: 本地文件型 Hosts 内容快照
+          content: {application/json: {schema: {$ref: "#/components/schemas/HostsFileContentRead"}}}
+        "404": {$ref: "#/components/responses/Error"}
+        "422": {$ref: "#/components/responses/Error"}
+        default: {$ref: "#/components/responses/Error"}
+    post:
+      operationId: saveHostsFileContent
+      description: 校验、原子写入本地文件型 Hosts 并立即强制热刷新对应运行态索引；受写锁与外部修改哈希保护。
+      parameters:
+        - {name: name, in: path, required: true, schema: {$ref: "#/components/schemas/Name"}}
+      requestBody:
+        required: true
+        content: {application/json: {schema: {$ref: "#/components/schemas/HostsFileContentWriteRequest"}}}
+      responses:
+        "200":
+          description: 写入并热刷新后的结果
+          content: {application/json: {schema: {$ref: "#/components/schemas/HostsFileContentWriteResult"}}}
+        "404": {$ref: "#/components/responses/Error"}
+        "409": {$ref: "#/components/responses/Error"}
+        "422": {$ref: "#/components/responses/Error"}
+        default: {$ref: "#/components/responses/Error"}
   /queries/search:
     post:
       operationId: searchQueries
@@ -1511,6 +1540,36 @@ components:
       properties:
         module: {type: string, enum: [hosts, rule_set]}
         items: {type: array, maxItems: 1024, items: {$ref: "#/components/schemas/ResourceRefreshItem"}}
+    HostsFileContentRead:
+      type: object
+      additionalProperties: false
+      required: [name, format, exists, editable, content, content_hash, byte_len]
+      properties:
+        name: {$ref: "#/components/schemas/Name"}
+        format: {type: string, enum: [json, hosts]}
+        exists: {type: boolean}
+        editable: {type: boolean}
+        content: {type: string, maxLength: 524288}
+        content_hash: {oneOf: [{type: string, maxLength: 128}, {type: "null"}]}
+        byte_len: {$ref: "#/components/schemas/SafeInteger"}
+    HostsFileContentWriteRequest:
+      type: object
+      additionalProperties: false
+      required: [content]
+      properties:
+        content: {type: string, maxLength: 524288}
+        expected_hash: {oneOf: [{type: string, maxLength: 128}, {type: "null"}]}
+        overwrite_disk: {type: boolean, default: false}
+    HostsFileContentWriteResult:
+      type: object
+      additionalProperties: false
+      required: [name, content_hash, byte_len, record_count, refreshed]
+      properties:
+        name: {$ref: "#/components/schemas/Name"}
+        content_hash: {type: string, maxLength: 128}
+        byte_len: {$ref: "#/components/schemas/SafeInteger"}
+        record_count: {$ref: "#/components/schemas/SafeInteger"}
+        refreshed: {type: boolean}
     ModuleRuntime:
       oneOf:
         - type: object
@@ -1545,6 +1604,9 @@ components:
             last_refresh_at_ms: {oneOf: [{$ref: "#/components/schemas/SafeInteger"}, {type: "null"}]}
             consecutive_failures: {type: integer, minimum: 0}
             last_refresh_diagnostic: {oneOf: [{$ref: "#/components/schemas/Diagnostic"}, {type: "null"}]}
+            load_coverage: {type: string, enum: [full, partial]}
+            loaded_rules: {$ref: "#/components/schemas/SafeInteger"}
+            ignored_rules: {$ref: "#/components/schemas/SafeInteger"}
         - type: object
           additionalProperties: false
           required: [module, snapshot]
@@ -1816,7 +1878,7 @@ components:
       required: [state, reason, observed_seconds]
       properties:
         state: {const: unavailable}
-        reason: {type: string, enum: [warmup, observation_gap, sampling_failed, unsupported]}
+        reason: {type: string, enum: [warmup, no_samples, observation_gap, sampling_failed, unsupported]}
         observed_seconds:
           description: 仅 warmup 返回当前已覆盖秒数，其他原因返回 null
           oneOf: [{$ref: "#/components/schemas/SafeInteger"}, {type: "null"}]

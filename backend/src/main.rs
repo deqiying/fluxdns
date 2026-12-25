@@ -1,5 +1,23 @@
 use std::process::ExitCode;
 
+#[cfg(all(target_os = "linux", not(target_env = "msvc")))]
+#[global_allocator]
+static GLOBAL_ALLOCATOR: tikv_jemallocator::Jemalloc = tikv_jemallocator::Jemalloc;
+
+#[cfg(all(target_os = "linux", not(target_env = "msvc")))]
+#[repr(transparent)]
+struct JemallocConfPtr(*const core::ffi::c_char);
+
+#[cfg(all(target_os = "linux", not(target_env = "msvc")))]
+// SAFETY: 仅指向进程整个生命周期内只读的静态 NUL 结尾 C 字符串字面量。
+unsafe impl Sync for JemallocConfPtr {}
+
+/// Linux 下 jemalloc 的默认归还策略：限制 arena 数量并在 2 秒内将空闲页归还内核。
+#[cfg(all(target_os = "linux", not(target_env = "msvc")))]
+#[unsafe(export_name = "_rjem_malloc_conf")]
+static JEMALLOC_CONF: JemallocConfPtr =
+    JemallocConfPtr(c"dirty_decay_ms:2000,muzzy_decay_ms:2000,narenas:2,tcache_max:4096".as_ptr());
+
 pub mod app;
 pub mod cache;
 pub mod config;

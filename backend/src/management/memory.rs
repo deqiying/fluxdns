@@ -395,7 +395,8 @@ fn collect_modules(
     if let Some(stats) = super::allocator::read_allocator_stats() {
         allocator.state = MemoryProbeState::Available;
         allocator.estimated_bytes = Some(stats.allocated_bytes.into());
-        allocator.estimate_version = Some("glibc-mallinfo2-v1".to_owned());
+        allocator.estimate_version =
+            Some(super::allocator::allocator_estimate_version().to_owned());
         allocator.counters = vec![
             counter(
                 "allocator_allocated_bytes",

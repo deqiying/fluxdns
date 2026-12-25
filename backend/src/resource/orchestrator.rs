@@ -153,6 +153,28 @@ impl<T> ResourceRefreshRuntime<T> {
         })
     }
 
+    /// 手动强制刷新入口：忽略调度到期时间与退避窗口，仍拒绝已停机资源并保留并发互斥。
+    pub fn begin_force(
+        &self,
+        resource_id: &ConfigId,
+        now: u64,
+    ) -> Result<ResourceRefreshRuntimePermit, ResourceRefreshRuntimeBeginError> {
+        let decision = self
+            .decision(resource_id, now)
+            .ok_or(ResourceRefreshRuntimeBeginError::UnknownResource)?;
+        if matches!(decision, ResourceScheduleDecision::Stopped { .. }) {
+            return Err(ResourceRefreshRuntimeBeginError::NotDue(decision));
+        }
+        let permit = self
+            .coordinator
+            .begin_force(resource_id, now)
+            .map_err(ResourceRefreshRuntimeBeginError::Refresh)?;
+        Ok(ResourceRefreshRuntimePermit {
+            resource_id: resource_id.clone(),
+            permit,
+        })
+    }
+
     /// 释放一次刷新 reservation，但保留 schedule，供取消或 publish 失败路径复用。
     pub fn abandon(&self, permit: ResourceRefreshRuntimePermit) -> bool {
         self.coordinator.cancel(&permit.resource_id, &permit.permit)
@@ -301,6 +323,27 @@ impl ResourceRefreshWorker {
         options: RemoteResourceOptions,
         now: u64,
     ) -> Result<super::LoadedRemoteRuleSet, ResourceRefreshWorkerError> {
+        self.refresh_remote_rule_set_inner(resource, options, now, false)
+            .await
+    }
+
+    pub async fn refresh_remote_rule_set_force(
+        &self,
+        resource: &ResolvedRuleSet,
+        options: RemoteResourceOptions,
+        now: u64,
+    ) -> Result<super::LoadedRemoteRuleSet, ResourceRefreshWorkerError> {
+        self.refresh_remote_rule_set_inner(resource, options, now, true)
+            .await
+    }
+
+    async fn refresh_remote_rule_set_inner(
+        &self,
+        resource: &ResolvedRuleSet,
+        options: RemoteResourceOptions,
+        now: u64,
+        force: bool,
+    ) -> Result<super::LoadedRemoteRuleSet, ResourceRefreshWorkerError> {
         let resource_id = match resource {
             ResolvedRuleSet::Remote { id, .. } => id,
             ResolvedRuleSet::Const { id, .. } | ResolvedRuleSet::File { id, .. } => {
@@ -309,10 +352,12 @@ impl ResourceRefreshWorker {
                 });
             }
         };
-        let permit = self
-            .runtime
-            .begin_due(resource_id, now)
-            .map_err(ResourceRefreshWorkerError::Begin)?;
+        let permit = if force {
+            self.runtime.begin_force(resource_id, now)
+        } else {
+            self.runtime.begin_due(resource_id, now)
+        }
+        .map_err(ResourceRefreshWorkerError::Begin)?;
         let cleanup = permit.clone();
         let loaded = match fetch_remote_rule_set(self.fetcher.as_ref(), resource, options).await {
             Ok(loaded) => loaded,
@@ -342,7 +387,8 @@ impl ResourceRefreshWorker {
             snapshot.used_fallback(),
             snapshot.stale_status(),
             snapshot.compiled().clone(),
-        );
+        )
+        .with_rule_load_summary(snapshot.rule_load_summary());
         let published = loaded.with_snapshot(candidate.clone());
         if let Err(error) = self.runtime.publish(permit, candidate, now) {
             if !self.runtime.abandon(cleanup) {
@@ -390,6 +436,21 @@ impl FileHostsRefreshWorker {
         &self,
         now: u64,
     ) -> Result<ResourceSnapshot<HostsIndex>, LocalResourceRefreshWorkerError> {
+        self.refresh_inner(now, false)
+    }
+
+    pub fn refresh_force(
+        &self,
+        now: u64,
+    ) -> Result<ResourceSnapshot<HostsIndex>, LocalResourceRefreshWorkerError> {
+        self.refresh_inner(now, true)
+    }
+
+    fn refresh_inner(
+        &self,
+        now: u64,
+        force: bool,
+    ) -> Result<ResourceSnapshot<HostsIndex>, LocalResourceRefreshWorkerError> {
         let resource_id = match &self.resource {
             ResolvedHostsResource::File { id, .. } => id,
             ResolvedHostsResource::Const { id, .. } => {
@@ -398,10 +459,12 @@ impl FileHostsRefreshWorker {
                 });
             }
         };
-        let permit = self
-            .runtime
-            .begin_due(resource_id, now)
-            .map_err(LocalResourceRefreshWorkerError::Begin)?;
+        let permit = if force {
+            self.runtime.begin_force(resource_id, now)
+        } else {
+            self.runtime.begin_due(resource_id, now)
+        }
+        .map_err(LocalResourceRefreshWorkerError::Begin)?;
         let cleanup = permit.clone();
         let loaded = match load_hosts(&self.resource, HostsLimits::default()) {
             Ok(loaded) => loaded,
@@ -464,6 +527,21 @@ impl FileRuleSetRefreshWorker {
         &self,
         now: u64,
     ) -> Result<ResourceSnapshot<RuleIndex>, LocalResourceRefreshWorkerError> {
+        self.refresh_inner(now, false)
+    }
+
+    pub fn refresh_force(
+        &self,
+        now: u64,
+    ) -> Result<ResourceSnapshot<RuleIndex>, LocalResourceRefreshWorkerError> {
+        self.refresh_inner(now, true)
+    }
+
+    fn refresh_inner(
+        &self,
+        now: u64,
+        force: bool,
+    ) -> Result<ResourceSnapshot<RuleIndex>, LocalResourceRefreshWorkerError> {
         let resource_id = match &self.resource {
             ResolvedRuleSet::File { id, .. } => id,
             ResolvedRuleSet::Const { id, .. } | ResolvedRuleSet::Remote { id, .. } => {
@@ -472,10 +550,12 @@ impl FileRuleSetRefreshWorker {
                 });
             }
         };
-        let permit = self
-            .runtime
-            .begin_due(resource_id, now)
-            .map_err(LocalResourceRefreshWorkerError::Begin)?;
+        let permit = if force {
+            self.runtime.begin_force(resource_id, now)
+        } else {
+            self.runtime.begin_due(resource_id, now)
+        }
+        .map_err(LocalResourceRefreshWorkerError::Begin)?;
         let cleanup = permit.clone();
         let loaded = match load_rule_set(&self.resource, self.rule_limits) {
             Ok(loaded) => loaded,
@@ -514,6 +594,7 @@ fn hosts_snapshot(loaded: &LoadedHostsResource, epoch: u64) -> ResourceSnapshot<
 }
 
 fn rule_set_snapshot(loaded: &LoadedRuleSetResource, epoch: u64) -> ResourceSnapshot<RuleIndex> {
+    let summary = loaded.index().load_summary();
     ResourceSnapshot::new(
         loaded.id().clone(),
         epoch,
@@ -527,6 +608,7 @@ fn rule_set_snapshot(loaded: &LoadedRuleSetResource, epoch: u64) -> ResourceSnap
         ResourceStaleStatus::Fresh,
         loaded.index().clone(),
     )
+    .with_rule_load_summary(Some(summary))
 }
 
 fn source_fingerprint(source: &ResourceSource) -> String {

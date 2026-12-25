@@ -30,7 +30,7 @@ impl From<ErrorCode> for ManagementError {
 }
 
 impl ManagementError {
-    fn with_diagnostic(code: ErrorCode, diagnostic: Diagnostic) -> Self {
+    pub(super) fn with_diagnostic(code: ErrorCode, diagnostic: Diagnostic) -> Self {
         Self {
             diagnostic: Some(Box::new(diagnostic)),
             ..Self::from(code)

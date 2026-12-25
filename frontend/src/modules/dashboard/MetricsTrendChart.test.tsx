@@ -61,8 +61,8 @@ describe("MetricsTrendChart", () => {
     expect(screen.getByRole("group")).toHaveAttribute("aria-label", "13:16:14 UTC，QPS 2，RPM 120");
     // 缺口秒不参与连线：QPS 分成 300 与 299 个逐秒点。
     expect([...container.querySelectorAll(".metrics-chart-qps-line")].map(vertices)).toEqual([300, 299]);
-    // 缺口秒会让其后 60 秒的窗口都不完整，因此 RPM 分成 241 与 240 个逐秒点。
-    expect([...container.querySelectorAll(".metrics-chart-rpm-line")].map(vertices)).toEqual([241, 240]);
+    // 前 9 秒暖机不连线，满 10 秒后推算 RPM；中间缺口会让其后 60 秒窗口不完整，分成 291 与 240 个逐秒点。
+    expect([...container.querySelectorAll(".metrics-chart-rpm-line")].map(vertices)).toEqual([291, 240]);
     expect(container.querySelector(".metrics-chart-qps-area")).toBeNull();
   });
 
@@ -165,11 +165,11 @@ describe("MetricsTrendChart", () => {
     expect(container.querySelectorAll(".metrics-chart-qps-line, .metrics-chart-rpm-line")).toHaveLength(0);
   });
 
-  it("RPM 窗口不足 60 秒时只给最新一秒数值", () => {
-    const short = qpsSeries(undefined).filter(({ at_ms }) => at_ms >= startAt + 540_000);
-    const trend = { qps: short, rpm: rollingRpm(short, startAt, sampledAt) };
-    expect(trend.rpm).toHaveLength(RPM_WINDOW_SECONDS);
-    // 只有最后一秒的 60 秒窗口完整，其余点保留为不可用而不是零值。
+  it("启动 10 秒暖机完成后给出归一化 RPM，单点孤立样本保留零长度线段", () => {
+    const tenSeconds = qpsSeries(undefined).filter(({ at_ms }) => at_ms >= startAt + 590_000);
+    const trend = { qps: tenSeconds, rpm: rollingRpm(tenSeconds, startAt, sampledAt) };
+    expect(trend.rpm).toHaveLength(10);
+    // 前 9 秒处于 10 秒暖机期，仅第 10 秒达到阈值并输出归一化 RPM。
     expect(trend.rpm.filter(({ value }) => value.state === "available")).toHaveLength(1);
     expect(trend.rpm.at(-1)?.value).toEqual({ state: "available", value: 120 });
     expect(trend.rpm.at(-2)?.value.state).toBe("unavailable");

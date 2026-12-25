@@ -43,6 +43,26 @@ impl ResourceVersion {
     }
 }
 
+/// 规则集编译后的加载覆盖度摘要；用于向管理面标明全量加载或忽略了不支持规则。
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct RuleLoadSummary {
+    pub loaded_rules: u64,
+    pub ignored_entries: u64,
+}
+
+impl RuleLoadSummary {
+    pub const fn new(loaded_rules: u64, ignored_entries: u64) -> Self {
+        Self {
+            loaded_rules,
+            ignored_entries,
+        }
+    }
+
+    pub const fn is_partial(self) -> bool {
+        self.ignored_entries > 0
+    }
+}
+
 /// 单个资源的不可变元数据和已编译结果。
 #[derive(Clone)]
 pub struct ResourceSnapshot<T = ()> {
@@ -56,6 +76,7 @@ pub struct ResourceSnapshot<T = ()> {
     source_kind: ResourceSourceKind,
     used_fallback: bool,
     stale_status: ResourceStaleStatus,
+    rule_load_summary: Option<RuleLoadSummary>,
     compiled: Arc<T>,
 }
 
@@ -85,8 +106,18 @@ impl<T> ResourceSnapshot<T> {
             source_kind,
             used_fallback,
             stale_status,
+            rule_load_summary: None,
             compiled: Arc::new(compiled),
         }
+    }
+
+    pub const fn with_rule_load_summary(mut self, summary: Option<RuleLoadSummary>) -> Self {
+        self.rule_load_summary = summary;
+        self
+    }
+
+    pub const fn rule_load_summary(&self) -> Option<RuleLoadSummary> {
+        self.rule_load_summary
     }
 
     pub fn resource_id(&self) -> &ConfigId {

@@ -34,9 +34,9 @@ const MAX_HEADER_COUNT: usize = 64;
 const MAX_HEADER_BYTES: usize = 16 * 1024;
 const MAX_CONCURRENT_REQUESTS: usize = 256;
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(15);
-/// 保存与重新加载会同步完成 Runtime prepare（远程规则下载最长 30 秒），需要更长的响应窗口；
+/// 保存、重载与手动资源刷新可能等待大体积远程规则集下载（最长 120 秒），需要更长的响应窗口；
 /// 超时只结束 HTTP 响应，不中断已在独立任务中执行的写操作。
-const CONFIG_WRITE_TIMEOUT: Duration = Duration::from_secs(35);
+const CONFIG_WRITE_TIMEOUT: Duration = Duration::from_secs(130);
 const ATTEMPT_WINDOW: Duration = Duration::from_secs(60);
 const LOGIN_ATTEMPTS_PER_WINDOW: usize = 10;
 const SETUP_ATTEMPTS_PER_WINDOW: usize = 5;
@@ -270,11 +270,16 @@ async fn request_boundary(
 }
 
 fn is_config_write(path: &str) -> bool {
-    matches!(path, "/api/v2/config/save" | "/api/v2/config/reload")
+    matches!(
+        path,
+        "/api/v2/config/save" | "/api/v2/config/reload" | "/api/v2/resources/refresh"
+    )
 }
 
 fn request_body_limit(path: &str) -> usize {
-    if path == "/api/v2/config/save" {
+    if path == "/api/v2/config/save"
+        || (path.starts_with("/api/v2/hosts/") && path.ends_with("/content"))
+    {
         super::contract::MAX_MUTATION_BYTES
     } else {
         MAX_JSON_BODY_BYTES

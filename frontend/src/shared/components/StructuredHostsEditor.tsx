@@ -69,50 +69,32 @@ export function StructuredHostsEditor({
   const prevFormatRef = useRef<HostsFormat>(format);
   const userChosenModeRef = useRef(false);
 
-  // 外部重置 value（例如抽屉重新打开加载另一条配置）时同步本地解析态
+  // 外部重置 value 或 format 同步到位时刷新本地解析态；不在此处反向 onChange，避免初始化错拍清空草稿。
   useEffect(() => {
-    if (value === lastEmittedRef.current) return;
+    const valueChanged = value !== lastEmittedRef.current;
+    const formatChanged = prevFormatRef.current !== format;
+    if (!valueChanged && !formatChanged) return;
     lastEmittedRef.current = value;
-    userChosenModeRef.current = false;
+    prevFormatRef.current = format;
+    if (format === "hosts" && newMode === "cname") {
+      setNewMode("ip");
+    }
+    if (valueChanged) {
+      userChosenModeRef.current = false;
+    }
     const parsed = parseHostsText(value, format);
     if (parsed.ok) {
       setEntries(parsed.entries);
       setHasComments(parsed.hasComments);
       setParseError(null);
-      setViewMode("visual");
+      if (valueChanged || !userChosenModeRef.current) {
+        setViewMode("visual");
+      }
     } else {
       setParseError(parsed.error);
       setViewMode("raw");
     }
-  }, [value, format]);
-
-  // 切换存储格式（hosts <-> json）时同步处理
-  useEffect(() => {
-    if (prevFormatRef.current === format) return;
-    prevFormatRef.current = format;
-    if (format === "hosts" && newMode === "cname") {
-      setNewMode("ip");
-    }
-    if (viewMode === "visual") {
-      // 可视化模式下自动按新格式重新序列化（若存在仅 JSON 特性则保留 entries 供用户修正）
-      if (format === "json" || !hasJsonOnlyFeatures(entries)) {
-        const serialized = serializeHostEntries(entries, format);
-        lastEmittedRef.current = serialized;
-        onChange?.(serialized);
-      }
-    } else {
-      const parsed = parseHostsText(value, format);
-      setParseError(parsed.ok ? null : parsed.error);
-      if (parsed.ok) {
-        setEntries(parsed.entries);
-        setHasComments(parsed.hasComments);
-        // 抽屉首次挂载回填 format（如从默认 hosts 切换为 json）且用户未主动切到原始文本时，自动进入可视化模式。
-        if (!userChosenModeRef.current) {
-          setViewMode("visual");
-        }
-      }
-    }
-  }, [format, viewMode, entries, value, onChange, newMode]);
+  }, [value, format, newMode]);
 
   const emitEntries = (nextEntries: HostEntryItem[]) => {
     setEntries(nextEntries);

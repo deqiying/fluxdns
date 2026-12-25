@@ -39,6 +39,8 @@
 > 2026-12-25 服务状态报表与折叠侧栏增量核对：修复折叠侧边栏分组标题被 `!important` 样式裁切的问题并统一全站 6px 细圆角滚动条；`/dashboard` 升级为 4+3 顶区（新增响应客户端平均响应时间与上游平均响应时间/请求数）、双模式趋势图（请求速率 / 响应延迟）及同页完整统计报表（`1h/24h/7d/30d`、客户端请求数排行、域名查询排行、时段分布与 QTYPE/RCODE/协议分布），显式区分详情库/内存实时回退/接口错误；`/queries` 支持接收 URL 查询参数（`qname`、`client_name`、`client_ip` 等）实现报表下钻。
 >
 > 2026-12-25 低噪音系统页、规则集刷新报表、代理一键测速与结构化 Hosts 编辑增量核对：`/system-runtime` 按「避免不必要的辅助标签和说明文字，让布局本身传达信息」原则重构为 4 卡精简 KPI + 去重单行 OS 构成带 + 可点击展开详情的内存模块表 + 对称 5 行「运行环境 / 数据面摘要」；`/rule-sets` 缩窄「位置」列仅展示末尾文件名（悬停看完整路径/URL）、中文化状态胶囊、新增「最近刷新」结果列及下方「刷新记录」日志报表（消费 `GET /api/v2/resources/refresh-logs`）；`/proxies` 新增测速目标预设、「全部测试」及单行一键测试（消费 `POST /api/v2/diagnostics/outbound-test`）；`/hosts` 与 `/upstreams`（Hosts 类型）统一接入 740px 宽抽屉的 [`StructuredHostsEditor`](../../../frontend/src/shared/components/StructuredHostsEditor.tsx) 可视化/原始文本双向编辑器。
+>
+> 2026-12-25 10 秒暖机、规则覆盖度标识与文件型 Hosts 在线可视化编辑增量核对：[`DashboardPage`](../../../frontend/src/modules/dashboard/DashboardPage.tsx) 与 [`rateTrend.ts`](../../../frontend/src/modules/dashboard/rateTrend.ts) 对齐 10 秒统一暖机门槛并新增 `no_samples`「暂无样本」文案；[`RuleSetsPage`](../../../frontend/src/modules/rule-sets/RuleSetsPage.tsx) 新增「加载范围」列标明「全量」或「忽略部分」及对应计数；[`StructuredHostsEditor`](../../../frontend/src/shared/components/StructuredHostsEditor.tsx) 消除抽屉挂载/格式切换竞态并放宽下划线域名与纯禁用条目校验，[`HostsPage`](../../../frontend/src/modules/hosts/HostsPage.tsx) 接入 `GET/POST /api/v2/hosts/{name}/content` 支持本地文件型 Hosts 默认可视化编辑、冲突提示与保存后即时热刷新；[`memory-model.ts`](../../../frontend/src/modules/system/memory-model.ts) 接入 `jemalloc-stats-v1` 实测探针。
 
 ## 路由与数据源
 

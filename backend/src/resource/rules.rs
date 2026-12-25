@@ -4,10 +4,11 @@ use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::fmt;
 use std::sync::Arc;
 
-use serde::Deserialize;
+use serde::de::{self, DeserializeSeed, Deserializer, IgnoredAny, MapAccess, SeqAccess, Visitor};
 use thiserror::Error;
 
 use super::hosts::CanonicalDomain;
+use super::snapshot::RuleLoadSummary;
 use crate::config::model::{
     DEFAULT_RULE_SET_MAX_RULES, DEFAULT_RULE_SET_MAX_SIZE_BYTES, MAX_RULE_SET_SELECTOR_BYTES,
     RuleSetFormat, normalize_rule_set_selector,
@@ -262,13 +263,7 @@ impl RuleIndex {
         budget.add_array::<CompiledRegex>(&mut bytes, self.regex.capacity())?;
         for regex in &self.regex {
             budget.step()?;
-            budget.add_array::<RegexToken>(&mut bytes, regex.tokens.capacity())?;
-            for token in &regex.tokens {
-                budget.step()?;
-                if let RegexAtom::Class { ranges, .. } = &token.atom {
-                    budget.add_array::<(char, char)>(&mut bytes, ranges.capacity())?;
-                }
-            }
+            regex_branches_memory_payload(&regex.branches, &mut bytes, budget)?;
         }
         for selector in self.selectors.keys() {
             budget.step()?;
@@ -425,27 +420,28 @@ impl RuleIndex {
         if input.len() > limits.max_input_bytes {
             return Err(RuleParseError::InputTooLarge);
         }
-        let document: JsonRuleDocument =
-            serde_json::from_str(input).map_err(|_| RuleParseError::InvalidJson)?;
         let mut index = Self::empty();
-        match document {
-            JsonRuleDocument::Legacy(fields) => {
-                if !fields.has_supported_field() {
-                    return Err(RuleParseError::MissingRuleField);
-                }
-                index.add_json_fields(fields, limits)?;
-            }
-            JsonRuleDocument::SingBox(document) => {
-                if !(1..=5).contains(&document.version) {
-                    return Err(RuleParseError::UnsupportedSingBoxVersion);
-                }
-                for fields in document.rules {
-                    index.add_json_fields(fields.into(), limits)?;
-                }
-                if index.rule_count == 0 {
-                    return Err(RuleParseError::MissingRuleField);
-                }
-            }
+        let mut limit_error = None;
+        let mut deserializer = serde_json::Deserializer::from_str(input);
+        let result = JsonRuleDocumentSeed {
+            index: &mut index,
+            limits,
+            limit_error: &mut limit_error,
+        }
+        .deserialize(&mut deserializer);
+        if let Some(error) = limit_error {
+            return Err(error);
+        }
+        if result.is_err() || deserializer.end().is_err() {
+            return Err(RuleParseError::InvalidJson);
+        }
+        if index.skipped_unsupported_count > 0 {
+            tracing::warn!(
+                event = "rule_set_unsupported_entries_skipped",
+                format = "json",
+                skipped_count = index.skipped_unsupported_count,
+                "unsupported JSON rule entries were skipped"
+            );
         }
         Ok(index)
     }
@@ -494,6 +490,17 @@ impl RuleIndex {
 
     pub fn rule_count(&self) -> usize {
         self.rule_count
+    }
+
+    pub fn skipped_unsupported_count(&self) -> usize {
+        self.skipped_unsupported_count
+    }
+
+    pub fn load_summary(&self) -> RuleLoadSummary {
+        RuleLoadSummary::new(
+            self.rule_count as u64,
+            self.skipped_unsupported_count as u64,
+        )
     }
 
     pub fn exact_count(&self) -> usize {
@@ -624,32 +631,26 @@ impl RuleIndex {
         Ok(())
     }
 
-    fn add_json_fields(
+    fn add_json_rule_value(
         &mut self,
-        fields: JsonRuleFields,
+        field: JsonFieldKind,
+        value: &str,
         limits: RuleLimits,
     ) -> Result<(), RuleParseError> {
-        if let Some(values) = fields.domain {
-            for value in values.into_values() {
-                self.add_domain(RuleKind::Exact, &value, 0, limits)?;
+        let outcome = match field {
+            JsonFieldKind::Domain => self.add_domain(RuleKind::Exact, value, 0, limits),
+            JsonFieldKind::DomainSuffix => self.add_domain(RuleKind::Suffix, value, 0, limits),
+            JsonFieldKind::DomainKeyword => self.add_keyword(value, limits),
+            JsonFieldKind::DomainRegex => self.add_regex(value, 0, limits),
+        };
+        match outcome {
+            Ok(()) => Ok(()),
+            Err(RuleParseError::TooManyRules) => Err(RuleParseError::TooManyRules),
+            Err(_) => {
+                self.skipped_unsupported_count = self.skipped_unsupported_count.saturating_add(1);
+                Ok(())
             }
         }
-        if let Some(values) = fields.domain_suffix {
-            for value in values.into_values() {
-                self.add_domain(RuleKind::Suffix, &value, 0, limits)?;
-            }
-        }
-        if let Some(values) = fields.domain_keyword {
-            for value in values.into_values() {
-                self.add_keyword(&value, limits)?;
-            }
-        }
-        if let Some(values) = fields.domain_regex {
-            for value in values.into_values() {
-                self.add_regex(&value, 0, limits)?;
-            }
-        }
-        Ok(())
     }
 
     fn bump_rule_count(&mut self, limits: RuleLimits) -> Result<(), RuleParseError> {
@@ -667,86 +668,493 @@ enum RuleKind {
     Suffix,
 }
 
-#[derive(Clone, Deserialize)]
-#[serde(untagged)]
-enum JsonValues {
-    One(String),
-    Many(Vec<String>),
+#[derive(Clone, Copy)]
+enum JsonFieldKind {
+    Domain,
+    DomainSuffix,
+    DomainKeyword,
+    DomainRegex,
 }
 
-impl JsonValues {
-    fn into_values(self) -> Vec<String> {
-        match self {
-            Self::One(value) => vec![value],
-            Self::Many(values) => values,
+impl JsonFieldKind {
+    fn from_key(key: &str) -> Option<Self> {
+        match key {
+            "domain" => Some(Self::Domain),
+            "domain_suffix" => Some(Self::DomainSuffix),
+            "domain_keyword" => Some(Self::DomainKeyword),
+            "domain_regex" => Some(Self::DomainRegex),
+            _ => None,
         }
     }
 }
 
-#[derive(Clone, Deserialize)]
-#[serde(untagged)]
-enum JsonRuleDocument {
-    Legacy(JsonRuleFields),
-    SingBox(SingBoxRuleDocument),
+/// 流式宽松 JSON 规则集反序列化器：仅校验合法 JSON 语法，直接加载支持的域名规则并计数忽略项。
+struct JsonRuleDocumentSeed<'a> {
+    index: &'a mut RuleIndex,
+    limits: RuleLimits,
+    limit_error: &'a mut Option<RuleParseError>,
 }
 
-#[derive(Clone, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct JsonRuleFields {
-    #[serde(default)]
-    domain: Option<JsonValues>,
-    #[serde(default)]
-    domain_suffix: Option<JsonValues>,
-    #[serde(default)]
-    domain_keyword: Option<JsonValues>,
-    #[serde(default)]
-    domain_regex: Option<JsonValues>,
-}
+impl<'de> DeserializeSeed<'de> for JsonRuleDocumentSeed<'_> {
+    type Value = ();
 
-impl JsonRuleFields {
-    fn has_supported_field(&self) -> bool {
-        self.domain.is_some()
-            || self.domain_suffix.is_some()
-            || self.domain_keyword.is_some()
-            || self.domain_regex.is_some()
+    fn deserialize<D>(self, deserializer: D) -> Result<Self::Value, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        deserializer.deserialize_any(self)
     }
 }
 
-#[derive(Clone, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct SingBoxRuleDocument {
-    version: u8,
-    rules: Vec<SingBoxRuleFields>,
-}
+impl<'de> Visitor<'de> for JsonRuleDocumentSeed<'_> {
+    type Value = ();
 
-#[derive(Clone, Deserialize)]
-struct SingBoxRuleFields {
-    #[serde(default)]
-    domain: Option<JsonValues>,
-    #[serde(default)]
-    domain_suffix: Option<JsonValues>,
-    #[serde(default)]
-    domain_keyword: Option<JsonValues>,
-    #[serde(default)]
-    domain_regex: Option<JsonValues>,
-}
+    fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("a valid JSON value")
+    }
 
-impl From<SingBoxRuleFields> for JsonRuleFields {
-    fn from(fields: SingBoxRuleFields) -> Self {
-        Self {
-            domain: fields.domain,
-            domain_suffix: fields.domain_suffix,
-            domain_keyword: fields.domain_keyword,
-            domain_regex: fields.domain_regex,
+    fn visit_map<A>(self, mut map: A) -> Result<Self::Value, A::Error>
+    where
+        A: MapAccess<'de>,
+    {
+        while let Some(key) = map.next_key::<std::borrow::Cow<'de, str>>()? {
+            if key == "version" {
+                let _ = map.next_value::<IgnoredAny>()?;
+            } else if key == "rules" {
+                map.next_value_seed(SingBoxRulesFieldSeed {
+                    index: self.index,
+                    limits: self.limits,
+                    limit_error: self.limit_error,
+                })?;
+            } else if let Some(field) = JsonFieldKind::from_key(key.as_ref()) {
+                map.next_value_seed(RuleValuesSeed {
+                    index: self.index,
+                    field,
+                    limits: self.limits,
+                    limit_error: self.limit_error,
+                })?;
+            } else {
+                let _ = map.next_value::<IgnoredAny>()?;
+                self.index.skipped_unsupported_count =
+                    self.index.skipped_unsupported_count.saturating_add(1);
+            }
         }
+        Ok(())
+    }
+
+    fn visit_seq<A>(self, mut seq: A) -> Result<Self::Value, A::Error>
+    where
+        A: SeqAccess<'de>,
+    {
+        while seq.next_element::<IgnoredAny>()?.is_some() {}
+        self.index.skipped_unsupported_count =
+            self.index.skipped_unsupported_count.saturating_add(1);
+        Ok(())
+    }
+
+    fn visit_bool<E: de::Error>(self, _: bool) -> Result<Self::Value, E> {
+        self.index.skipped_unsupported_count =
+            self.index.skipped_unsupported_count.saturating_add(1);
+        Ok(())
+    }
+
+    fn visit_i64<E: de::Error>(self, _: i64) -> Result<Self::Value, E> {
+        self.index.skipped_unsupported_count =
+            self.index.skipped_unsupported_count.saturating_add(1);
+        Ok(())
+    }
+
+    fn visit_u64<E: de::Error>(self, _: u64) -> Result<Self::Value, E> {
+        self.index.skipped_unsupported_count =
+            self.index.skipped_unsupported_count.saturating_add(1);
+        Ok(())
+    }
+
+    fn visit_f64<E: de::Error>(self, _: f64) -> Result<Self::Value, E> {
+        self.index.skipped_unsupported_count =
+            self.index.skipped_unsupported_count.saturating_add(1);
+        Ok(())
+    }
+
+    fn visit_str<E: de::Error>(self, _: &str) -> Result<Self::Value, E> {
+        self.index.skipped_unsupported_count =
+            self.index.skipped_unsupported_count.saturating_add(1);
+        Ok(())
+    }
+
+    fn visit_unit<E: de::Error>(self) -> Result<Self::Value, E> {
+        self.index.skipped_unsupported_count =
+            self.index.skipped_unsupported_count.saturating_add(1);
+        Ok(())
     }
 }
+
+struct SingBoxRulesFieldSeed<'a> {
+    index: &'a mut RuleIndex,
+    limits: RuleLimits,
+    limit_error: &'a mut Option<RuleParseError>,
+}
+
+impl<'de> DeserializeSeed<'de> for SingBoxRulesFieldSeed<'_> {
+    type Value = ();
+
+    fn deserialize<D>(self, deserializer: D) -> Result<Self::Value, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        deserializer.deserialize_any(self)
+    }
+}
+
+impl<'de> Visitor<'de> for SingBoxRulesFieldSeed<'_> {
+    type Value = ();
+
+    fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("a sing-box rules array")
+    }
+
+    fn visit_seq<A>(self, mut seq: A) -> Result<Self::Value, A::Error>
+    where
+        A: SeqAccess<'de>,
+    {
+        while seq
+            .next_element_seed(SingBoxRuleItemSeed {
+                index: self.index,
+                limits: self.limits,
+                limit_error: self.limit_error,
+            })?
+            .is_some()
+        {}
+        Ok(())
+    }
+
+    fn visit_map<A>(self, mut map: A) -> Result<Self::Value, A::Error>
+    where
+        A: MapAccess<'de>,
+    {
+        while map.next_entry::<IgnoredAny, IgnoredAny>()?.is_some() {}
+        self.index.skipped_unsupported_count =
+            self.index.skipped_unsupported_count.saturating_add(1);
+        Ok(())
+    }
+
+    fn visit_bool<E: de::Error>(self, _: bool) -> Result<Self::Value, E> {
+        self.index.skipped_unsupported_count =
+            self.index.skipped_unsupported_count.saturating_add(1);
+        Ok(())
+    }
+
+    fn visit_i64<E: de::Error>(self, _: i64) -> Result<Self::Value, E> {
+        self.index.skipped_unsupported_count =
+            self.index.skipped_unsupported_count.saturating_add(1);
+        Ok(())
+    }
+
+    fn visit_u64<E: de::Error>(self, _: u64) -> Result<Self::Value, E> {
+        self.index.skipped_unsupported_count =
+            self.index.skipped_unsupported_count.saturating_add(1);
+        Ok(())
+    }
+
+    fn visit_f64<E: de::Error>(self, _: f64) -> Result<Self::Value, E> {
+        self.index.skipped_unsupported_count =
+            self.index.skipped_unsupported_count.saturating_add(1);
+        Ok(())
+    }
+
+    fn visit_str<E: de::Error>(self, _: &str) -> Result<Self::Value, E> {
+        self.index.skipped_unsupported_count =
+            self.index.skipped_unsupported_count.saturating_add(1);
+        Ok(())
+    }
+
+    fn visit_unit<E: de::Error>(self) -> Result<Self::Value, E> {
+        self.index.skipped_unsupported_count =
+            self.index.skipped_unsupported_count.saturating_add(1);
+        Ok(())
+    }
+}
+
+struct SingBoxRuleItemSeed<'a> {
+    index: &'a mut RuleIndex,
+    limits: RuleLimits,
+    limit_error: &'a mut Option<RuleParseError>,
+}
+
+impl<'de> DeserializeSeed<'de> for SingBoxRuleItemSeed<'_> {
+    type Value = ();
+
+    fn deserialize<D>(self, deserializer: D) -> Result<Self::Value, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        deserializer.deserialize_any(self)
+    }
+}
+
+impl<'de> Visitor<'de> for SingBoxRuleItemSeed<'_> {
+    type Value = ();
+
+    fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("a sing-box rule item")
+    }
+
+    fn visit_map<A>(self, mut map: A) -> Result<Self::Value, A::Error>
+    where
+        A: MapAccess<'de>,
+    {
+        while let Some(key) = map.next_key::<std::borrow::Cow<'de, str>>()? {
+            if let Some(field) = JsonFieldKind::from_key(key.as_ref()) {
+                map.next_value_seed(RuleValuesSeed {
+                    index: self.index,
+                    field,
+                    limits: self.limits,
+                    limit_error: self.limit_error,
+                })?;
+            } else {
+                let _ = map.next_value::<IgnoredAny>()?;
+                self.index.skipped_unsupported_count =
+                    self.index.skipped_unsupported_count.saturating_add(1);
+            }
+        }
+        Ok(())
+    }
+
+    fn visit_seq<A>(self, mut seq: A) -> Result<Self::Value, A::Error>
+    where
+        A: SeqAccess<'de>,
+    {
+        while seq.next_element::<IgnoredAny>()?.is_some() {}
+        self.index.skipped_unsupported_count =
+            self.index.skipped_unsupported_count.saturating_add(1);
+        Ok(())
+    }
+
+    fn visit_bool<E: de::Error>(self, _: bool) -> Result<Self::Value, E> {
+        self.index.skipped_unsupported_count =
+            self.index.skipped_unsupported_count.saturating_add(1);
+        Ok(())
+    }
+
+    fn visit_i64<E: de::Error>(self, _: i64) -> Result<Self::Value, E> {
+        self.index.skipped_unsupported_count =
+            self.index.skipped_unsupported_count.saturating_add(1);
+        Ok(())
+    }
+
+    fn visit_u64<E: de::Error>(self, _: u64) -> Result<Self::Value, E> {
+        self.index.skipped_unsupported_count =
+            self.index.skipped_unsupported_count.saturating_add(1);
+        Ok(())
+    }
+
+    fn visit_f64<E: de::Error>(self, _: f64) -> Result<Self::Value, E> {
+        self.index.skipped_unsupported_count =
+            self.index.skipped_unsupported_count.saturating_add(1);
+        Ok(())
+    }
+
+    fn visit_str<E: de::Error>(self, _: &str) -> Result<Self::Value, E> {
+        self.index.skipped_unsupported_count =
+            self.index.skipped_unsupported_count.saturating_add(1);
+        Ok(())
+    }
+
+    fn visit_unit<E: de::Error>(self) -> Result<Self::Value, E> {
+        self.index.skipped_unsupported_count =
+            self.index.skipped_unsupported_count.saturating_add(1);
+        Ok(())
+    }
+}
+
+struct RuleValuesSeed<'a> {
+    index: &'a mut RuleIndex,
+    field: JsonFieldKind,
+    limits: RuleLimits,
+    limit_error: &'a mut Option<RuleParseError>,
+}
+
+impl<'de> DeserializeSeed<'de> for RuleValuesSeed<'_> {
+    type Value = ();
+
+    fn deserialize<D>(self, deserializer: D) -> Result<Self::Value, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        deserializer.deserialize_any(self)
+    }
+}
+
+impl<'de> Visitor<'de> for RuleValuesSeed<'_> {
+    type Value = ();
+
+    fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("a rule string or array of strings")
+    }
+
+    fn visit_str<E: de::Error>(self, value: &str) -> Result<Self::Value, E> {
+        if let Err(error) = self
+            .index
+            .add_json_rule_value(self.field, value, self.limits)
+        {
+            *self.limit_error = Some(error);
+            return Err(E::custom("rule limit exceeded"));
+        }
+        Ok(())
+    }
+
+    fn visit_seq<A>(self, mut seq: A) -> Result<Self::Value, A::Error>
+    where
+        A: SeqAccess<'de>,
+    {
+        while seq
+            .next_element_seed(SingleRuleValueSeed {
+                index: self.index,
+                field: self.field,
+                limits: self.limits,
+                limit_error: self.limit_error,
+            })?
+            .is_some()
+        {}
+        Ok(())
+    }
+
+    fn visit_map<A>(self, mut map: A) -> Result<Self::Value, A::Error>
+    where
+        A: MapAccess<'de>,
+    {
+        while map.next_entry::<IgnoredAny, IgnoredAny>()?.is_some() {}
+        self.index.skipped_unsupported_count =
+            self.index.skipped_unsupported_count.saturating_add(1);
+        Ok(())
+    }
+
+    fn visit_bool<E: de::Error>(self, _: bool) -> Result<Self::Value, E> {
+        self.index.skipped_unsupported_count =
+            self.index.skipped_unsupported_count.saturating_add(1);
+        Ok(())
+    }
+
+    fn visit_i64<E: de::Error>(self, _: i64) -> Result<Self::Value, E> {
+        self.index.skipped_unsupported_count =
+            self.index.skipped_unsupported_count.saturating_add(1);
+        Ok(())
+    }
+
+    fn visit_u64<E: de::Error>(self, _: u64) -> Result<Self::Value, E> {
+        self.index.skipped_unsupported_count =
+            self.index.skipped_unsupported_count.saturating_add(1);
+        Ok(())
+    }
+
+    fn visit_f64<E: de::Error>(self, _: f64) -> Result<Self::Value, E> {
+        self.index.skipped_unsupported_count =
+            self.index.skipped_unsupported_count.saturating_add(1);
+        Ok(())
+    }
+
+    fn visit_unit<E: de::Error>(self) -> Result<Self::Value, E> {
+        self.index.skipped_unsupported_count =
+            self.index.skipped_unsupported_count.saturating_add(1);
+        Ok(())
+    }
+}
+
+struct SingleRuleValueSeed<'a> {
+    index: &'a mut RuleIndex,
+    field: JsonFieldKind,
+    limits: RuleLimits,
+    limit_error: &'a mut Option<RuleParseError>,
+}
+
+impl<'de> DeserializeSeed<'de> for SingleRuleValueSeed<'_> {
+    type Value = ();
+
+    fn deserialize<D>(self, deserializer: D) -> Result<Self::Value, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        deserializer.deserialize_any(self)
+    }
+}
+
+impl<'de> Visitor<'de> for SingleRuleValueSeed<'_> {
+    type Value = ();
+
+    fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("a rule string")
+    }
+
+    fn visit_str<E: de::Error>(self, value: &str) -> Result<Self::Value, E> {
+        if let Err(error) = self
+            .index
+            .add_json_rule_value(self.field, value, self.limits)
+        {
+            *self.limit_error = Some(error);
+            return Err(E::custom("rule limit exceeded"));
+        }
+        Ok(())
+    }
+
+    fn visit_seq<A>(self, mut seq: A) -> Result<Self::Value, A::Error>
+    where
+        A: SeqAccess<'de>,
+    {
+        while seq.next_element::<IgnoredAny>()?.is_some() {}
+        self.index.skipped_unsupported_count =
+            self.index.skipped_unsupported_count.saturating_add(1);
+        Ok(())
+    }
+
+    fn visit_map<A>(self, mut map: A) -> Result<Self::Value, A::Error>
+    where
+        A: MapAccess<'de>,
+    {
+        while map.next_entry::<IgnoredAny, IgnoredAny>()?.is_some() {}
+        self.index.skipped_unsupported_count =
+            self.index.skipped_unsupported_count.saturating_add(1);
+        Ok(())
+    }
+
+    fn visit_bool<E: de::Error>(self, _: bool) -> Result<Self::Value, E> {
+        self.index.skipped_unsupported_count =
+            self.index.skipped_unsupported_count.saturating_add(1);
+        Ok(())
+    }
+
+    fn visit_i64<E: de::Error>(self, _: i64) -> Result<Self::Value, E> {
+        self.index.skipped_unsupported_count =
+            self.index.skipped_unsupported_count.saturating_add(1);
+        Ok(())
+    }
+
+    fn visit_u64<E: de::Error>(self, _: u64) -> Result<Self::Value, E> {
+        self.index.skipped_unsupported_count =
+            self.index.skipped_unsupported_count.saturating_add(1);
+        Ok(())
+    }
+
+    fn visit_f64<E: de::Error>(self, _: f64) -> Result<Self::Value, E> {
+        self.index.skipped_unsupported_count =
+            self.index.skipped_unsupported_count.saturating_add(1);
+        Ok(())
+    }
+
+    fn visit_unit<E: de::Error>(self) -> Result<Self::Value, E> {
+        self.index.skipped_unsupported_count =
+            self.index.skipped_unsupported_count.saturating_add(1);
+        Ok(())
+    }
+}
+
+const MAX_REGEX_GROUP_DEPTH: usize = 8;
+const MAX_REGEX_MATCH_STEPS: usize = 16_384;
 
 #[derive(Clone, Eq, PartialEq)]
 struct CompiledRegex {
     anchored_start: bool,
     anchored_end: bool,
-    tokens: Vec<RegexToken>,
+    branches: Vec<Vec<RegexToken>>,
 }
 
 #[derive(Clone, Eq, PartialEq)]
@@ -764,6 +1172,7 @@ enum RegexAtom {
         ranges: Vec<(char, char)>,
         negated: bool,
     },
+    Group(Vec<Vec<RegexToken>>),
 }
 
 #[derive(Clone, Copy)]
@@ -800,73 +1209,23 @@ impl CompiledRegex {
         } else {
             chars.len()
         };
-        let mut tokens = Vec::new();
-        while position < end {
-            let atom = match chars[position] {
-                '^' | '$' | '(' | ')' | '|' => return Err(RegexCompileError::Unsupported),
-                '.' => {
-                    position += 1;
-                    RegexAtom::Any
-                }
-                '[' => {
-                    let (atom, next) = parse_class(&chars, position, end)?;
-                    position = next;
-                    atom
-                }
-                '\\' => {
-                    position += 1;
-                    let escaped = *chars.get(position).ok_or(RegexCompileError::Invalid)?;
-                    position += 1;
-                    match escaped {
-                        'd' => RegexAtom::Class {
-                            ranges: vec![('0', '9')],
-                            negated: false,
-                        },
-                        'w' => RegexAtom::Class {
-                            ranges: vec![('0', '9'), ('A', 'Z'), ('_', '_'), ('a', 'z')],
-                            negated: false,
-                        },
-                        's' => RegexAtom::Class {
-                            ranges: vec![('\t', '\t'), (' ', ' ')],
-                            negated: false,
-                        },
-                        other => RegexAtom::Literal(other),
-                    }
-                }
-                literal => {
-                    position += 1;
-                    RegexAtom::Literal(literal)
-                }
-            };
-
-            let (min, max) = match chars.get(position).copied() {
-                Some('*') => {
-                    position += 1;
-                    (0, None)
-                }
-                Some('+') => {
-                    position += 1;
-                    (1, None)
-                }
-                Some('?') => {
-                    position += 1;
-                    (0, Some(1))
-                }
-                Some('{') => return Err(RegexCompileError::Unsupported),
-                _ => (1, Some(1)),
-            };
-            tokens.push(RegexToken { atom, min, max });
-            if tokens.len() > max_program {
-                return Err(RegexCompileError::TooLarge);
-            }
-        }
-        if tokens.is_empty() {
+        let mut total_tokens = 0_usize;
+        let (branches, next) = parse_alternatives(
+            &chars,
+            position,
+            end,
+            0,
+            false,
+            &mut total_tokens,
+            max_program,
+        )?;
+        if next != end {
             return Err(RegexCompileError::Invalid);
         }
         Ok(Self {
             anchored_start,
             anchored_end,
-            tokens,
+            branches,
         })
     }
 
@@ -878,17 +1237,150 @@ impl CompiledRegex {
             (0..=chars.len()).collect()
         };
         starts.into_iter().any(|start| {
-            let mut failed = HashSet::new();
-            match_here(
-                &self.tokens,
-                0,
-                start,
-                &chars,
-                self.anchored_end,
-                &mut failed,
-            )
+            self.branches.iter().any(|tokens| {
+                let mut steps = 0_usize;
+                let mut failed = HashSet::new();
+                match_here(
+                    tokens,
+                    0,
+                    start,
+                    &chars,
+                    self.anchored_end,
+                    &mut steps,
+                    &mut failed,
+                )
+            })
         })
     }
+}
+
+/// 解析由 `|` 分隔的分支序列；支持普通分组 `(...)` 与非捕获分组 `(?:...)`，限制嵌套深度与总指令数。
+fn parse_alternatives(
+    chars: &[char],
+    start: usize,
+    end: usize,
+    depth: usize,
+    in_group: bool,
+    total_tokens: &mut usize,
+    max_program: usize,
+) -> Result<(Vec<Vec<RegexToken>>, usize), RegexCompileError> {
+    if depth > MAX_REGEX_GROUP_DEPTH {
+        return Err(RegexCompileError::Unsupported);
+    }
+    let mut position = start;
+    let mut branches = Vec::new();
+    let mut current = Vec::new();
+    while position < end {
+        match chars[position] {
+            ')' => {
+                if !in_group {
+                    return Err(RegexCompileError::Invalid);
+                }
+                if current.is_empty() {
+                    return Err(RegexCompileError::Invalid);
+                }
+                branches.push(current);
+                return Ok((branches, position + 1));
+            }
+            '|' => {
+                if current.is_empty() {
+                    return Err(RegexCompileError::Invalid);
+                }
+                branches.push(std::mem::take(&mut current));
+                position += 1;
+                continue;
+            }
+            '^' | '$' => return Err(RegexCompileError::Unsupported),
+            _ => {}
+        }
+
+        let atom = match chars[position] {
+            '(' => {
+                position += 1;
+                if chars.get(position) == Some(&'?') {
+                    if chars.get(position + 1) == Some(&':') {
+                        position += 2;
+                    } else {
+                        return Err(RegexCompileError::Unsupported);
+                    }
+                }
+                let (group_branches, next) = parse_alternatives(
+                    chars,
+                    position,
+                    end,
+                    depth + 1,
+                    true,
+                    total_tokens,
+                    max_program,
+                )?;
+                position = next;
+                RegexAtom::Group(group_branches)
+            }
+            '.' => {
+                position += 1;
+                RegexAtom::Any
+            }
+            '[' => {
+                let (atom, next) = parse_class(chars, position, end)?;
+                position = next;
+                atom
+            }
+            '\\' => {
+                position += 1;
+                let escaped = *chars.get(position).ok_or(RegexCompileError::Invalid)?;
+                position += 1;
+                match escaped {
+                    'd' => RegexAtom::Class {
+                        ranges: vec![('0', '9')],
+                        negated: false,
+                    },
+                    'w' => RegexAtom::Class {
+                        ranges: vec![('0', '9'), ('A', 'Z'), ('_', '_'), ('a', 'z')],
+                        negated: false,
+                    },
+                    's' => RegexAtom::Class {
+                        ranges: vec![('\t', '\t'), (' ', ' ')],
+                        negated: false,
+                    },
+                    '1'..='9' => return Err(RegexCompileError::Unsupported),
+                    other => RegexAtom::Literal(other),
+                }
+            }
+            '*' | '+' | '?' => return Err(RegexCompileError::Invalid),
+            literal => {
+                position += 1;
+                RegexAtom::Literal(literal)
+            }
+        };
+
+        let (min, max) = match chars.get(position).copied() {
+            Some('*') => {
+                position += 1;
+                (0, None)
+            }
+            Some('+') => {
+                position += 1;
+                (1, None)
+            }
+            Some('?') => {
+                position += 1;
+                (0, Some(1))
+            }
+            Some('{') => return Err(RegexCompileError::Unsupported),
+            _ => (1, Some(1)),
+        };
+        *total_tokens = total_tokens.saturating_add(1);
+        if *total_tokens > max_program {
+            return Err(RegexCompileError::TooLarge);
+        }
+        current.push(RegexToken { atom, min, max });
+    }
+
+    if in_group || current.is_empty() {
+        return Err(RegexCompileError::Invalid);
+    }
+    branches.push(current);
+    Ok((branches, position))
 }
 
 fn parse_class(
@@ -947,8 +1439,13 @@ fn match_here(
     char_index: usize,
     text: &[char],
     anchored_end: bool,
+    steps: &mut usize,
     failed: &mut HashSet<(usize, usize)>,
 ) -> bool {
+    *steps = steps.saturating_add(1);
+    if *steps > MAX_REGEX_MATCH_STEPS {
+        return false;
+    }
     if token_index == tokens.len() {
         return !anchored_end || char_index == text.len();
     }
@@ -956,31 +1453,172 @@ fn match_here(
         return false;
     }
     let token = &tokens[token_index];
-    let mut positions = vec![char_index];
-    while token.max.is_none_or(|max| positions.len() - 1 < max)
-        && positions
-            .last()
-            .copied()
-            .is_some_and(|position| position < text.len())
-        && atom_matches(&token.atom, text[positions[positions.len() - 1]])
-    {
-        positions.push(positions[positions.len() - 1] + 1);
+    let matched = match &token.atom {
+        RegexAtom::Group(branches) => {
+            let mut endpoints = Vec::new();
+            collect_group_repeat_ends(
+                branches,
+                token.min,
+                token.max,
+                char_index,
+                0,
+                text,
+                steps,
+                &mut endpoints,
+            );
+            endpoints.into_iter().rev().any(|end_pos| {
+                match_here(
+                    tokens,
+                    token_index + 1,
+                    end_pos,
+                    text,
+                    anchored_end,
+                    steps,
+                    failed,
+                )
+            })
+        }
+        _ => {
+            let mut positions = vec![char_index];
+            while token.max.is_none_or(|max| positions.len() - 1 < max)
+                && positions
+                    .last()
+                    .copied()
+                    .is_some_and(|position| position < text.len())
+                && atom_matches(&token.atom, text[positions[positions.len() - 1]])
+            {
+                positions.push(positions[positions.len() - 1] + 1);
+            }
+            let max_count = positions.len() - 1;
+            let mut found = false;
+            for count in (token.min..=max_count).rev() {
+                if match_here(
+                    tokens,
+                    token_index + 1,
+                    positions[count],
+                    text,
+                    anchored_end,
+                    steps,
+                    failed,
+                ) {
+                    found = true;
+                    break;
+                }
+            }
+            found
+        }
+    };
+    if !matched {
+        failed.insert((token_index, char_index));
     }
-    let max_count = positions.len() - 1;
-    for count in (token.min..=max_count).rev() {
-        if match_here(
-            tokens,
-            token_index + 1,
-            positions[count],
-            text,
-            anchored_end,
-            failed,
-        ) {
-            return true;
+    matched
+}
+
+#[allow(clippy::too_many_arguments)]
+fn collect_group_repeat_ends(
+    branches: &[Vec<RegexToken>],
+    min: usize,
+    max: Option<usize>,
+    position: usize,
+    count: usize,
+    text: &[char],
+    steps: &mut usize,
+    out: &mut Vec<usize>,
+) {
+    *steps = steps.saturating_add(1);
+    if *steps > MAX_REGEX_MATCH_STEPS {
+        return;
+    }
+    if count >= min && !out.contains(&position) {
+        out.push(position);
+    }
+    if max.is_some_and(|limit| count >= limit) {
+        return;
+    }
+    let mut single_ends = Vec::new();
+    for branch in branches {
+        collect_seq_ends(branch, 0, position, text, steps, &mut single_ends);
+    }
+    for next_pos in single_ends {
+        // 避免零宽分组无限重复。
+        if next_pos == position && count >= min {
+            continue;
+        }
+        collect_group_repeat_ends(branches, min, max, next_pos, count + 1, text, steps, out);
+    }
+}
+
+fn collect_seq_ends(
+    tokens: &[RegexToken],
+    token_index: usize,
+    char_index: usize,
+    text: &[char],
+    steps: &mut usize,
+    out: &mut Vec<usize>,
+) {
+    *steps = steps.saturating_add(1);
+    if *steps > MAX_REGEX_MATCH_STEPS {
+        return;
+    }
+    if token_index == tokens.len() {
+        if !out.contains(&char_index) {
+            out.push(char_index);
+        }
+        return;
+    }
+    let token = &tokens[token_index];
+    match &token.atom {
+        RegexAtom::Group(branches) => {
+            let mut ends = Vec::new();
+            collect_group_repeat_ends(
+                branches, token.min, token.max, char_index, 0, text, steps, &mut ends,
+            );
+            for end_pos in ends {
+                collect_seq_ends(tokens, token_index + 1, end_pos, text, steps, out);
+            }
+        }
+        _ => {
+            let mut positions = vec![char_index];
+            while token.max.is_none_or(|max| positions.len() - 1 < max)
+                && positions
+                    .last()
+                    .copied()
+                    .is_some_and(|position| position < text.len())
+                && atom_matches(&token.atom, text[positions[positions.len() - 1]])
+            {
+                positions.push(positions[positions.len() - 1] + 1);
+            }
+            let max_count = positions.len() - 1;
+            for &end_pos in positions.iter().take(max_count + 1).skip(token.min) {
+                collect_seq_ends(tokens, token_index + 1, end_pos, text, steps, out);
+            }
         }
     }
-    failed.insert((token_index, char_index));
-    false
+}
+
+fn regex_branches_memory_payload(
+    branches: &[Vec<RegexToken>],
+    bytes: &mut u64,
+    budget: &mut super::rule_memory::MemoryBudget,
+) -> Result<(), super::rule_memory::RuleMemoryError> {
+    budget.add_array::<Vec<RegexToken>>(bytes, branches.len())?;
+    for branch in branches {
+        budget.step()?;
+        budget.add_array::<RegexToken>(bytes, branch.capacity())?;
+        for token in branch {
+            budget.step()?;
+            match &token.atom {
+                RegexAtom::Class { ranges, .. } => {
+                    budget.add_array::<(char, char)>(bytes, ranges.capacity())?;
+                }
+                RegexAtom::Group(nested) => {
+                    regex_branches_memory_payload(nested, bytes, budget)?;
+                }
+                RegexAtom::Literal(_) | RegexAtom::Any => {}
+            }
+        }
+    }
+    Ok(())
 }
 
 fn atom_matches(atom: &RegexAtom, character: char) -> bool {
@@ -993,6 +1631,7 @@ fn atom_matches(atom: &RegexAtom, character: char) -> bool {
                 .any(|(start, end)| (*start..=*end).contains(&character));
             if *negated { !matched } else { matched }
         }
+        RegexAtom::Group(_) => false,
     }
 }
 
@@ -1269,15 +1908,23 @@ mod tests {
     }
 
     #[test]
-    fn sing_box_source_requires_known_version_and_at_least_one_domain_rule() {
-        assert!(matches!(
-            RuleIndex::parse_json(r#"{"version":6,"rules":[{"domain":"example.test"}]}"#),
-            Err(RuleParseError::UnsupportedSingBoxVersion)
-        ));
-        assert!(matches!(
-            RuleIndex::parse_json(r#"{"version":2,"rules":[{"ip_cidr":"192.0.2.0/24"}]}"#),
-            Err(RuleParseError::MissingRuleField)
-        ));
+    fn sing_box_source_ignores_unsupported_fields_and_tracks_partial_coverage() {
+        let high_version =
+            RuleIndex::parse_json(r#"{"version":6,"rules":[{"domain":"example.test"}]}"#)
+                .expect("JSON parser only validates JSON syntax");
+        assert_eq!(high_version.rule_count(), 1);
+        assert_eq!(high_version.skipped_unsupported_count(), 0);
+        assert!(!high_version.load_summary().is_partial());
+
+        let ip_only =
+            RuleIndex::parse_json(r#"{"version":2,"rules":[{"ip_cidr":"192.0.2.0/24"}]}"#)
+                .expect("unsupported sing-box rule types should be ignored");
+        assert_eq!(ip_only.rule_count(), 0);
+        assert_eq!(ip_only.skipped_unsupported_count(), 1);
+        assert!(ip_only.load_summary().is_partial());
+
+        let invalid = RuleIndex::parse_json(r#"{"version":2,"rules":"#);
+        assert!(matches!(invalid, Err(RuleParseError::InvalidJson)));
     }
 
     #[test]
@@ -1299,17 +1946,51 @@ mod tests {
     }
 
     #[test]
-    fn rejects_unknown_json_fields_wildcard_domains_and_unsupported_regex() {
+    fn json_ignores_unknown_fields_and_supports_grouped_regex_alternation() {
+        let unknown = RuleIndex::parse_json(r#"{"unknown":"example.com"}"#)
+            .expect("valid JSON with unknown fields should not fail");
+        assert_eq!(unknown.rule_count(), 0);
+        assert_eq!(unknown.skipped_unsupported_count(), 1);
+
+        let grouped = RuleIndex::parse_json(
+            r#"{
+                "version": 2,
+                "rules": [
+                    {
+                        "domain": ["account-cn.alibabacloud.com"],
+                        "domain_regex": [
+                            ".+\\.awsdns-cn-[0-9][0-9]\\.(biz|com|net|top)$",
+                            "(?:foo|bar)\\.example\\.com$",
+                            "(?=lookahead)\\.example\\.com$"
+                        ]
+                    }
+                ]
+            }"#,
+        )
+        .expect("grouped regex should load and unsupported lookahead should be skipped");
+        assert_eq!(grouped.rule_count(), 3);
+        assert_eq!(grouped.skipped_unsupported_count(), 1);
+        assert!(grouped.load_summary().is_partial());
         assert!(matches!(
-            RuleIndex::parse_json(r#"{"unknown":"example.com"}"#),
-            Err(RuleParseError::InvalidJson)
+            grouped.matches(&domain("ns.awsdns-cn-01.biz")),
+            Some(RuleMatch::Regex { ordinal: 0 })
         ));
+        assert!(matches!(
+            grouped.matches(&domain("ns.awsdns-cn-99.top")),
+            Some(RuleMatch::Regex { ordinal: 0 })
+        ));
+        assert_eq!(grouped.matches(&domain("ns.awsdns-cn-99.org")), None);
+        assert!(matches!(
+            grouped.matches(&domain("bar.example.com")),
+            Some(RuleMatch::Regex { ordinal: 1 })
+        ));
+
         assert!(matches!(
             RuleIndex::parse_clash("DOMAIN,*.example.com\n"),
             Err(RuleParseError::InvalidDomain { line: 1 })
         ));
         assert!(matches!(
-            RuleIndex::parse_clash("DOMAIN-REGEX,(foo|bar)\\.example\\.com\n"),
+            RuleIndex::parse_clash("DOMAIN-REGEX,(?=foo)\\.example\\.com\n"),
             Err(RuleParseError::UnsupportedRegex { line: 1 })
         ));
     }
@@ -1472,8 +2153,10 @@ mod tests {
 
     #[test]
     fn dat_parser_skips_unsupported_regex_and_keeps_other_domains() {
-        let input = dat_site("cn", &[(1, "(foo|bar)"), (3, "example.test")]);
+        let input = dat_site("cn", &[(1, "(?=foo)"), (3, "example.test")]);
         let index = RuleIndex::parse_dat(&input).expect("unsupported regex is best effort");
+        assert_eq!(index.skipped_unsupported_count(), 1);
+        assert!(index.load_summary().is_partial());
         assert!(
             index
                 .selector("cn")

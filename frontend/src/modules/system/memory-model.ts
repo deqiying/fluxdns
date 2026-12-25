@@ -57,7 +57,7 @@ export const counterLabels: Record<string, string> = {
   threads: "进程线程数",
 };
 
-const measuredEstimateVersions = new Set(["sqlite3-memory-v1", "glibc-mallinfo2-v1"]);
+const measuredEstimateVersions = new Set(["sqlite3-memory-v1", "glibc-mallinfo2-v1", "jemalloc-stats-v1"]);
 
 export function counterKindLabel(kind: MemoryModule["counters"][number]["kind"]): string {
   switch (kind) {

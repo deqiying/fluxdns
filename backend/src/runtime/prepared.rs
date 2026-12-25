@@ -28,9 +28,15 @@ pub struct PreparedRuntime {
     /// 持有最近已发布规则快照；自动刷新后会同步替换，避免启动初始索引在内存中长期滞留。
     resource_snapshots: std::sync::RwLock<BTreeMap<ConfigId, ResourceSnapshot<RuleIndex>>>,
     host_resource_snapshots: std::sync::RwLock<BTreeMap<ConfigId, ResourceSnapshot<HostsIndex>>>,
-    resource_workers: BTreeMap<ConfigId, PreparedResourceWorker>,
+    resource_workers: BTreeMap<ConfigId, PreparedResourceWorkerEntry>,
     #[cfg(test)]
     policy_published_gate: Option<(ConfigId, Arc<crate::ports::testing::TestGate>)>,
+}
+
+#[derive(Clone)]
+struct PreparedResourceWorkerEntry {
+    auto_update: bool,
+    worker: PreparedResourceWorker,
 }
 
 #[derive(Clone)]
@@ -194,27 +200,52 @@ impl PreparedRuntime {
             .with_max_rules(config.work.rule_set_max_rules);
         let (host_snapshots, mut rule_snapshots) =
             load_initial_file_snapshots(&config, rule_limits)?;
+        let mut pending_fetches = Vec::new();
         for resource in &config.rule_sets {
             let crate::config::resolve::ResolvedRuleSet::Remote { id, .. } = resource else {
                 continue;
             };
             let options =
                 remote_resource_options(&config, id, rule_limits, deadline, cancellation.clone());
-            let loaded = match restore_remote_rule_set(resource, options.clone()) {
-                Ok(loaded) => loaded,
-                Err(restore_error) => {
-                    fetch_remote_rule_set(resource_fetcher.as_ref(), resource, options)
-                        .await
-                        .map_err(|fetch_error| PrepareError::RemoteResource {
-                            resource: id.as_str().to_owned(),
-                            diagnostic: fetch_error.diagnostic().with_resource(id.as_str()).into(),
-                            reason: format!(
-                                "restore failed: {restore_error}; fetch failed: {fetch_error}"
-                            ),
-                        })?
+            match restore_remote_rule_set(resource, options.clone()) {
+                Ok(loaded) => {
+                    rule_snapshots.insert(id.clone(), loaded.snapshot().clone());
                 }
-            };
-            rule_snapshots.insert(id.clone(), loaded.snapshot().clone());
+                Err(restore_error) => {
+                    pending_fetches.push((id.clone(), resource.clone(), options, restore_error));
+                }
+            }
+        }
+        if !pending_fetches.is_empty() {
+            use futures_util::stream::{self, StreamExt};
+            let fetcher = Arc::clone(&resource_fetcher);
+            let fetched = stream::iter(pending_fetches.into_iter().map(
+                move |(id, resource, options, restore_error)| {
+                    let fetcher = Arc::clone(&fetcher);
+                    async move {
+                        fetch_remote_rule_set(fetcher.as_ref(), &resource, options)
+                            .await
+                            .map(|loaded| (id.clone(), loaded.snapshot().clone()))
+                            .map_err(|fetch_error| PrepareError::RemoteResource {
+                                resource: id.as_str().to_owned(),
+                                diagnostic: fetch_error
+                                    .diagnostic()
+                                    .with_resource(id.as_str())
+                                    .into(),
+                                reason: format!(
+                                    "restore failed: {restore_error}; fetch failed: {fetch_error}"
+                                ),
+                            })
+                    }
+                },
+            ))
+            .buffer_unordered(4)
+            .collect::<Vec<_>>()
+            .await;
+            for item in fetched {
+                let (id, snapshot) = item?;
+                rule_snapshots.insert(id, snapshot);
+            }
         }
         let policy_core = PolicyDnsCore::from_config_with_resource_snapshots(
             &config,
@@ -289,8 +320,8 @@ impl PreparedRuntime {
                 });
             }
         }
-        for (resource, worker) in &self.resource_workers {
-            if let Some(snapshot) = worker.current_rule_snapshot() {
+        for (resource, entry) in &self.resource_workers {
+            if let Some(snapshot) = entry.worker.current_rule_snapshot() {
                 roots.push(RuleMemoryRoot {
                     resource: resource.as_str().to_owned(),
                     holder: RuleMemoryHolder::Worker,
@@ -329,7 +360,7 @@ impl PreparedRuntime {
             if !same_host_resource(candidate_config, incoming_config, resource_id) {
                 continue;
             }
-            let Some(snapshot) = incoming_worker.current_hosts_snapshot() else {
+            let Some(snapshot) = incoming_worker.worker.current_hosts_snapshot() else {
                 continue;
             };
             let should_merge = host_snapshots
@@ -352,7 +383,7 @@ impl PreparedRuntime {
             if !same_rule_set(candidate_config, incoming_config, resource_id) {
                 continue;
             }
-            let Some(snapshot) = incoming_worker.current_rule_snapshot() else {
+            let Some(snapshot) = incoming_worker.worker.current_rule_snapshot() else {
                 continue;
             };
             let should_merge = rule_snapshots
@@ -436,18 +467,28 @@ impl PreparedRuntime {
                 same_resource(candidate_config, incoming_config, resource_id)
             });
 
-        for (resource_id, worker) in &mut self.resource_workers {
+        for (resource_id, entry) in &mut self.resource_workers {
             if !same_resource(candidate_config, incoming_config, resource_id) {
                 continue;
             }
-            let Some(incoming_worker) = incoming.resource_workers.get(resource_id) else {
+            let Some(incoming_entry) = incoming.resource_workers.get(resource_id) else {
                 continue;
             };
-            worker.merge_state_from(incoming_worker);
+            entry.worker.merge_state_from(&incoming_entry.worker);
         }
     }
 
+    /// 仅返回开启 `auto_update` 的资源 ID，供后台定时刷新循环使用。
     pub fn resource_worker_ids(&self) -> Vec<ConfigId> {
+        self.resource_workers
+            .iter()
+            .filter(|(_, entry)| entry.auto_update)
+            .map(|(id, _)| id.clone())
+            .collect()
+    }
+
+    /// 返回全部支持手动刷新的非内联资源 ID（包含 `auto_update: false`）。
+    pub fn refreshable_resource_ids(&self) -> Vec<ConfigId> {
         self.resource_workers.keys().cloned().collect()
     }
 
@@ -458,7 +499,7 @@ impl PreparedRuntime {
     ) -> Option<ResourceScheduleDecision> {
         self.resource_workers
             .get(resource)
-            .and_then(|worker| match worker {
+            .and_then(|entry| match &entry.worker {
                 PreparedResourceWorker::RemoteRule(worker) => {
                     worker.runtime().decision(resource, now)
                 }
@@ -478,10 +519,34 @@ impl PreparedRuntime {
         deadline: Deadline,
         cancellation: Cancellation,
     ) -> Result<RefreshedResourceSnapshot, ResourceRefreshError> {
+        self.refresh_resource_inner(resource, now, deadline, cancellation, false)
+            .await
+    }
+
+    /// 手动强制刷新入口：跳过计划周期与退避冷却，保留并发互斥与原子发布语义。
+    pub async fn refresh_resource_force(
+        &self,
+        resource: &ConfigId,
+        now: u64,
+        deadline: Deadline,
+        cancellation: Cancellation,
+    ) -> Result<RefreshedResourceSnapshot, ResourceRefreshError> {
+        self.refresh_resource_inner(resource, now, deadline, cancellation, true)
+            .await
+    }
+
+    async fn refresh_resource_inner(
+        &self,
+        resource: &ConfigId,
+        now: u64,
+        deadline: Deadline,
+        cancellation: Cancellation,
+        force: bool,
+    ) -> Result<RefreshedResourceSnapshot, ResourceRefreshError> {
         let worker = self
             .resource_workers
             .get(resource)
-            .cloned()
+            .map(|entry| entry.worker.clone())
             .ok_or_else(|| ResourceRefreshError::NotConfigured {
                 resource: resource.as_str().to_owned(),
             })?;
@@ -505,32 +570,48 @@ impl PreparedRuntime {
                     deadline,
                     cancellation,
                 );
-                let loaded = worker
-                    .refresh_remote_rule_set(rule_set, options, now)
-                    .await
+                let loaded = if force {
+                    worker
+                        .refresh_remote_rule_set_force(rule_set, options, now)
+                        .await
+                } else {
+                    worker.refresh_remote_rule_set(rule_set, options, now).await
+                }
+                .map_err(|error| ResourceRefreshError::Worker {
+                    resource: resource.as_str().to_owned(),
+                    diagnostic: error.diagnostic().with_resource(resource.as_str()).into(),
+                    reason: error.to_string(),
+                })?;
+                RefreshedResourceSnapshot::RuleSet(loaded.snapshot().clone())
+            }
+            PreparedResourceWorker::FileRule(worker) => {
+                let refreshed = if force {
+                    worker.refresh_force(now)
+                } else {
+                    worker.refresh(now)
+                };
+                refreshed
+                    .map(RefreshedResourceSnapshot::RuleSet)
                     .map_err(|error| ResourceRefreshError::Worker {
                         resource: resource.as_str().to_owned(),
                         diagnostic: error.diagnostic().with_resource(resource.as_str()).into(),
                         reason: error.to_string(),
-                    })?;
-                RefreshedResourceSnapshot::RuleSet(loaded.snapshot().clone())
+                    })?
             }
-            PreparedResourceWorker::FileRule(worker) => worker
-                .refresh(now)
-                .map(RefreshedResourceSnapshot::RuleSet)
-                .map_err(|error| ResourceRefreshError::Worker {
-                    resource: resource.as_str().to_owned(),
-                    diagnostic: error.diagnostic().with_resource(resource.as_str()).into(),
-                    reason: error.to_string(),
-                })?,
-            PreparedResourceWorker::FileHosts(worker) => worker
-                .refresh(now)
-                .map(RefreshedResourceSnapshot::Hosts)
-                .map_err(|error| ResourceRefreshError::Worker {
-                    resource: resource.as_str().to_owned(),
-                    diagnostic: error.diagnostic().with_resource(resource.as_str()).into(),
-                    reason: error.to_string(),
-                })?,
+            PreparedResourceWorker::FileHosts(worker) => {
+                let refreshed = if force {
+                    worker.refresh_force(now)
+                } else {
+                    worker.refresh(now)
+                };
+                refreshed
+                    .map(RefreshedResourceSnapshot::Hosts)
+                    .map_err(|error| ResourceRefreshError::Worker {
+                        resource: resource.as_str().to_owned(),
+                        diagnostic: error.diagnostic().with_resource(resource.as_str()).into(),
+                        reason: error.to_string(),
+                    })?
+            }
         };
         let policy = self
             .snapshot
@@ -628,8 +709,8 @@ impl PreparedRuntime {
     }
 
     pub fn shutdown_resource_refresh(&self) {
-        for worker in self.resource_workers.values() {
-            match worker {
+        for entry in self.resource_workers.values() {
+            match &entry.worker {
                 PreparedResourceWorker::RemoteRule(worker) => worker.runtime().shutdown(),
                 PreparedResourceWorker::FileRule(worker) => worker.runtime().shutdown(),
                 PreparedResourceWorker::FileHosts(worker) => worker.runtime().shutdown(),
@@ -654,7 +735,7 @@ impl PreparedRuntime {
                     .read()
                     .unwrap_or_else(std::sync::PoisonError::into_inner)
                     .len(),
-            resource_worker_count: self.resource_workers.len(),
+            resource_worker_count: self.resource_worker_ids().len(),
         }
     }
 }
@@ -936,35 +1017,41 @@ fn build_resource_workers(
     host_snapshots: &BTreeMap<ConfigId, ResourceSnapshot<HostsIndex>>,
     rule_snapshots: &BTreeMap<ConfigId, ResourceSnapshot<RuleIndex>>,
     rule_limits: RuleLimits,
-) -> Result<BTreeMap<ConfigId, PreparedResourceWorker>, PrepareError> {
+) -> Result<BTreeMap<ConfigId, PreparedResourceWorkerEntry>, PrepareError> {
     let initial_due = unix_seconds();
     let mut workers = BTreeMap::new();
-    let refresh_policy = |id: &ConfigId, interval: Option<std::time::Duration>| {
-        let interval = interval.map_or(0, |value| value.as_secs().max(1));
-        if interval == 0 {
-            return Err(PrepareError::ResourceRefresh {
-                resource: id.as_str().to_owned(),
-                reason: "auto_update requires a positive update interval".to_owned(),
-                diagnostic: Diagnostic::new(
-                    "resource_worker_build",
-                    "RESOURCE_REFRESH_INTERVAL",
-                    "资源自动刷新要求正数更新间隔",
-                )
-                .with_resource(id.as_str())
-                .into(),
-            });
-        }
-        Ok((
-            interval,
-            ResourceSchedulePolicy::new(
+    let refresh_policy =
+        |id: &ConfigId, auto_update: bool, interval: Option<std::time::Duration>| {
+            let interval = if auto_update {
+                interval.map_or(0, |value| value.as_secs().max(1))
+            } else {
+                // 手动刷新专用 worker：不参与定时循环，使用静态占位周期满足策略非零约束。
+                interval.map_or(86_400, |value| value.as_secs().max(1))
+            };
+            if interval == 0 {
+                return Err(PrepareError::ResourceRefresh {
+                    resource: id.as_str().to_owned(),
+                    reason: "auto_update requires a positive update interval".to_owned(),
+                    diagnostic: Diagnostic::new(
+                        "resource_worker_build",
+                        "RESOURCE_REFRESH_INTERVAL",
+                        "资源自动刷新要求正数更新间隔",
+                    )
+                    .with_resource(id.as_str())
+                    .into(),
+                });
+            }
+            Ok((
                 interval,
-                3,
-                3,
-                RefreshBackoff::new(1, 300).expect("static refresh backoff is valid"),
-            )
-            .expect("validated refresh policy is non-zero"),
-        ))
-    };
+                ResourceSchedulePolicy::new(
+                    interval,
+                    3,
+                    3,
+                    RefreshBackoff::new(1, 300).expect("static refresh backoff is valid"),
+                )
+                .expect("validated refresh policy is non-zero"),
+            ))
+        };
 
     for resource in &config.hosts {
         let ResolvedHostsResource::File {
@@ -976,10 +1063,7 @@ fn build_resource_workers(
         else {
             continue;
         };
-        if !auto_update {
-            continue;
-        }
-        let (interval, policy) = refresh_policy(id, *update_interval)?;
+        let (interval, policy) = refresh_policy(id, *auto_update, *update_interval)?;
         let snapshot = host_snapshots
             .get(id)
             .ok_or_else(|| PrepareError::FileHostsResource {
@@ -1010,10 +1094,13 @@ fn build_resource_workers(
             ResourceRefreshRuntime::new(registry, policy, initial_due.saturating_add(interval));
         workers.insert(
             id.clone(),
-            PreparedResourceWorker::FileHosts(FileHostsRefreshWorker::new(
-                runtime,
-                resource.clone(),
-            )),
+            PreparedResourceWorkerEntry {
+                auto_update: *auto_update,
+                worker: PreparedResourceWorker::FileHosts(FileHostsRefreshWorker::new(
+                    runtime,
+                    resource.clone(),
+                )),
+            },
         );
     }
 
@@ -1033,10 +1120,7 @@ fn build_resource_workers(
             } => (id, *auto_update, *update_interval),
             ResolvedRuleSet::Const { .. } => continue,
         };
-        if !auto_update {
-            continue;
-        }
-        let (interval, policy) = refresh_policy(id, update_interval)?;
+        let (interval, policy) = refresh_policy(id, auto_update, update_interval)?;
         let snapshot = rule_snapshots
             .get(id)
             .ok_or_else(|| PrepareError::FileRuleSetResource {
@@ -1074,7 +1158,13 @@ fn build_resource_workers(
             ),
             ResolvedRuleSet::Const { .. } => unreachable!("const rule-set was skipped"),
         };
-        workers.insert(id.clone(), worker);
+        workers.insert(
+            id.clone(),
+            PreparedResourceWorkerEntry {
+                auto_update,
+                worker,
+            },
+        );
     }
     Ok(workers)
 }
@@ -1100,8 +1190,10 @@ fn load_initial_file_snapshots(
 
     let mut rule_sets = BTreeMap::new();
     for resource in &config.rule_sets {
-        let ResolvedRuleSet::File { id, .. } = resource else {
-            continue;
+        let (id, source_kind) = match resource {
+            ResolvedRuleSet::Const { id, .. } => (id, ResourceSourceKind::Const),
+            ResolvedRuleSet::File { id, .. } => (id, ResourceSourceKind::File),
+            ResolvedRuleSet::Remote { .. } => continue,
         };
         let loaded = load_rule_set(resource, rule_limits).map_err(|error| {
             PrepareError::FileRuleSetResource {
@@ -1110,7 +1202,7 @@ fn load_initial_file_snapshots(
                 diagnostic: error.diagnostic().into(),
             }
         })?;
-        rule_sets.insert(id.clone(), local_rule_snapshot(&loaded));
+        rule_sets.insert(id.clone(), local_rule_snapshot(&loaded, source_kind));
     }
     Ok((hosts, rule_sets))
 }
@@ -1135,7 +1227,9 @@ fn local_hosts_snapshot(
 
 fn local_rule_snapshot(
     loaded: &crate::resource::LoadedRuleSetResource,
+    source_kind: ResourceSourceKind,
 ) -> ResourceSnapshot<RuleIndex> {
+    let summary = loaded.index().load_summary();
     ResourceSnapshot::new(
         loaded.id().clone(),
         1,
@@ -1144,11 +1238,12 @@ fn local_rule_snapshot(
         local_source_fingerprint(loaded.source()),
         loaded.parser_version(),
         loaded.fetched_at(),
-        ResourceSourceKind::File,
+        source_kind,
         false,
         ResourceStaleStatus::Fresh,
         loaded.index().clone(),
     )
+    .with_rule_load_summary(Some(summary))
 }
 
 fn local_source_fingerprint(source: &ResourceSource) -> String {
@@ -1505,7 +1600,7 @@ clients: []
         .await
         .unwrap();
         assert!(
-            restored.resource_snapshots()[&ConfigId::new("remote-rules").unwrap()].used_fallback()
+            !restored.resource_snapshots()[&ConfigId::new("remote-rules").unwrap()].used_fallback()
         );
         let _ = std::fs::remove_dir_all(root);
     }

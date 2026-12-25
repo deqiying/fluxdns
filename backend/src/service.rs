@@ -196,7 +196,7 @@ impl ServiceError {
     }
 }
 
-const RESOURCE_REFRESH_TIMEOUT: Duration = Duration::from_secs(30);
+const RESOURCE_REFRESH_TIMEOUT: Duration = Duration::from_secs(120);
 const TRANSPORT_RESTART_LIMIT: u32 = 3;
 const MAX_CONCURRENT_STREAM_SESSIONS: usize = 1_024;
 const TELEMETRY_FLUSH_INTERVAL: Duration = Duration::from_secs(5);
@@ -2965,6 +2965,7 @@ async fn run_doh_connection(
                     }
                 };
                 metrics.record_request(&inbound.request().context.client);
+                let received_at = inbound.request().context.meta.received_at;
                 let response_handle = inbound.response().clone();
                 let deadline = inbound.request().context.meta.deadline;
                 let request_cancellation = inbound.request().context.meta.cancellation.clone();
@@ -2986,6 +2987,11 @@ async fn run_doh_connection(
                     }
                 };
                 drop(guard);
+                if matches!(result, Ok(crate::dns::DispatchOutcome::Responded)) {
+                    let elapsed_us =
+                        received_at.elapsed().as_micros().min(u128::from(u64::MAX)) as u64;
+                    metrics.record_client_response(elapsed_us);
+                }
 
                 if let Err(error) = result {
                     handle_dispatch_error(error);

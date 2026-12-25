@@ -18,13 +18,13 @@ it("保存以默认开关发送 changes 并同步返回最终状态", async () =
   const timeout = vi.spyOn(window, "setTimeout");
   try {
     await expect(saveConfig(body)).resolves.toEqual(result);
-    expect(timeout).toHaveBeenCalledWith(expect.any(Function), 40_000);
+    expect(timeout).toHaveBeenCalledWith(expect.any(Function), 135_000);
   } finally {
     timeout.mockRestore();
   }
 });
 
-it.each([["reload", reloadConfig, 40_000], ["persist", persistConfig, 10_000]] as const)("%s 不发送请求体", async (path, call, timeoutMs) => {
+it.each([["reload", reloadConfig, 135_000], ["persist", persistConfig, 10_000]] as const)("%s 不发送请求体", async (path, call, timeoutMs) => {
   const result = { state: configStateFixture };
   server.use(http.post(`/api/v2/config/${path}`, async ({ request }) => {
     expect(request.headers.get("Content-Type")).toBeNull();

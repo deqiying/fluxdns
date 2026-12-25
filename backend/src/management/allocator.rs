@@ -1,25 +1,26 @@
-//! 进程级分配器与 SQLite 内存探针，以及 Linux glibc 堆回收辅助。
+//! 进程级分配器与 SQLite 内存探针，以及 Linux jemalloc 堆回收辅助。
 //!
-//! 不引入额外 allocator crate：Linux glibc 目标直接调用 C 标准库 `mallinfo2` / `malloc_trim`，
-//! 全平台复用已链接的 `libsqlite3` 统计当前进程内 SQLite 真实堆内存。
+//! Linux（非 MSVC）目标使用 `tikv-jemallocator` 作为全局分配器，通过 `tikv-jemalloc-ctl`
+//! 采集真实活跃堆、常驻空闲页与虚拟保留区，并按需触发全 arena `purge`；全平台复用已链接的
+//! `libsqlite3` 统计当前进程内 SQLite 真实堆内存。
 
 use std::sync::atomic::{AtomicU64, Ordering};
 
 static TRIM_COUNT: AtomicU64 = AtomicU64::new(0);
 
-/// Linux glibc 周期自动 `malloc_trim(0)` 的空闲保留触发阈值（4 MiB）。
+/// 周期自动触发分配器空闲页归还的保留阈值（4 MiB）。
 pub(crate) const AUTO_TRIM_RETAINED_THRESHOLD_BYTES: u64 = 4 * 1024 * 1024;
 
 /// 分配器实测字节快照（仅在支持的平台可用）。
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) struct AllocatorStats {
-    /// 应用已分配且在用的堆字节（glibc `uordblks`）。
+    /// 应用已分配且在用的堆字节（jemalloc `stats.allocated`）。
     pub(crate) allocated_bytes: u64,
-    /// 已释放但仍保留在分配器 arena 中的空闲字节（glibc `fordblks`）。
+    /// 已释放但仍常驻 RSS 的空闲堆字节（jemalloc `stats.resident - stats.allocated`）。
     pub(crate) free_retained_bytes: u64,
-    /// 通过 `mmap` 分配的大块字节（glibc `hblkhd`）。
+    /// 虚拟地址保留区或独立映射字节（jemalloc `stats.retained`）。
     pub(crate) mmap_bytes: u64,
-    /// 非 mmap 堆区向系统申请的总字节（glibc `arena`）。
+    /// 分配器当前映射的总区段字节（jemalloc `stats.mapped`）。
     pub(crate) arena_bytes: u64,
 }
 
@@ -32,7 +33,12 @@ pub(crate) struct SqliteMemoryStats {
     pub(crate) highwater_bytes: u64,
 }
 
-/// 读取进程累计调用 `malloc_trim(0)` 归还内存的次数。
+/// 返回当前平台分配器探针版本标识。
+pub(crate) const fn allocator_estimate_version() -> &'static str {
+    "jemalloc-stats-v1"
+}
+
+/// 读取进程累计主动归还空闲页的次数。
 pub(crate) fn trim_count() -> u64 {
     TRIM_COUNT.load(Ordering::Relaxed)
 }
@@ -54,63 +60,65 @@ pub(crate) fn read_sqlite_memory_stats() -> Option<SqliteMemoryStats> {
     })
 }
 
-/// 读取 Linux glibc 分配器统计；非 Linux glibc 目标返回 `None`。
-#[cfg(all(target_os = "linux", target_env = "gnu"))]
+/// 读取 Linux jemalloc 分配器统计；非 Linux 目标返回 `None`。
+#[cfg(all(target_os = "linux", not(target_env = "msvc")))]
 pub(crate) fn read_allocator_stats() -> Option<AllocatorStats> {
-    #[repr(C)]
-    struct Mallinfo2 {
-        arena: usize,
-        ordblks: usize,
-        smblks: usize,
-        hblks: usize,
-        hblkhd: usize,
-        usmblks: usize,
-        fsmblks: usize,
-        uordblks: usize,
-        fordblks: usize,
-        keepcost: usize,
-    }
-
-    unsafe extern "C" {
-        fn mallinfo2() -> Mallinfo2;
-    }
-
-    // SAFETY: `mallinfo2` 为 glibc >= 2.33 标准线程安全接口（容器镜像 debian:trixie-slim 为 glibc 2.41）。
-    let info = unsafe { mallinfo2() };
+    tikv_jemalloc_ctl::epoch::advance().ok()?;
+    let allocated = tikv_jemalloc_ctl::stats::allocated::read().ok()? as u64;
+    let resident = tikv_jemalloc_ctl::stats::resident::read().ok()? as u64;
+    let mapped = tikv_jemalloc_ctl::stats::mapped::read().ok()? as u64;
+    let retained = tikv_jemalloc_ctl::stats::retained::read().ok()? as u64;
     Some(AllocatorStats {
-        allocated_bytes: info.uordblks as u64,
-        free_retained_bytes: info.fordblks as u64,
-        mmap_bytes: info.hblkhd as u64,
-        arena_bytes: info.arena as u64,
+        allocated_bytes: allocated,
+        free_retained_bytes: resident.saturating_sub(allocated),
+        mmap_bytes: retained,
+        arena_bytes: mapped,
     })
 }
 
-#[cfg(not(all(target_os = "linux", target_env = "gnu")))]
+#[cfg(not(all(target_os = "linux", not(target_env = "msvc"))))]
 pub(crate) fn read_allocator_stats() -> Option<AllocatorStats> {
     None
 }
 
-/// 在 Linux glibc 下主动尝试将 arena 顶部和空闲页归还内核；其他平台为空操作。
-#[cfg(all(target_os = "linux", target_env = "gnu"))]
+/// 在 Linux jemalloc 下主动 purge 所有 arena（`MALLCTL_ARENAS_ALL = 4096`）的脏页与 muzzy 页；其他平台为空操作。
+#[cfg(all(target_os = "linux", not(target_env = "msvc")))]
 pub(crate) fn trim_allocator() -> bool {
     unsafe extern "C" {
-        fn malloc_trim(pad: usize) -> core::ffi::c_int;
+        fn _rjem_mallctl(
+            name: *const core::ffi::c_char,
+            oldp: *mut core::ffi::c_void,
+            oldlenp: *mut usize,
+            newp: *mut core::ffi::c_void,
+            newlen: usize,
+        ) -> core::ffi::c_int;
     }
 
-    // SAFETY: `malloc_trim(0)` 是 glibc 标准接口，不破坏任何存活对象，只归还可释放的空闲页。
-    let released = unsafe { malloc_trim(0) } != 0;
-    if released {
+    // SAFETY: `arena.4096.purge` 对应 jemalloc `MALLCTL_ARENAS_ALL` 的无参控制命令，
+    // 要求 oldp/oldlenp/newp 均为 NULL 且 newlen 为 0，仅归还可回收空闲页，不破坏存活对象。
+    let status = unsafe {
+        _rjem_mallctl(
+            c"arena.4096.purge".as_ptr(),
+            core::ptr::null_mut(),
+            core::ptr::null_mut(),
+            core::ptr::null_mut(),
+            0,
+        )
+    };
+    if status == 0 {
         TRIM_COUNT.fetch_add(1, Ordering::Relaxed);
+        true
+    } else {
+        false
     }
-    released
 }
 
-#[cfg(not(all(target_os = "linux", target_env = "gnu")))]
+#[cfg(not(all(target_os = "linux", not(target_env = "msvc"))))]
 pub(crate) fn trim_allocator() -> bool {
     false
 }
 
-/// 当分配器保留空闲空间超过阈值时执行一次 `malloc_trim(0)`，避免无意义的频繁系统调用。
+/// 当分配器未归还空闲堆超过阈值时触发一次主动归还，避免无意义的频繁系统调用。
 pub(crate) fn trim_allocator_if_retained_exceeds(threshold_bytes: u64) -> bool {
     if read_allocator_stats().is_some_and(|stats| stats.free_retained_bytes >= threshold_bytes) {
         trim_allocator()

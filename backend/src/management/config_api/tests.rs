@@ -486,3 +486,112 @@ async fn old_config_routes_are_gone_and_writes_require_bearer_and_origin() {
     })
     .await;
 }
+
+#[tokio::test]
+async fn file_hosts_content_read_save_conflict_and_hot_refresh() {
+    let (harness, service) = start("").await;
+    let harness = &harness;
+    let hosts_path = harness.root.join("work").join("local-file.hosts");
+    fs::write(&hosts_path, "192.0.2.10 alpha.lan\n").unwrap();
+
+    run(service, async move {
+        let create = json!({"changes": [
+            {"module": "hosts", "change": {"action": "create", "value": {
+                "name": "file-hosts",
+                "type": "file",
+                "format": "hosts",
+                "path": "./local-file.hosts",
+                "auto_update": false
+            }}}
+        ]});
+        let (status, body) = harness.post("/api/v2/config/save", create).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+
+        // 1. 读取已配置文件型 Hosts 原文与哈希
+        let get_req = Request::builder()
+            .method("GET")
+            .uri("/api/v2/hosts/file-hosts/content")
+            .header(AUTHORIZATION, &harness.authorization)
+            .body(Body::empty())
+            .unwrap();
+        let resp = harness.app.clone().oneshot(get_req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let bytes = to_bytes(resp.into_body(), usize::MAX).await.unwrap();
+        let read_body: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(read_body["name"], "file-hosts");
+        assert_eq!(read_body["format"], "hosts");
+        assert_eq!(read_body["exists"], true);
+        assert_eq!(read_body["editable"], true);
+        assert_eq!(read_body["content"], "192.0.2.10 alpha.lan\n");
+        let hash = read_body["content_hash"].as_str().unwrap().to_owned();
+
+        // 2. 合法保存并热刷新生效
+        let (status, write_body) = harness
+            .post(
+                "/api/v2/hosts/file-hosts/content",
+                json!({
+                    "content": "192.0.2.10 alpha.lan\n192.0.2.20 beta.lan\n",
+                    "expected_hash": hash,
+                    "overwrite_disk": false
+                }),
+            )
+            .await;
+        assert_eq!(status, StatusCode::OK, "{write_body}");
+        assert_eq!(write_body["refreshed"], true);
+        assert_eq!(write_body["record_count"], 2);
+        assert_eq!(
+            fs::read_to_string(&hosts_path).unwrap(),
+            "192.0.2.10 alpha.lan\n192.0.2.20 beta.lan\n"
+        );
+
+        // 3. 外部修改后使用旧哈希保存应触发 409 CONFIG_FILE_CHANGED，确认覆盖后成功
+        fs::write(&hosts_path, "192.0.2.99 external.lan\n").unwrap();
+        let (status, conflict_body) = harness
+            .post(
+                "/api/v2/hosts/file-hosts/content",
+                json!({
+                    "content": "192.0.2.30 gamma.lan\n",
+                    "expected_hash": write_body["content_hash"],
+                    "overwrite_disk": false
+                }),
+            )
+            .await;
+        assert_eq!(status, StatusCode::CONFLICT, "{conflict_body}");
+        assert_eq!(conflict_body["code"], "CONFIG_FILE_CHANGED");
+
+        let (status, forced_body) = harness
+            .post(
+                "/api/v2/hosts/file-hosts/content",
+                json!({
+                    "content": "192.0.2.30 gamma.lan\n",
+                    "expected_hash": write_body["content_hash"],
+                    "overwrite_disk": true
+                }),
+            )
+            .await;
+        assert_eq!(status, StatusCode::OK, "{forced_body}");
+        assert_eq!(forced_body["refreshed"], true);
+        assert_eq!(
+            fs::read_to_string(&hosts_path).unwrap(),
+            "192.0.2.30 gamma.lan\n"
+        );
+
+        // 4. 非法内容在写盘前被拦截
+        let (status, bad_body) = harness
+            .post(
+                "/api/v2/hosts/file-hosts/content",
+                json!({
+                    "content": "not-an-ip broken.lan\n",
+                    "overwrite_disk": true
+                }),
+            )
+            .await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{bad_body}");
+        assert_eq!(bad_body["code"], "VALIDATION_FAILED");
+        assert_eq!(
+            fs::read_to_string(&hosts_path).unwrap(),
+            "192.0.2.30 gamma.lan\n"
+        );
+    })
+    .await;
+}

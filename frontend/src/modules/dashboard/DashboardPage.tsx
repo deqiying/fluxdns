@@ -1094,6 +1094,7 @@ function Metric({
 
 function unavailableLabel(reason: string, observedSeconds: number | null): string {
   if (reason === "warmup") return `暖机中${observedSeconds === null ? "" : ` · ${observedSeconds}s`}`;
+  if (reason === "no_samples") return "暂无样本";
   if (reason === "observation_gap") return "观测存在缺口";
   if (reason === "sampling_failed") return "采样失败";
   return "平台不支持";

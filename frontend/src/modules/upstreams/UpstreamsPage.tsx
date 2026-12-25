@@ -14,7 +14,13 @@ import { SafeDeleteModal } from "@/shared/components/SafeDeleteModal";
 import { StructuredHostsEditor } from "@/shared/components/StructuredHostsEditor";
 import { normalizeDuration } from "@/shared/config/form-values";
 import { useConfigSave, useConfigModule, useConfigState } from "@/shared/config/hooks";
-import { summarizeHostsContent } from "@/shared/config/hosts-editor-model";
+import {
+  hasJsonOnlyFeatures,
+  parseHostsText,
+  serializeHostEntries,
+  summarizeHostsContent,
+  type HostsFormat,
+} from "@/shared/config/hosts-editor-model";
 import { hostsJsonError } from "./hosts-json";
 
 type Schemas = components["schemas"];
@@ -225,7 +231,13 @@ export function UpstreamsPage() {
         <Form form={form} layout="vertical" requiredMark="optional" onValuesChange={() => setDirty(true)} onFinish={submit}>
           <Form.Item name="name" label="名称" rules={[{ required: true }, { max: 128 }]}><Input autoComplete="off" /></Form.Item>
           <Form.Item name="type" label="类型" rules={[{ required: true }]}><Segmented block options={[{ label: "Hosts", value: "hosts" }, { label: "DoH", value: "doh" }, { label: "上游组", value: "group" }]} /></Form.Item>
-          {formType === "hosts" ? <HostsFields /> : null}
+          {formType === "hosts" ? (
+            <HostsFields
+              form={form}
+              editorKey={typeof editing === "string" ? editing : editing?.name ?? "closed"}
+              defaultFormat={editing && typeof editing !== "string" && editing.type === "hosts" ? editing.format : "json"}
+            />
+          ) : null}
           {formType === "doh" ? (
             <>
               <Form.Item name="address" label="DoH 地址" rules={[{ required: true }, { type: "url" }, { max: 4096 }]}><Input placeholder="https://dns.example/dns-query" /></Form.Item>
@@ -296,11 +308,33 @@ function WeightBar({ members }: { members: Member[] }) {
   );
 }
 
-function HostsFields() {
-  const format = (Form.useWatch("format") as "hosts" | "json" | undefined) ?? "hosts";
+function HostsFields({
+  form,
+  editorKey,
+  defaultFormat,
+}: {
+  form: ReturnType<typeof Form.useForm<UpstreamFormValues>>[0];
+  editorKey: string;
+  defaultFormat: HostsFormat;
+}) {
+  const format = (Form.useWatch("format", form) as HostsFormat | undefined) ?? defaultFormat;
+  const handleFormatChange = (nextFormat: HostsFormat) => {
+    const current = (form.getFieldValue("hosts") as string | undefined) ?? "";
+    if (!current.trim()) return;
+    const parsed = parseHostsText(current, format);
+    if (!parsed.ok) return;
+    if (nextFormat === "json" || !hasJsonOnlyFeatures(parsed.entries)) {
+      form.setFieldValue("hosts", serializeHostEntries(parsed.entries, nextFormat));
+    }
+  };
   return (
     <>
-      <Form.Item name="format" label="Hosts 格式" rules={[{ required: true }]}><Select options={[{ label: "Hosts 行格式", value: "hosts" }, { label: "JSON", value: "json" }]} /></Form.Item>
+      <Form.Item name="format" label="Hosts 格式" rules={[{ required: true }]}>
+        <Select
+          options={[{ label: "Hosts 行格式", value: "hosts" }, { label: "JSON", value: "json" }]}
+          onChange={(next) => handleFormatChange(next as HostsFormat)}
+        />
+      </Form.Item>
       <Form.Item
         name="hosts"
         label={
@@ -329,7 +363,7 @@ function HostsFields() {
           }),
         ]}
       >
-        <StructuredHostsEditor format={format} />
+        <StructuredHostsEditor key={editorKey} format={format} />
       </Form.Item>
     </>
   );

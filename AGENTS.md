@@ -15,6 +15,7 @@
 | 文档目录结构、新增、迁移、重命名、状态维护和废弃 | [`docs/rules/documentation-maintenance.md`](docs/rules/documentation-maintenance.md)，并从 [`docs/README.md`](docs/README.md)确认权威文档与目录职责 |
 | 项目工具链、构建物、缓存、命令调用和工具安装边界 | [`docs/rules/environment-usage.md`](docs/rules/environment-usage.md) |
 | 本地测试配置、运行时文件、测试构建形态、DoH smoke test 和测试结果记录 | [`docs/rules/local-testing.md`](docs/rules/local-testing.md) |
+| 实时指标暖机口径、规则集宽松解析与覆盖度标注、Hosts 可视化编辑风格 | [`docs/rules/metrics-and-resources.md`](docs/rules/metrics-and-resources.md) |
 | 规范文档索引及新增规范的存放位置 | [`docs/rules/README.md`](docs/rules/README.md) |
 | 活动需求、实施步骤和剩余验收 | [`docs/plans/README.md`](docs/plans/README.md) 及对应计划 |
 | 系统、管理面和前端架构 | [`docs/architecture/README.md`](docs/architecture/README.md) 及对应设计 |

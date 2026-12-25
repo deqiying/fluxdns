@@ -176,6 +176,41 @@ pub struct SaveRequest {
     pub confirm_retention_shortening: bool,
 }
 
+/// 本地文件型 Hosts 在线编辑的最大单文件字节数（512 KiB）。
+pub const MAX_HOSTS_FILE_EDIT_BYTES: usize = 512 * 1024;
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct HostsFileContentRead {
+    pub name: String,
+    pub format: crate::config::model::HostsFormat,
+    pub exists: bool,
+    pub editable: bool,
+    pub content: String,
+    pub content_hash: Option<String>,
+    pub byte_len: u64,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct HostsFileContentWriteRequest {
+    pub content: String,
+    #[serde(default)]
+    pub expected_hash: Option<String>,
+    #[serde(default)]
+    pub overwrite_disk: bool,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct HostsFileContentWriteResult {
+    pub name: String,
+    pub content_hash: String,
+    pub byte_len: u64,
+    pub record_count: u64,
+    pub refreshed: bool,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SaveResult {
@@ -427,6 +462,13 @@ pub enum ResourceRefreshStatus {
     NotApplicable,
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RuleLoadCoverage {
+    Full,
+    Partial,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(tag = "module", rename_all = "snake_case", deny_unknown_fields)]
 pub enum ModuleRuntime {
@@ -463,6 +505,12 @@ pub enum ModuleRuntime {
         consecutive_failures: Option<u32>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         last_refresh_diagnostic: Option<crate::diagnostics::Diagnostic>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        load_coverage: Option<RuleLoadCoverage>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        loaded_rules: Option<u64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        ignored_rules: Option<u64>,
     },
     Dns {
         snapshot: CacheSnapshotStatus,
@@ -928,6 +976,7 @@ pub struct QueryDetail {
 #[serde(rename_all = "snake_case")]
 pub enum UnavailableReason {
     Warmup,
+    NoSamples,
     ObservationGap,
     SamplingFailed,
     Unsupported,

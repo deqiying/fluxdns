@@ -307,6 +307,58 @@ impl ResourceLoadError {
     }
 }
 
+fn refresh_begin_diagnostic(
+    error: &super::ResourceRefreshRuntimeBeginError,
+    remote: bool,
+) -> (&'static str, &'static str, &'static str) {
+    let prefix = if remote { "远程" } else { "本地" };
+    match error {
+        super::ResourceRefreshRuntimeBeginError::Refresh(
+            super::RefreshBeginError::AlreadyRefreshing { .. },
+        ) => (
+            "resource_refresh_begin",
+            "RESOURCE_REFRESH_BUSY",
+            if remote {
+                "远程资源正在刷新中，请稍后再试"
+            } else {
+                "本地资源正在刷新中，请稍后再试"
+            },
+        ),
+        super::ResourceRefreshRuntimeBeginError::Refresh(super::RefreshBeginError::Backoff {
+            ..
+        }) => (
+            "resource_refresh_begin",
+            "RESOURCE_REFRESH_BACKOFF",
+            if remote {
+                "远程资源刷新处于失败退避窗口内"
+            } else {
+                "本地资源刷新处于失败退避窗口内"
+            },
+        ),
+        super::ResourceRefreshRuntimeBeginError::NotDue(_) => (
+            "resource_refresh_begin",
+            "RESOURCE_REFRESH_NOT_DUE",
+            if remote {
+                "远程资源尚未到达下次计划刷新时间"
+            } else {
+                "本地资源尚未到达下次计划刷新时间"
+            },
+        ),
+        _ => {
+            let _ = prefix;
+            (
+                "resource_refresh_begin",
+                "RESOURCE_REFRESH_BEGIN",
+                if remote {
+                    "远程资源刷新无法取得执行许可"
+                } else {
+                    "本地资源刷新无法取得执行许可"
+                },
+            )
+        }
+    }
+}
+
 impl ResourceRefreshWorkerError {
     pub(crate) fn diagnostic(&self) -> Diagnostic {
         let (stage, code, message) = match self {
@@ -316,11 +368,7 @@ impl ResourceRefreshWorkerError {
                 "RESOURCE_UNSUPPORTED_SOURCE",
                 "远程资源刷新来源不受支持",
             ),
-            Self::Begin(_) => (
-                "resource_refresh_begin",
-                "RESOURCE_REFRESH_BEGIN",
-                "远程资源刷新无法取得执行许可",
-            ),
+            Self::Begin(error) => refresh_begin_diagnostic(error, true),
             Self::Publish(_) => (
                 "resource_refresh_publish",
                 "RESOURCE_REFRESH_PUBLISH",
@@ -346,11 +394,7 @@ impl LocalResourceRefreshWorkerError {
                 "RESOURCE_UNSUPPORTED_SOURCE",
                 "本地资源刷新来源不受支持",
             ),
-            Self::Begin(_) => (
-                "resource_refresh_begin",
-                "RESOURCE_REFRESH_BEGIN",
-                "本地资源刷新无法取得执行许可",
-            ),
+            Self::Begin(error) => refresh_begin_diagnostic(error, false),
             Self::Publish(_) => (
                 "resource_refresh_publish",
                 "RESOURCE_REFRESH_PUBLISH",

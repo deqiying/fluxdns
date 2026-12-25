@@ -78,7 +78,7 @@ export function classifyIp(value: string): "ipv4" | "ipv6" | null {
   return null;
 }
 
-/** 对齐后端 CanonicalDomain::parse：去尾点、小写、支持单层 `*.` 前缀通配，拒绝裸 `*` 与中段通配。 */
+/** 对齐后端 CanonicalDomain::parse：去尾点、小写、支持单层 `*.` 前缀通配与合法 DNS 标签字符（含 `_`），拒绝裸 `*` 与中段通配。 */
 export function normalizeHostDomain(raw: string): string | null {
   const trimmed = raw.trim();
   if (!trimmed || trimmed.length > 253) return null;
@@ -88,7 +88,7 @@ export function normalizeHostDomain(raw: string): string | null {
   if (!normalized || normalized === "*" || normalized === "*.") return null;
 
   const labels = (normalized.startsWith("*.") ? normalized.slice(2) : normalized).split(".");
-  if (labels.some((label) => !label || label.length > 63 || !/^[a-z0-9](?:[a-z0-9-]*[a-z0-9])?$/i.test(label))) {
+  if (labels.some((label) => !label || label.length > 63 || !/^[a-z0-9_](?:[a-z0-9_-]*[a-z0-9_])?$/i.test(label))) {
     return null;
   }
   return normalized;
@@ -219,7 +219,7 @@ function parseJsonHosts(text: string): ParseHostsResult {
     if (cnames.length > 1) {
       return { ok: false, error: `主机 ${rawDomain} 仅允许配置一条 CNAME 记录。` };
     }
-    if (cnames.length === 0 && ipv4.length === 0 && ipv6.length === 0) {
+    if (enabled && cnames.length === 0 && ipv4.length === 0 && ipv6.length === 0) {
       return { ok: false, error: `主机 ${rawDomain} 至少需要一条 A、AAAA 或 CNAME 记录。` };
     }
 

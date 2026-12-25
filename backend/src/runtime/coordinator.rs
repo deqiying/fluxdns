@@ -92,6 +92,10 @@ impl ActiveRuntime {
         self.prepared.resource_worker_ids()
     }
 
+    pub fn refreshable_resource_ids(&self) -> Vec<ConfigId> {
+        self.prepared.refreshable_resource_ids()
+    }
+
     pub fn resource_refresh_decision(
         &self,
         resource: &ConfigId,
@@ -121,6 +125,18 @@ impl ActiveRuntime {
     ) -> Result<RefreshedResourceSnapshot, ResourceRefreshError> {
         self.prepared
             .refresh_resource(resource, now, deadline, cancellation)
+            .await
+    }
+
+    pub async fn refresh_resource_force(
+        &self,
+        resource: &ConfigId,
+        now: u64,
+        deadline: crate::dns::Deadline,
+        cancellation: crate::dns::Cancellation,
+    ) -> Result<RefreshedResourceSnapshot, ResourceRefreshError> {
+        self.prepared
+            .refresh_resource_force(resource, now, deadline, cancellation)
             .await
     }
 

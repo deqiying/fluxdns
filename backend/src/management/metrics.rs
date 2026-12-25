@@ -22,6 +22,8 @@ use crate::runtime::TaskError;
 const REQUEST_WINDOW_SECONDS: u64 = 600;
 const QPS_WINDOW_SECONDS: u64 = 60;
 const RPM_WINDOW_SECONDS: u64 = 600;
+/// 实时服务指标的统一暖机阈值（秒）；满 10 秒后速率与在线指标立即启用动态窗口统计。
+const METRICS_WARMUP_SECONDS: u64 = 10;
 /// 逐秒趋势比请求窗口多带一个 60 秒前瞻：管理面按逐秒样本滚动求和推导 RPM，
 /// 十分钟视图的最左一分钟需要窗口起点之前的 60 个秒桶，否则该分钟只能报不可用。
 const QPS_TREND_SECONDS: u64 = REQUEST_WINDOW_SECONDS + QPS_WINDOW_SECONDS;
@@ -670,11 +672,14 @@ fn count_window(state: &RequestState, now: u64, window_seconds: u64) -> u64 {
         .fold(0_u64, |total, bucket| total.saturating_add(bucket.count))
 }
 
-fn window_measurement(elapsed: u64, window: u64, value: f64) -> Measurement<f64> {
-    if elapsed < window {
+fn rate_window_measurement(count: u64, elapsed: u64, window: u64, scale: f64) -> Measurement<f64> {
+    if elapsed < METRICS_WARMUP_SECONDS {
         unavailable(UnavailableReason::Warmup, Some(elapsed))
     } else {
-        Measurement::Available { value }
+        let effective = elapsed.min(window).max(1) as f64;
+        Measurement::Available {
+            value: (count as f64) * scale / effective,
+        }
     }
 }
 
@@ -708,13 +713,15 @@ fn sum_upstream_window(state: &RequestState, now: u64, window_seconds: u64) -> (
 }
 
 fn avg_latency_measurement(count: u64, sum_us: u64, elapsed: u64) -> Measurement<f64> {
-    if count == 0 {
-        unavailable(UnavailableReason::Warmup, Some(elapsed))
-    } else {
+    if count > 0 {
         let ms = (sum_us as f64) / (count as f64) / 1_000.0;
         Measurement::Available {
             value: (ms * 100.0).round() / 100.0,
         }
+    } else if elapsed < METRICS_WARMUP_SECONDS {
+        unavailable(UnavailableReason::Warmup, Some(elapsed))
+    } else {
+        unavailable(UnavailableReason::NoSamples, None)
     }
 }
 
@@ -723,17 +730,19 @@ fn request_scalars(state: &mut RequestState, elapsed: u64) -> RequestScalars {
     state
         .online
         .retain(|_, last_seen| elapsed.saturating_sub(*last_seen) < ONLINE_WINDOW_SECONDS);
-    let qps = window_measurement(
+    let qps = rate_window_measurement(
+        count_window(state, elapsed, QPS_WINDOW_SECONDS),
         elapsed,
         QPS_WINDOW_SECONDS,
-        count_window(state, elapsed, QPS_WINDOW_SECONDS) as f64 / QPS_WINDOW_SECONDS as f64,
+        1.0,
     );
-    let rpm = window_measurement(
+    let rpm = rate_window_measurement(
+        count_window(state, elapsed, RPM_WINDOW_SECONDS),
         elapsed,
         RPM_WINDOW_SECONDS,
-        count_window(state, elapsed, RPM_WINDOW_SECONDS) as f64 / 10.0,
+        60.0,
     );
-    let online_clients = if elapsed < ONLINE_WINDOW_SECONDS {
+    let online_clients = if elapsed < METRICS_WARMUP_SECONDS {
         unavailable(UnavailableReason::Warmup, Some(elapsed))
     } else if state
         .online_gap_until
@@ -787,7 +796,7 @@ fn second_client_latency_samples(
                         value: (ms * 100.0).round() / 100.0,
                     }
                 } else {
-                    unavailable(UnavailableReason::Warmup, None)
+                    unavailable(UnavailableReason::NoSamples, None)
                 };
             RateSample {
                 at_ms: unix_millis(started_at + Duration::from_secs(second)),
@@ -817,7 +826,7 @@ fn second_upstream_latency_samples(
                     value: (ms * 100.0).round() / 100.0,
                 }
             } else {
-                unavailable(UnavailableReason::Warmup, None)
+                unavailable(UnavailableReason::NoSamples, None)
             };
             RateSample {
                 at_ms: unix_millis(started_at + Duration::from_secs(second)),
@@ -1526,14 +1535,40 @@ mod tests {
         }
 
         let warming = owner.service_metrics_at(
-            started_at + Duration::from_secs(59),
-            started + Duration::from_secs(59),
+            started_at + Duration::from_secs(9),
+            started + Duration::from_secs(9),
+        );
+        assert_eq!(warming.qps, unavailable(UnavailableReason::Warmup, Some(9)));
+        assert_eq!(warming.rpm, unavailable(UnavailableReason::Warmup, Some(9)));
+        assert_eq!(
+            warming.online_clients,
+            unavailable(UnavailableReason::Warmup, Some(9))
+        );
+        assert_eq!(warming.qps_trend.len(), 9);
+
+        // 满 10 秒后立即按已观测秒数归一化，无需等待满 60s 或 600s；无延迟样本则标为 no_samples。
+        let early_ready = owner.service_metrics_at(
+            started_at + Duration::from_secs(10),
+            started + Duration::from_secs(10),
         );
         assert_eq!(
-            warming.qps,
-            unavailable(UnavailableReason::Warmup, Some(59))
+            early_ready.qps,
+            Measurement::Available { value: 2.0 / 10.0 }
         );
-        assert_eq!(warming.qps_trend.len(), 59);
+        assert_eq!(
+            early_ready.rpm,
+            Measurement::Available {
+                value: 2.0 * 60.0 / 10.0
+            }
+        );
+        assert_eq!(
+            early_ready.online_clients,
+            Measurement::Available { value: 1 }
+        );
+        assert_eq!(
+            early_ready.client_avg_response_ms,
+            unavailable(UnavailableReason::NoSamples, None)
+        );
 
         let ready = owner.service_metrics_at(
             started_at + Duration::from_secs(600),

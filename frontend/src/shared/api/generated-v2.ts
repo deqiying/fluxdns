@@ -219,6 +219,24 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/hosts/{name}/content": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** @description 读取已配置本地文件型 Hosts 的原文与哈希，供前端可视化编辑；拒绝符号链接且不回显绝对路径。 */
+        get: operations["getHostsFileContent"];
+        put?: never;
+        /** @description 校验、原子写入本地文件型 Hosts 并立即强制热刷新对应运行态索引；受写锁与外部修改哈希保护。 */
+        post: operations["saveHostsFileContent"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/queries/search": {
         parameters: {
             query?: never;
@@ -1357,6 +1375,29 @@ export interface components {
             module: "hosts" | "rule_set";
             items: components["schemas"]["ResourceRefreshItem"][];
         };
+        HostsFileContentRead: {
+            name: components["schemas"]["Name"];
+            /** @enum {string} */
+            format: "json" | "hosts";
+            exists: boolean;
+            editable: boolean;
+            content: string;
+            content_hash: string | null;
+            byte_len: components["schemas"]["SafeInteger"];
+        };
+        HostsFileContentWriteRequest: {
+            content: string;
+            expected_hash?: string | null;
+            /** @default false */
+            overwrite_disk: boolean;
+        };
+        HostsFileContentWriteResult: {
+            name: components["schemas"]["Name"];
+            content_hash: string;
+            byte_len: components["schemas"]["SafeInteger"];
+            record_count: components["schemas"]["SafeInteger"];
+            refreshed: boolean;
+        };
         ModuleRuntime: {
             /** @constant */
             module: "listener";
@@ -1381,6 +1422,10 @@ export interface components {
             last_refresh_at_ms?: components["schemas"]["SafeInteger"] | null;
             consecutive_failures?: number;
             last_refresh_diagnostic?: components["schemas"]["Diagnostic"] | null;
+            /** @enum {string} */
+            load_coverage?: "full" | "partial";
+            loaded_rules?: components["schemas"]["SafeInteger"];
+            ignored_rules?: components["schemas"]["SafeInteger"];
         } | {
             /** @constant */
             module: "dns";
@@ -1606,7 +1651,7 @@ export interface components {
             /** @constant */
             state: "unavailable";
             /** @enum {string} */
-            reason: "warmup" | "observation_gap" | "sampling_failed" | "unsupported";
+            reason: "warmup" | "no_samples" | "observation_gap" | "sampling_failed" | "unsupported";
             /** @description 仅 warmup 返回当前已覆盖秒数，其他原因返回 null */
             observed_seconds: components["schemas"]["SafeInteger"] | null;
         };
@@ -2167,6 +2212,61 @@ export interface operations {
                 };
             };
             409: components["responses"]["Error"];
+            default: components["responses"]["Error"];
+        };
+    };
+    getHostsFileContent: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                name: components["schemas"]["Name"];
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description 本地文件型 Hosts 内容快照 */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HostsFileContentRead"];
+                };
+            };
+            404: components["responses"]["Error"];
+            422: components["responses"]["Error"];
+            default: components["responses"]["Error"];
+        };
+    };
+    saveHostsFileContent: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                name: components["schemas"]["Name"];
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["HostsFileContentWriteRequest"];
+            };
+        };
+        responses: {
+            /** @description 写入并热刷新后的结果 */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HostsFileContentWriteResult"];
+                };
+            };
+            404: components["responses"]["Error"];
+            409: components["responses"]["Error"];
+            422: components["responses"]["Error"];
             default: components["responses"]["Error"];
         };
     };
