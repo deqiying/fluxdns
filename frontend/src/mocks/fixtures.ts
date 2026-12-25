@@ -41,6 +41,21 @@ const qpsTrendFixture: V2Schemas["ServiceMetrics"]["qps_trend"] = Array.from({ l
   return { at_ms, value: { state: "available", value } };
 });
 
+/** 逐秒延迟样本覆盖最近十分钟，用于响应延迟趋势切换与断线回归测试。 */
+const clientLatencyTrendFixture: V2Schemas["ServiceMetrics"]["client_latency_trend"] = Array.from({ length: 600 }, (_, index) => {
+  const at_ms = serviceMetricsSampledAt - (600 - index) * 1_000;
+  if (index === 290) return { at_ms, value: { state: "unavailable", reason: "warmup", observed_seconds: null } };
+  const value = Math.round((1.8 + Math.abs(Math.sin(index / 11)) * 2.4) * 100) / 100;
+  return { at_ms, value: { state: "available", value } };
+});
+
+const upstreamLatencyTrendFixture: V2Schemas["ServiceMetrics"]["upstream_latency_trend"] = Array.from({ length: 600 }, (_, index) => {
+  const at_ms = serviceMetricsSampledAt - (600 - index) * 1_000;
+  if (index === 290) return { at_ms, value: { state: "unavailable", reason: "warmup", observed_seconds: null } };
+  const value = Math.round((24 + Math.abs(Math.cos(index / 13)) * 18) * 100) / 100;
+  return { at_ms, value: { state: "available", value } };
+});
+
 export const serviceMetricsFixture = {
   sampled_at_ms: serviceMetricsSampledAt,
   qps: { state: "available", value: 4.25 },
@@ -48,11 +63,20 @@ export const serviceMetricsFixture = {
   online_clients: { state: "available", value: 2 },
   rss_bytes: { state: "available", value: "195454566" },
   cpu_percent: { state: "available", value: 1.25 },
+  client_avg_response_ms: { state: "available", value: 2.34 },
+  client_avg_response_10m_ms: { state: "available", value: 2.86 },
+  upstream_avg_response_ms: { state: "available", value: 28.4 },
+  upstream_avg_response_10m_ms: { state: "available", value: 31.2 },
+  upstream_requests_60s: 42,
+  upstream_requests_10m: 386,
+  upstream_success_rate_60s: 99.6,
   qps_trend: qpsTrendFixture,
   rpm_trend: [
     { at_ms: serviceMetricsSampledAt - 60_000, value: { state: "unavailable", reason: "warmup", observed_seconds: 300 } },
     { at_ms: serviceMetricsSampledAt, value: { state: "available", value: 255 } },
   ],
+  client_latency_trend: clientLatencyTrendFixture,
+  upstream_latency_trend: upstreamLatencyTrendFixture,
 } satisfies V2Schemas["ServiceMetrics"];
 
 export const configStateFixture: V2Schemas["ConfigState"] = {
@@ -254,8 +278,13 @@ export const serviceOverviewFixture = {
   window: "24h",
   sampled_at_ms: serviceMetricsSampledAt,
   available: true,
+  data_source: "detail_store",
+  detail_status: "ready",
   total_queries: "12480",
   cache_hit_rate: 84.5,
+  avg_client_response_ms: 2.4,
+  avg_upstream_response_ms: 27.8,
+  upstream_total_queries: "1390",
   sources: {
     cache_hit: "9100",
     optimistic_hit: "1445",
@@ -269,10 +298,95 @@ export const serviceOverviewFixture = {
     { rcode: "NXDOMAIN", count: "590" },
     { rcode: "SERVFAIL", count: "70" },
   ],
+  qtypes: [
+    { qtype: "A", count: "7140" },
+    { qtype: "AAAA", count: "2680" },
+    { qtype: "HTTPS", count: "1920" },
+    { qtype: "SRV", count: "420" },
+    { qtype: "TXT", count: "320" },
+  ],
   upstreams: [
     { name: "secure-dns", queries: "1120", success_rate: 99.6, avg_duration_ms: 34.2 },
     { name: "local", queries: "270", success_rate: 100, avg_duration_ms: 0.4 },
   ],
+  top_clients: [
+    {
+      key: "Desktop-01",
+      display_name: "desktop",
+      configured: true,
+      matched_client_id: "Desktop-01",
+      client_ip: "192.0.2.10",
+      queries: "5240",
+      share_percent: 42.0,
+      cache_hit_rate: 86.2,
+      avg_duration_ms: 1.9,
+      transports: ["doh", "udp"],
+    },
+    {
+      key: "Mobile-01",
+      display_name: "mobile",
+      configured: true,
+      matched_client_id: "Mobile-01",
+      client_ip: "192.0.2.21",
+      queries: "3120",
+      share_percent: 25.0,
+      cache_hit_rate: 88.4,
+      avg_duration_ms: 1.4,
+      transports: ["doh"],
+    },
+    {
+      key: "192.0.2.45",
+      display_name: "192.0.2.45",
+      configured: false,
+      matched_client_id: null,
+      client_ip: "192.0.2.45",
+      queries: "1860",
+      share_percent: 14.9,
+      cache_hit_rate: 79.1,
+      avg_duration_ms: 3.6,
+      transports: ["udp"],
+    },
+  ],
+  top_domains: [
+    {
+      qname: "api.github.com",
+      primary_qtype: "A",
+      queries: "1840",
+      share_percent: 14.7,
+      upstream_queries: "210",
+      error_queries: "4",
+      top_error_rcode: "SERVFAIL",
+      avg_duration_ms: 2.1,
+    },
+    {
+      qname: "gateway.icloud.com",
+      primary_qtype: "HTTPS",
+      queries: "1420",
+      share_percent: 11.4,
+      upstream_queries: "160",
+      error_queries: "0",
+      top_error_rcode: null,
+      avg_duration_ms: 1.5,
+    },
+    {
+      qname: "slow.example.test",
+      primary_qtype: "AAAA",
+      queries: "320",
+      share_percent: 2.6,
+      upstream_queries: "290",
+      error_queries: "48",
+      top_error_rcode: "NXDOMAIN",
+      avg_duration_ms: 68.4,
+    },
+  ],
+  timeline: Array.from({ length: 12 }, (_, index) => ({
+    bucket_start_ms: serviceMetricsSampledAt - (12 - index) * 7_200_000,
+    cache_hit: String(650 + (index % 4) * 90),
+    optimistic_hit: String(100 + (index % 3) * 25),
+    upstream: String(90 + (index % 5) * 20),
+    hosts: String(35 + (index % 2) * 15),
+    other: "3",
+  })),
   detail_bytes: "805306368",
   reference_size_bytes: "1073741824",
 } satisfies V2Schemas["ServiceOverview"];

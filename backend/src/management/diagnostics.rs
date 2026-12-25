@@ -20,8 +20,9 @@ use serde::Deserialize;
 use tokio::sync::Semaphore;
 
 use super::contract::{
-    DecimalU64, DnsAnswer, EcsPolicyMode, EcsPolicySource, ErrorCode, OverviewRcodeCount,
-    OverviewSourceBreakdown, OverviewTransportBreakdown, OverviewUpstreamStat, ProbeStatus,
+    DecimalU64, DnsAnswer, EcsPolicyMode, EcsPolicySource, ErrorCode, OverviewClientRank,
+    OverviewDomainRank, OverviewQtypeCount, OverviewRcodeCount, OverviewSourceBreakdown,
+    OverviewTimelineBucket, OverviewTransportBreakdown, OverviewUpstreamStat, ProbeStatus,
     RefreshModule, ResourceCondition, ResourceRefreshItem, ResourceRefreshRequest,
     ResourceRefreshResult, RouteSimulateRequest, RouteSimulateResult, ServiceOverview,
     SimulatedCache, SimulatedClient, SimulatedEcs, SimulatedRule, SimulatedTtl, UpstreamProbeItem,
@@ -88,6 +89,9 @@ impl DiagnosticsGuard {
 #[derive(Deserialize)]
 struct OverviewQueryParams {
     window: Option<String>,
+    top: Option<usize>,
+    client_group: Option<String>,
+    domain_tab: Option<String>,
 }
 
 pub(super) fn routes() -> Router<Arc<AuthServices>> {
@@ -112,24 +116,106 @@ async fn get_service_overview(
     let Some(queries) = &services.queries else {
         return v2_error_response(ErrorCode::ServiceUnavailable, &request_id);
     };
-    let window = match params.window.as_deref().unwrap_or("24h") {
-        "1h" => "1h",
-        "24h" => "24h",
+    let (window, span_ms, timeline_bucket_ms) = match params.window.as_deref().unwrap_or("24h") {
+        "1h" => ("1h", 3_600_000_u64, 300_000_u64),
+        "24h" => ("24h", 86_400_000_u64, 3_600_000_u64),
+        "7d" => ("7d", 7 * 86_400_000_u64, 86_400_000_u64),
+        "30d" => ("30d", 30 * 86_400_000_u64, 86_400_000_u64),
         _ => return v2_error_response(ErrorCode::InvalidArgument, &request_id),
     };
-    let span_ms: u64 = if window == "1h" {
-        3_600_000
-    } else {
-        86_400_000
+    let top = params.top.unwrap_or(10).clamp(1, 50);
+    let client_group = match params.client_group.as_deref().unwrap_or("client") {
+        "client" => "client",
+        "ip" => "ip",
+        _ => return v2_error_response(ErrorCode::InvalidArgument, &request_id),
     };
+    let domain_tab = match params.domain_tab.as_deref().unwrap_or("all") {
+        "all" => "all",
+        "slow" => "slow",
+        "error" => "error",
+        _ => return v2_error_response(ErrorCode::InvalidArgument, &request_id),
+    };
+
     let now_ms = unix_millis_now();
     let from_ms = now_ms.saturating_sub(span_ms);
-    let deadline = Deadline::new(Instant::now() + Duration::from_secs(3));
+    let deadline = Deadline::new(Instant::now() + Duration::from_secs(5));
+    let runtime = queries.coordinator().load();
+    let config = runtime.snapshot().config();
+    let detail_enabled = config.dns.resolve_log.enable;
 
-    let aggregate = queries
-        .detail_store()
-        .aggregate_overview(from_ms, now_ms.max(from_ms + 1), deadline)
-        .await;
+    // 客户端名称目录：把历史 matched_client_id 投影为当前配置里的可读客户端名称。
+    let mut client_names: HashMap<String, String> = HashMap::new();
+    for client in &config.clients {
+        let name = client.name.as_str().to_owned();
+        for id in &client.client_ids {
+            client_names.insert(id.clone(), name.clone());
+        }
+    }
+
+    let options = crate::storage::DetailOverviewOptions {
+        top,
+        client_group: client_group.to_owned(),
+        domain_tab: domain_tab.to_owned(),
+        timeline_bucket_ms,
+    };
+
+    let (agg, data_source, detail_status) = if detail_enabled {
+        match queries
+            .detail_store()
+            .aggregate_overview_report(from_ms, now_ms.max(from_ms + 1), &options, deadline)
+            .await
+        {
+            Ok(detail_agg) if detail_agg.total_queries > 0 => (detail_agg, "detail_store", "ready"),
+            Ok(empty_agg) => {
+                let mem_agg = queries.metrics().realtime_overview(
+                    window,
+                    now_ms,
+                    top,
+                    client_group,
+                    domain_tab,
+                );
+                if mem_agg.total_queries > 0 {
+                    (mem_agg, "memory_fallback", "ready")
+                } else {
+                    (empty_agg, "empty", "ready")
+                }
+            }
+            Err(error) => {
+                tracing::warn!(
+                    event = "service_overview_detail_fallback",
+                    request_id = %request_id.0,
+                    operation = error.operation(),
+                    class = error.class().as_str(),
+                    "详情分片聚合失败，已自动回退进程内实时统计"
+                );
+                let mem_agg = queries.metrics().realtime_overview(
+                    window,
+                    now_ms,
+                    top,
+                    client_group,
+                    domain_tab,
+                );
+                let src = if mem_agg.total_queries > 0 {
+                    "memory_fallback"
+                } else {
+                    "empty"
+                };
+                (mem_agg, src, "degraded")
+            }
+        }
+    } else {
+        let mem_agg =
+            queries
+                .metrics()
+                .realtime_overview(window, now_ms, top, client_group, domain_tab);
+        let src = if mem_agg.total_queries > 0 {
+            "memory_fallback"
+        } else {
+            "empty"
+        };
+        (mem_agg, src, "disabled")
+    };
+
     let retention = queries.retention_overview(&services.config_store).await;
     let (detail_bytes, reference_size_bytes) = match retention {
         Some((detail, reference)) => (
@@ -139,62 +225,174 @@ async fn get_service_overview(
         None => (None, None),
     };
 
-    match aggregate {
-        Ok(agg) => {
-            let total = agg.total_queries;
-            let hit_rate = if total > 0 {
-                Some(((agg.cache_hits + agg.optimistic_hits) as f64) * 100.0 / (total as f64))
+    let total = agg.total_queries;
+    let hit_rate = if total > 0 {
+        Some(((agg.cache_hits + agg.optimistic_hits) as f64) * 100.0 / (total as f64))
+    } else {
+        None
+    };
+    let rcodes = agg
+        .rcodes
+        .into_iter()
+        .map(|(code, count)| OverviewRcodeCount {
+            rcode: rcode_label(code).to_owned(),
+            count: DecimalU64::from(count),
+        })
+        .collect();
+    let qtypes = agg
+        .qtypes
+        .into_iter()
+        .map(|(qt, count)| OverviewQtypeCount {
+            qtype: qtype_label(qt),
+            count: DecimalU64::from(count),
+        })
+        .collect();
+    let upstreams = agg
+        .upstreams
+        .into_iter()
+        .map(|item| OverviewUpstreamStat {
+            name: item.name,
+            queries: DecimalU64::from(item.queries),
+            success_rate: if item.queries > 0 {
+                (((item.successes as f64) * 100.0 / (item.queries as f64)) * 10.0).round() / 10.0
             } else {
-                None
+                0.0
+            },
+            avg_duration_ms: (item.avg_duration_ms * 10.0).round() / 10.0,
+        })
+        .collect();
+    let top_clients = agg
+        .top_clients
+        .into_iter()
+        .map(|item| {
+            let configured_name = item
+                .matched_client_id
+                .as_deref()
+                .and_then(|id| client_names.get(id))
+                .cloned();
+            let configured = configured_name.is_some();
+            let display_name = if client_group == "ip" {
+                item.client_ip
+                    .clone()
+                    .unwrap_or_else(|| item.key.trim_start_matches("ip:").to_owned())
+            } else {
+                configured_name
+                    .or_else(|| item.client_ip.clone())
+                    .or_else(|| item.matched_client_id.clone())
+                    .unwrap_or_else(|| item.key.clone())
             };
-            let rcodes = agg
-                .rcodes
-                .into_iter()
-                .map(|(code, count)| OverviewRcodeCount {
-                    rcode: rcode_label(code).to_owned(),
-                    count: DecimalU64::from(count),
-                })
-                .collect();
-            let upstreams = agg
-                .upstreams
-                .into_iter()
-                .map(|item| OverviewUpstreamStat {
-                    name: item.name,
-                    queries: DecimalU64::from(item.queries),
-                    success_rate: if item.queries > 0 {
-                        (item.successes as f64) * 100.0 / (item.queries as f64)
-                    } else {
-                        0.0
-                    },
-                    avg_duration_ms: (item.avg_duration_ms * 10.0).round() / 10.0,
-                })
-                .collect();
-            Json(ServiceOverview {
-                window: window.to_owned(),
-                sampled_at_ms: now_ms,
-                available: agg.shards_scanned > 0,
-                total_queries: DecimalU64::from(total),
-                cache_hit_rate: hit_rate.map(|v| (v * 10.0).round() / 10.0),
-                sources: OverviewSourceBreakdown {
-                    cache_hit: DecimalU64::from(agg.cache_hits),
-                    optimistic_hit: DecimalU64::from(agg.optimistic_hits),
-                    hosts: DecimalU64::from(agg.hosts_hits),
-                    upstream: DecimalU64::from(agg.upstream_queries),
-                    other: DecimalU64::from(agg.other_queries),
-                },
-                transports: OverviewTransportBreakdown {
-                    udp: DecimalU64::from(agg.transport_udp),
-                    tcp: DecimalU64::from(agg.transport_tcp),
-                    doh: DecimalU64::from(agg.transport_doh),
-                },
-                rcodes,
-                upstreams,
-                detail_bytes,
-                reference_size_bytes,
-            })
-            .into_response()
-        }
-        Err(_) => v2_error_response(ErrorCode::ServiceUnavailable, &request_id),
+            let share = if total > 0 {
+                ((item.queries as f64) * 100.0 / (total as f64) * 10.0).round() / 10.0
+            } else {
+                0.0
+            };
+            let client_hit = if item.queries > 0 {
+                ((item.cache_hits as f64) * 100.0 / (item.queries as f64) * 10.0).round() / 10.0
+            } else {
+                0.0
+            };
+            OverviewClientRank {
+                key: item.key,
+                display_name,
+                configured,
+                matched_client_id: item.matched_client_id,
+                client_ip: item.client_ip,
+                queries: DecimalU64::from(item.queries),
+                share_percent: share,
+                cache_hit_rate: client_hit,
+                avg_duration_ms: (item.avg_duration_ms * 10.0).round() / 10.0,
+                transports: item.transports,
+            }
+        })
+        .collect();
+    let top_domains = agg
+        .top_domains
+        .into_iter()
+        .map(|item| {
+            let share = if total > 0 {
+                ((item.queries as f64) * 100.0 / (total as f64) * 10.0).round() / 10.0
+            } else {
+                0.0
+            };
+            OverviewDomainRank {
+                qname: item.qname,
+                primary_qtype: qtype_label(item.primary_qtype),
+                queries: DecimalU64::from(item.queries),
+                share_percent: share,
+                upstream_queries: DecimalU64::from(item.upstream_queries),
+                error_queries: DecimalU64::from(item.error_queries),
+                top_error_rcode: item.top_error_rcode.map(|c| rcode_label(c).to_owned()),
+                avg_duration_ms: (item.avg_duration_ms * 10.0).round() / 10.0,
+            }
+        })
+        .collect();
+    let timeline = agg
+        .timeline
+        .into_iter()
+        .map(|b| OverviewTimelineBucket {
+            bucket_start_ms: b.bucket_start_ms,
+            cache_hit: DecimalU64::from(b.cache_hit),
+            optimistic_hit: DecimalU64::from(b.optimistic_hit),
+            upstream: DecimalU64::from(b.upstream),
+            hosts: DecimalU64::from(b.hosts),
+            other: DecimalU64::from(b.other),
+        })
+        .collect();
+
+    Json(ServiceOverview {
+        window: window.to_owned(),
+        sampled_at_ms: now_ms,
+        available: total > 0 || agg.shards_scanned > 0,
+        data_source: data_source.to_owned(),
+        detail_status: detail_status.to_owned(),
+        total_queries: DecimalU64::from(total),
+        cache_hit_rate: hit_rate.map(|v| (v * 10.0).round() / 10.0),
+        avg_client_response_ms: agg
+            .avg_client_response_ms
+            .map(|v| (v * 100.0).round() / 100.0),
+        avg_upstream_response_ms: agg
+            .avg_upstream_response_ms
+            .map(|v| (v * 10.0).round() / 10.0),
+        upstream_total_queries: DecimalU64::from(agg.upstream_total_queries),
+        sources: OverviewSourceBreakdown {
+            cache_hit: DecimalU64::from(agg.cache_hits),
+            optimistic_hit: DecimalU64::from(agg.optimistic_hits),
+            hosts: DecimalU64::from(agg.hosts_hits),
+            upstream: DecimalU64::from(agg.upstream_queries),
+            other: DecimalU64::from(agg.other_queries),
+        },
+        transports: OverviewTransportBreakdown {
+            udp: DecimalU64::from(agg.transport_udp),
+            tcp: DecimalU64::from(agg.transport_tcp),
+            doh: DecimalU64::from(agg.transport_doh),
+        },
+        rcodes,
+        qtypes,
+        upstreams,
+        top_clients,
+        top_domains,
+        timeline,
+        detail_bytes,
+        reference_size_bytes,
+    })
+    .into_response()
+}
+
+fn qtype_label(qtype: u16) -> String {
+    match qtype {
+        1 => "A".to_owned(),
+        2 => "NS".to_owned(),
+        5 => "CNAME".to_owned(),
+        6 => "SOA".to_owned(),
+        12 => "PTR".to_owned(),
+        15 => "MX".to_owned(),
+        16 => "TXT".to_owned(),
+        28 => "AAAA".to_owned(),
+        33 => "SRV".to_owned(),
+        64 => "SVCB".to_owned(),
+        65 => "HTTPS".to_owned(),
+        255 => "ANY".to_owned(),
+        other => format!("TYPE{other}"),
     }
 }
 

@@ -690,14 +690,32 @@ impl DetailShardStore {
         Ok(result)
     }
 
-    /// 针对近 1h/24h 窗口聚合来源分布、传输协议、RCODE 与上游延迟摘要；仅扫描窗口覆盖的日分片。
+    /// 针对近 1h/24h 窗口聚合摘要；保持既有签名兼容。
+    #[allow(dead_code)]
     pub async fn aggregate_overview(
         &self,
         from_utc_millis: u64,
         to_utc_millis: u64,
         deadline: Deadline,
     ) -> Result<DetailOverviewAggregate, PortError> {
-        if from_utc_millis >= to_utc_millis || to_utc_millis - from_utc_millis > 2 * 86_400_000 {
+        self.aggregate_overview_report(
+            from_utc_millis,
+            to_utc_millis,
+            &DetailOverviewOptions::default(),
+            deadline,
+        )
+        .await
+    }
+
+    /// 针对 1h/24h/7d/30d 窗口聚合一体化概览与统计报表（来源、真实上游回源、客户端/域名排行、QTYPE 与时段分布）。
+    pub async fn aggregate_overview_report(
+        &self,
+        from_utc_millis: u64,
+        to_utc_millis: u64,
+        options: &DetailOverviewOptions,
+        deadline: Deadline,
+    ) -> Result<DetailOverviewAggregate, PortError> {
+        if from_utc_millis >= to_utc_millis || to_utc_millis - from_utc_millis > 31 * 86_400_000 {
             return Err(invalid("detail_overview.range"));
         }
         let from_i64 =
@@ -705,42 +723,124 @@ impl DetailShardStore {
         let to_i64 = i64::try_from(to_utc_millis).map_err(|_| invalid("detail_overview.range"))?;
         let start_day = utc_day(from_utc_millis)?;
         let end_day = utc_day(to_utc_millis.saturating_sub(1))?;
+        let bucket_ms = options.timeline_bucket_ms.max(60_000);
+        let bucket_ms_i64 = i64::try_from(bucket_ms).unwrap_or(3_600_000);
+
         let mut agg = DetailOverviewAggregate::default();
+        let mut client_dur_us_sum = 0_u64;
         let mut rcode_map: std::collections::BTreeMap<u8, u64> = std::collections::BTreeMap::new();
+        let mut qtype_map: std::collections::BTreeMap<u16, u64> = std::collections::BTreeMap::new();
         let mut upstream_map: std::collections::BTreeMap<String, (u64, u64, u64)> =
             std::collections::BTreeMap::new();
+        let mut timeline_map: std::collections::BTreeMap<u64, DetailTimelineBucket> =
+            std::collections::BTreeMap::new();
+
+        // 预填充连续时间槽位，避免空时段缺失柱子。
+        let aligned_start = (from_utc_millis / bucket_ms).saturating_mul(bucket_ms);
+        let mut slot = aligned_start;
+        let mut guard_slots = 0_usize;
+        while slot < to_utc_millis && guard_slots < 96 {
+            timeline_map.insert(
+                slot,
+                DetailTimelineBucket {
+                    bucket_start_ms: slot,
+                    ..Default::default()
+                },
+            );
+            slot = slot.saturating_add(bucket_ms);
+            guard_slots += 1;
+        }
+
+        #[derive(Default)]
+        struct ClientMerge {
+            matched_client_id: Option<String>,
+            client_ip: Option<String>,
+            queries: u64,
+            cache_hits: u64,
+            dur_us_sum: u64,
+            udp: bool,
+            tcp: bool,
+            doh: bool,
+        }
+        #[derive(Default)]
+        struct DomainMerge {
+            queries: u64,
+            upstream_queries: u64,
+            error_queries: u64,
+            dur_us_sum: u64,
+            primary_qtype: u16,
+            primary_qtype_votes: u64,
+            top_error_rcode: Option<u8>,
+            top_error_votes: u64,
+        }
+        let mut client_map: std::collections::HashMap<String, ClientMerge> =
+            std::collections::HashMap::new();
+        let mut domain_map: std::collections::HashMap<String, DomainMerge> =
+            std::collections::HashMap::new();
 
         for day in start_day..=end_day {
+            check_deadline(deadline)?;
             let Some(lease) = self.acquire_read(day, deadline).await? else {
                 continue;
             };
             agg.shards_scanned += 1;
-            let source_rows = deadline_future(
+
+            // 探测该分片是否具备新微秒耗时列，兼容旧只读分片不报错。
+            let col_flags = deadline_future(
                 deadline,
-                "detail_overview.sources",
-                sqlx::query(
-                    "SELECT source, cache_status, COUNT(*) AS cnt \
-                     FROM resolve_log \
-                     WHERE event_time_utc_millis >= ? AND event_time_utc_millis < ? \
-                     GROUP BY source, cache_status",
+                "detail_overview.columns",
+                sqlx::query_as::<_, (i64, i64)>(
+                    "SELECT \
+                        COALESCE(SUM(CASE WHEN name = 'response_duration_us' THEN 1 ELSE 0 END), 0), \
+                        COALESCE(SUM(CASE WHEN name = 'upstream_duration_us' THEN 1 ELSE 0 END), 0) \
+                     FROM pragma_table_info('resolve_log')",
                 )
-                .bind(from_i64)
-                .bind(to_i64)
-                .fetch_all(lease.pool()),
+                .fetch_one(lease.pool()),
             )
             .await;
-            let source_rows = match source_rows {
+            let (has_resp_us, has_up_us) = match col_flags {
+                Ok(Ok((r, u))) => (r > 0, u > 0),
+                _ => (false, false),
+            };
+
+            // 1. 来源 + 协议 + 客户端总耗时单遍扫描。
+            let summary_sql: &'static str = if has_resp_us {
+                "SELECT source, cache_status, transport, COUNT(*) AS cnt, \
+                        COALESCE(SUM(COALESCE(response_duration_us, dns_core_duration_micros, duration_millis * 1000)), 0) AS sum_us \
+                 FROM resolve_log \
+                 WHERE event_time_utc_millis >= ? AND event_time_utc_millis < ? \
+                 GROUP BY source, cache_status, transport"
+            } else {
+                "SELECT source, cache_status, transport, COUNT(*) AS cnt, \
+                        COALESCE(SUM(COALESCE(dns_core_duration_micros, duration_millis * 1000)), 0) AS sum_us \
+                 FROM resolve_log \
+                 WHERE event_time_utc_millis >= ? AND event_time_utc_millis < ? \
+                 GROUP BY source, cache_status, transport"
+            };
+            let summary_rows = deadline_future(
+                deadline,
+                "detail_overview.sources",
+                sqlx::query(summary_sql)
+                    .bind(from_i64)
+                    .bind(to_i64)
+                    .fetch_all(lease.pool()),
+            )
+            .await;
+            let summary_rows = match summary_rows {
                 Ok(Ok(rows)) => rows,
                 Ok(Err(_)) | Err(_) => {
                     let _ = lease.close(deadline).await;
                     return Err(unavailable("detail_overview.sources"));
                 }
             };
-            for row in source_rows {
+            for row in summary_rows {
                 let source: String = row.try_get("source").unwrap_or_default();
                 let cache_status: String = row.try_get("cache_status").unwrap_or_default();
+                let transport: String = row.try_get("transport").unwrap_or_default();
                 let cnt = row.try_get::<i64, _>("cnt").unwrap_or(0).max(0) as u64;
+                let sum_us = row.try_get::<i64, _>("sum_us").unwrap_or(0).max(0) as u64;
                 agg.total_queries = agg.total_queries.saturating_add(cnt);
+                client_dur_us_sum = client_dur_us_sum.saturating_add(sum_us);
                 if source == "cache" && cache_status == "stale" {
                     agg.optimistic_hits = agg.optimistic_hits.saturating_add(cnt);
                 } else if source == "cache" {
@@ -752,35 +852,15 @@ impl DetailShardStore {
                 } else {
                     agg.other_queries = agg.other_queries.saturating_add(cnt);
                 }
-            }
-
-            let transport_rows = deadline_future(
-                deadline,
-                "detail_overview.transports",
-                sqlx::query(
-                    "SELECT transport, COUNT(*) AS cnt \
-                     FROM resolve_log \
-                     WHERE event_time_utc_millis >= ? AND event_time_utc_millis < ? \
-                     GROUP BY transport",
-                )
-                .bind(from_i64)
-                .bind(to_i64)
-                .fetch_all(lease.pool()),
-            )
-            .await;
-            if let Ok(Ok(rows)) = transport_rows {
-                for row in rows {
-                    let transport: String = row.try_get("transport").unwrap_or_default();
-                    let cnt = row.try_get::<i64, _>("cnt").unwrap_or(0).max(0) as u64;
-                    match transport.as_str() {
-                        "udp" => agg.transport_udp = agg.transport_udp.saturating_add(cnt),
-                        "tcp" => agg.transport_tcp = agg.transport_tcp.saturating_add(cnt),
-                        "doh" => agg.transport_doh = agg.transport_doh.saturating_add(cnt),
-                        _ => {}
-                    }
+                match transport.as_str() {
+                    "udp" => agg.transport_udp = agg.transport_udp.saturating_add(cnt),
+                    "tcp" => agg.transport_tcp = agg.transport_tcp.saturating_add(cnt),
+                    "doh" => agg.transport_doh = agg.transport_doh.saturating_add(cnt),
+                    _ => {}
                 }
             }
 
+            // 2. RCODE 与 QTYPE 分布。
             let rcode_rows = deadline_future(
                 deadline,
                 "detail_overview.rcodes",
@@ -803,21 +883,54 @@ impl DetailShardStore {
                 }
             }
 
-            let upstream_rows = deadline_future(
+            let qtype_rows = deadline_future(
                 deadline,
-                "detail_overview.upstreams",
+                "detail_overview.qtypes",
                 sqlx::query(
-                    "SELECT upstream_used_id, COUNT(*) AS cnt, \
-                            SUM(CASE WHEN failure_class IS NULL THEN 1 ELSE 0 END) AS ok_cnt, \
-                            SUM(duration_millis) AS sum_ms \
+                    "SELECT qtype, COUNT(*) AS cnt \
                      FROM resolve_log \
                      WHERE event_time_utc_millis >= ? AND event_time_utc_millis < ? \
-                       AND upstream_used_id IS NOT NULL \
-                     GROUP BY upstream_used_id",
+                     GROUP BY qtype \
+                     ORDER BY cnt DESC LIMIT 16",
                 )
                 .bind(from_i64)
                 .bind(to_i64)
                 .fetch_all(lease.pool()),
+            )
+            .await;
+            if let Ok(Ok(rows)) = qtype_rows {
+                for row in rows {
+                    let qt = row.try_get::<i64, _>("qtype").unwrap_or(0).clamp(0, 65535) as u16;
+                    let cnt = row.try_get::<i64, _>("cnt").unwrap_or(0).max(0) as u64;
+                    *qtype_map.entry(qt).or_default() += cnt;
+                }
+            }
+
+            // 3. 真实上游回源聚合（强制 source = 'upstream'，排除缓存命中携带的来源 ID）。
+            let up_sql: &'static str = if has_up_us {
+                "SELECT upstream_used_id, COUNT(*) AS cnt, \
+                        SUM(CASE WHEN failure_class IS NULL THEN 1 ELSE 0 END) AS ok_cnt, \
+                        COALESCE(SUM(COALESCE(upstream_duration_us, duration_millis * 1000)), 0) AS sum_us \
+                 FROM resolve_log \
+                 WHERE event_time_utc_millis >= ? AND event_time_utc_millis < ? \
+                   AND source = 'upstream' AND upstream_used_id IS NOT NULL \
+                 GROUP BY upstream_used_id"
+            } else {
+                "SELECT upstream_used_id, COUNT(*) AS cnt, \
+                        SUM(CASE WHEN failure_class IS NULL THEN 1 ELSE 0 END) AS ok_cnt, \
+                        COALESCE(SUM(duration_millis * 1000), 0) AS sum_us \
+                 FROM resolve_log \
+                 WHERE event_time_utc_millis >= ? AND event_time_utc_millis < ? \
+                   AND source = 'upstream' AND upstream_used_id IS NOT NULL \
+                 GROUP BY upstream_used_id"
+            };
+            let upstream_rows = deadline_future(
+                deadline,
+                "detail_overview.upstreams",
+                sqlx::query(up_sql)
+                    .bind(from_i64)
+                    .bind(to_i64)
+                    .fetch_all(lease.pool()),
             )
             .await;
             if let Ok(Ok(rows)) = upstream_rows {
@@ -830,36 +943,396 @@ impl DetailShardStore {
                     }
                     let cnt = row.try_get::<i64, _>("cnt").unwrap_or(0).max(0) as u64;
                     let ok_cnt = row.try_get::<i64, _>("ok_cnt").unwrap_or(0).max(0) as u64;
-                    let sum_ms = row.try_get::<i64, _>("sum_ms").unwrap_or(0).max(0) as u64;
+                    let sum_us = row.try_get::<i64, _>("sum_us").unwrap_or(0).max(0) as u64;
                     let entry = upstream_map.entry(name).or_default();
                     entry.0 = entry.0.saturating_add(cnt);
                     entry.1 = entry.1.saturating_add(ok_cnt);
-                    entry.2 = entry.2.saturating_add(sum_ms);
+                    entry.2 = entry.2.saturating_add(sum_us);
+                }
+            }
+
+            // 4. 时段分布堆叠分桶。
+            let timeline_rows = deadline_future(
+                deadline,
+                "detail_overview.timeline",
+                sqlx::query(
+                    "SELECT (event_time_utc_millis / ?) * ? AS bstart, \
+                            SUM(CASE WHEN source = 'cache' AND cache_status = 'stale' THEN 1 ELSE 0 END) AS opt_cnt, \
+                            SUM(CASE WHEN source = 'cache' AND cache_status != 'stale' THEN 1 ELSE 0 END) AS cache_cnt, \
+                            SUM(CASE WHEN source = 'upstream' THEN 1 ELSE 0 END) AS up_cnt, \
+                            SUM(CASE WHEN source = 'hosts' THEN 1 ELSE 0 END) AS hosts_cnt, \
+                            SUM(CASE WHEN source NOT IN ('cache', 'upstream', 'hosts') THEN 1 ELSE 0 END) AS other_cnt \
+                     FROM resolve_log \
+                     WHERE event_time_utc_millis >= ? AND event_time_utc_millis < ? \
+                     GROUP BY bstart",
+                )
+                .bind(bucket_ms_i64)
+                .bind(bucket_ms_i64)
+                .bind(from_i64)
+                .bind(to_i64)
+                .fetch_all(lease.pool()),
+            )
+            .await;
+            if let Ok(Ok(rows)) = timeline_rows {
+                for row in rows {
+                    let bstart = row.try_get::<i64, _>("bstart").unwrap_or(0).max(0) as u64;
+                    let entry =
+                        timeline_map
+                            .entry(bstart)
+                            .or_insert_with(|| DetailTimelineBucket {
+                                bucket_start_ms: bstart,
+                                ..Default::default()
+                            });
+                    entry.cache_hit = entry.cache_hit.saturating_add(
+                        row.try_get::<i64, _>("cache_cnt").unwrap_or(0).max(0) as u64,
+                    );
+                    entry.optimistic_hit =
+                        entry.optimistic_hit.saturating_add(
+                            row.try_get::<i64, _>("opt_cnt").unwrap_or(0).max(0) as u64,
+                        );
+                    entry.upstream = entry
+                        .upstream
+                        .saturating_add(row.try_get::<i64, _>("up_cnt").unwrap_or(0).max(0) as u64);
+                    entry.hosts = entry.hosts.saturating_add(
+                        row.try_get::<i64, _>("hosts_cnt").unwrap_or(0).max(0) as u64,
+                    );
+                    entry.other = entry.other.saturating_add(
+                        row.try_get::<i64, _>("other_cnt").unwrap_or(0).max(0) as u64,
+                    );
+                }
+            }
+
+            // 5. 客户端请求数 Top 排行（每分片有界取前 200）。
+            let client_sql: &'static str = match (options.client_group.as_str(), has_resp_us) {
+                ("ip", true) => {
+                    "SELECT COALESCE(client_ip, 'unknown') AS ckey, \
+                            MAX(matched_client_id) AS mcid, MAX(client_ip) AS cip, \
+                            COUNT(*) AS cnt, \
+                            SUM(CASE WHEN source = 'cache' THEN 1 ELSE 0 END) AS cache_cnt, \
+                            COALESCE(SUM(COALESCE(response_duration_us, dns_core_duration_micros, duration_millis * 1000)), 0) AS sum_us, \
+                            MAX(CASE WHEN transport = 'udp' THEN 1 ELSE 0 END) AS has_udp, \
+                            MAX(CASE WHEN transport = 'tcp' THEN 1 ELSE 0 END) AS has_tcp, \
+                            MAX(CASE WHEN transport = 'doh' THEN 1 ELSE 0 END) AS has_doh \
+                     FROM resolve_log \
+                     WHERE event_time_utc_millis >= ? AND event_time_utc_millis < ? \
+                     GROUP BY ckey ORDER BY cnt DESC LIMIT 200"
+                }
+                ("ip", false) => {
+                    "SELECT COALESCE(client_ip, 'unknown') AS ckey, \
+                            MAX(matched_client_id) AS mcid, MAX(client_ip) AS cip, \
+                            COUNT(*) AS cnt, \
+                            SUM(CASE WHEN source = 'cache' THEN 1 ELSE 0 END) AS cache_cnt, \
+                            COALESCE(SUM(COALESCE(dns_core_duration_micros, duration_millis * 1000)), 0) AS sum_us, \
+                            MAX(CASE WHEN transport = 'udp' THEN 1 ELSE 0 END) AS has_udp, \
+                            MAX(CASE WHEN transport = 'tcp' THEN 1 ELSE 0 END) AS has_tcp, \
+                            MAX(CASE WHEN transport = 'doh' THEN 1 ELSE 0 END) AS has_doh \
+                     FROM resolve_log \
+                     WHERE event_time_utc_millis >= ? AND event_time_utc_millis < ? \
+                     GROUP BY ckey ORDER BY cnt DESC LIMIT 200"
+                }
+                (_, true) => {
+                    "SELECT CASE WHEN matched_client_id IS NOT NULL THEN 'id:' || matched_client_id \
+                                 WHEN client_ip IS NOT NULL THEN 'ip:' || client_ip \
+                                 ELSE 'unknown' END AS ckey, \
+                            MAX(matched_client_id) AS mcid, MAX(client_ip) AS cip, \
+                            COUNT(*) AS cnt, \
+                            SUM(CASE WHEN source = 'cache' THEN 1 ELSE 0 END) AS cache_cnt, \
+                            COALESCE(SUM(COALESCE(response_duration_us, dns_core_duration_micros, duration_millis * 1000)), 0) AS sum_us, \
+                            MAX(CASE WHEN transport = 'udp' THEN 1 ELSE 0 END) AS has_udp, \
+                            MAX(CASE WHEN transport = 'tcp' THEN 1 ELSE 0 END) AS has_tcp, \
+                            MAX(CASE WHEN transport = 'doh' THEN 1 ELSE 0 END) AS has_doh \
+                     FROM resolve_log \
+                     WHERE event_time_utc_millis >= ? AND event_time_utc_millis < ? \
+                     GROUP BY ckey ORDER BY cnt DESC LIMIT 200"
+                }
+                (_, false) => {
+                    "SELECT CASE WHEN matched_client_id IS NOT NULL THEN 'id:' || matched_client_id \
+                                 WHEN client_ip IS NOT NULL THEN 'ip:' || client_ip \
+                                 ELSE 'unknown' END AS ckey, \
+                            MAX(matched_client_id) AS mcid, MAX(client_ip) AS cip, \
+                            COUNT(*) AS cnt, \
+                            SUM(CASE WHEN source = 'cache' THEN 1 ELSE 0 END) AS cache_cnt, \
+                            COALESCE(SUM(COALESCE(dns_core_duration_micros, duration_millis * 1000)), 0) AS sum_us, \
+                            MAX(CASE WHEN transport = 'udp' THEN 1 ELSE 0 END) AS has_udp, \
+                            MAX(CASE WHEN transport = 'tcp' THEN 1 ELSE 0 END) AS has_tcp, \
+                            MAX(CASE WHEN transport = 'doh' THEN 1 ELSE 0 END) AS has_doh \
+                     FROM resolve_log \
+                     WHERE event_time_utc_millis >= ? AND event_time_utc_millis < ? \
+                     GROUP BY ckey ORDER BY cnt DESC LIMIT 200"
+                }
+            };
+            let client_rows = deadline_future(
+                deadline,
+                "detail_overview.clients",
+                sqlx::query(client_sql)
+                    .bind(from_i64)
+                    .bind(to_i64)
+                    .fetch_all(lease.pool()),
+            )
+            .await;
+            if let Ok(Ok(rows)) = client_rows {
+                for row in rows {
+                    let Ok(ckey) = row.try_get::<String, _>("ckey") else {
+                        continue;
+                    };
+                    let mcid: Option<String> = row.try_get("mcid").ok().flatten();
+                    let cip: Option<String> = row.try_get("cip").ok().flatten();
+                    let cnt = row.try_get::<i64, _>("cnt").unwrap_or(0).max(0) as u64;
+                    let cache_cnt = row.try_get::<i64, _>("cache_cnt").unwrap_or(0).max(0) as u64;
+                    let sum_us = row.try_get::<i64, _>("sum_us").unwrap_or(0).max(0) as u64;
+                    let entry = client_map.entry(ckey).or_default();
+                    entry.queries = entry.queries.saturating_add(cnt);
+                    entry.cache_hits = entry.cache_hits.saturating_add(cache_cnt);
+                    entry.dur_us_sum = entry.dur_us_sum.saturating_add(sum_us);
+                    entry.udp |= row.try_get::<i64, _>("has_udp").unwrap_or(0) > 0;
+                    entry.tcp |= row.try_get::<i64, _>("has_tcp").unwrap_or(0) > 0;
+                    entry.doh |= row.try_get::<i64, _>("has_doh").unwrap_or(0) > 0;
+                    if entry.matched_client_id.is_none() {
+                        entry.matched_client_id = mcid;
+                    }
+                    if entry.client_ip.is_none() {
+                        entry.client_ip = cip;
+                    }
+                }
+            }
+
+            // 6. 域名查询排行（支持热门 / 慢查询 / 异常三视角，每分片有界取前 200）。
+            let domain_sql: &'static str = match (options.domain_tab.as_str(), has_resp_us) {
+                ("slow", true) => {
+                    "SELECT canonical_qname AS qname, COUNT(*) AS cnt, \
+                            SUM(CASE WHEN source = 'upstream' THEN 1 ELSE 0 END) AS up_cnt, \
+                            SUM(CASE WHEN rcode != 0 OR failure_class IS NOT NULL THEN 1 ELSE 0 END) AS err_cnt, \
+                            COALESCE(SUM(COALESCE(response_duration_us, dns_core_duration_micros, duration_millis * 1000)), 0) AS sum_us, \
+                            CAST(COALESCE(SUM(COALESCE(response_duration_us, dns_core_duration_micros, duration_millis * 1000)), 0) AS REAL) / COUNT(*) AS avg_us, \
+                            MIN(qtype) AS sample_qt, \
+                            MAX(CASE WHEN rcode != 0 THEN rcode ELSE NULL END) AS sample_err_rc \
+                     FROM resolve_log \
+                     WHERE event_time_utc_millis >= ? AND event_time_utc_millis < ? \
+                     GROUP BY canonical_qname HAVING COUNT(*) >= 2 ORDER BY avg_us DESC, cnt DESC LIMIT 200"
+                }
+                ("slow", false) => {
+                    "SELECT canonical_qname AS qname, COUNT(*) AS cnt, \
+                            SUM(CASE WHEN source = 'upstream' THEN 1 ELSE 0 END) AS up_cnt, \
+                            SUM(CASE WHEN rcode != 0 OR failure_class IS NOT NULL THEN 1 ELSE 0 END) AS err_cnt, \
+                            COALESCE(SUM(COALESCE(dns_core_duration_micros, duration_millis * 1000)), 0) AS sum_us, \
+                            CAST(COALESCE(SUM(COALESCE(dns_core_duration_micros, duration_millis * 1000)), 0) AS REAL) / COUNT(*) AS avg_us, \
+                            MIN(qtype) AS sample_qt, \
+                            MAX(CASE WHEN rcode != 0 THEN rcode ELSE NULL END) AS sample_err_rc \
+                     FROM resolve_log \
+                     WHERE event_time_utc_millis >= ? AND event_time_utc_millis < ? \
+                     GROUP BY canonical_qname HAVING COUNT(*) >= 2 ORDER BY avg_us DESC, cnt DESC LIMIT 200"
+                }
+                ("error", true) => {
+                    "SELECT canonical_qname AS qname, COUNT(*) AS cnt, \
+                            SUM(CASE WHEN source = 'upstream' THEN 1 ELSE 0 END) AS up_cnt, \
+                            SUM(CASE WHEN rcode != 0 OR failure_class IS NOT NULL THEN 1 ELSE 0 END) AS err_cnt, \
+                            COALESCE(SUM(COALESCE(response_duration_us, dns_core_duration_micros, duration_millis * 1000)), 0) AS sum_us, \
+                            MIN(qtype) AS sample_qt, \
+                            MAX(CASE WHEN rcode != 0 THEN rcode ELSE NULL END) AS sample_err_rc \
+                     FROM resolve_log \
+                     WHERE event_time_utc_millis >= ? AND event_time_utc_millis < ? \
+                     GROUP BY canonical_qname \
+                     HAVING SUM(CASE WHEN rcode != 0 OR failure_class IS NOT NULL THEN 1 ELSE 0 END) > 0 \
+                     ORDER BY err_cnt DESC, cnt DESC LIMIT 200"
+                }
+                ("error", false) => {
+                    "SELECT canonical_qname AS qname, COUNT(*) AS cnt, \
+                            SUM(CASE WHEN source = 'upstream' THEN 1 ELSE 0 END) AS up_cnt, \
+                            SUM(CASE WHEN rcode != 0 OR failure_class IS NOT NULL THEN 1 ELSE 0 END) AS err_cnt, \
+                            COALESCE(SUM(COALESCE(dns_core_duration_micros, duration_millis * 1000)), 0) AS sum_us, \
+                            MIN(qtype) AS sample_qt, \
+                            MAX(CASE WHEN rcode != 0 THEN rcode ELSE NULL END) AS sample_err_rc \
+                     FROM resolve_log \
+                     WHERE event_time_utc_millis >= ? AND event_time_utc_millis < ? \
+                     GROUP BY canonical_qname \
+                     HAVING SUM(CASE WHEN rcode != 0 OR failure_class IS NOT NULL THEN 1 ELSE 0 END) > 0 \
+                     ORDER BY err_cnt DESC, cnt DESC LIMIT 200"
+                }
+                (_, true) => {
+                    "SELECT canonical_qname AS qname, COUNT(*) AS cnt, \
+                            SUM(CASE WHEN source = 'upstream' THEN 1 ELSE 0 END) AS up_cnt, \
+                            SUM(CASE WHEN rcode != 0 OR failure_class IS NOT NULL THEN 1 ELSE 0 END) AS err_cnt, \
+                            COALESCE(SUM(COALESCE(response_duration_us, dns_core_duration_micros, duration_millis * 1000)), 0) AS sum_us, \
+                            MIN(qtype) AS sample_qt, \
+                            MAX(CASE WHEN rcode != 0 THEN rcode ELSE NULL END) AS sample_err_rc \
+                     FROM resolve_log \
+                     WHERE event_time_utc_millis >= ? AND event_time_utc_millis < ? \
+                     GROUP BY canonical_qname ORDER BY cnt DESC LIMIT 200"
+                }
+                (_, false) => {
+                    "SELECT canonical_qname AS qname, COUNT(*) AS cnt, \
+                            SUM(CASE WHEN source = 'upstream' THEN 1 ELSE 0 END) AS up_cnt, \
+                            SUM(CASE WHEN rcode != 0 OR failure_class IS NOT NULL THEN 1 ELSE 0 END) AS err_cnt, \
+                            COALESCE(SUM(COALESCE(dns_core_duration_micros, duration_millis * 1000)), 0) AS sum_us, \
+                            MIN(qtype) AS sample_qt, \
+                            MAX(CASE WHEN rcode != 0 THEN rcode ELSE NULL END) AS sample_err_rc \
+                     FROM resolve_log \
+                     WHERE event_time_utc_millis >= ? AND event_time_utc_millis < ? \
+                     GROUP BY canonical_qname ORDER BY cnt DESC LIMIT 200"
+                }
+            };
+            let domain_rows = deadline_future(
+                deadline,
+                "detail_overview.domains",
+                sqlx::query(domain_sql)
+                    .bind(from_i64)
+                    .bind(to_i64)
+                    .fetch_all(lease.pool()),
+            )
+            .await;
+            if let Ok(Ok(rows)) = domain_rows {
+                for row in rows {
+                    let Ok(raw_qname) = row.try_get::<String, _>("qname") else {
+                        continue;
+                    };
+                    let qname = raw_qname.trim_end_matches('.').to_owned();
+                    if qname.is_empty() {
+                        continue;
+                    }
+                    let cnt = row.try_get::<i64, _>("cnt").unwrap_or(0).max(0) as u64;
+                    let up_cnt = row.try_get::<i64, _>("up_cnt").unwrap_or(0).max(0) as u64;
+                    let err_cnt = row.try_get::<i64, _>("err_cnt").unwrap_or(0).max(0) as u64;
+                    let sum_us = row.try_get::<i64, _>("sum_us").unwrap_or(0).max(0) as u64;
+                    let sample_qt = row
+                        .try_get::<i64, _>("sample_qt")
+                        .unwrap_or(1)
+                        .clamp(0, 65535) as u16;
+                    let sample_err_rc = row
+                        .try_get::<Option<i64>, _>("sample_err_rc")
+                        .ok()
+                        .flatten()
+                        .map(|v| v.clamp(0, 15) as u8);
+                    let entry = domain_map.entry(qname).or_default();
+                    entry.queries = entry.queries.saturating_add(cnt);
+                    entry.upstream_queries = entry.upstream_queries.saturating_add(up_cnt);
+                    entry.error_queries = entry.error_queries.saturating_add(err_cnt);
+                    entry.dur_us_sum = entry.dur_us_sum.saturating_add(sum_us);
+                    if cnt >= entry.primary_qtype_votes {
+                        entry.primary_qtype_votes = cnt;
+                        entry.primary_qtype = sample_qt;
+                    }
+                    if err_cnt >= entry.top_error_votes && sample_err_rc.is_some() {
+                        entry.top_error_votes = err_cnt;
+                        entry.top_error_rcode = sample_err_rc;
+                    }
                 }
             }
 
             lease.close(deadline).await?;
         }
 
+        if agg.total_queries > 0 {
+            agg.avg_client_response_ms =
+                Some((client_dur_us_sum as f64) / (agg.total_queries as f64) / 1_000.0);
+        }
+
         agg.rcodes = rcode_map.into_iter().collect();
+        let mut qtypes: Vec<(u16, u64)> = qtype_map.into_iter().collect();
+        qtypes.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        qtypes.truncate(8);
+        agg.qtypes = qtypes;
+
+        let mut upstream_total_queries = 0_u64;
+        let mut upstream_total_us = 0_u64;
         let mut upstreams: Vec<DetailUpstreamOverview> = upstream_map
             .into_iter()
-            .map(
-                |(name, (queries, successes, sum_ms))| DetailUpstreamOverview {
+            .map(|(name, (queries, successes, sum_us))| {
+                upstream_total_queries = upstream_total_queries.saturating_add(queries);
+                upstream_total_us = upstream_total_us.saturating_add(sum_us);
+                DetailUpstreamOverview {
                     name,
                     queries,
                     successes,
                     avg_duration_ms: if queries > 0 {
-                        (sum_ms as f64) / (queries as f64)
+                        (sum_us as f64) / (queries as f64) / 1_000.0
                     } else {
                         0.0
                     },
-                },
-            )
+                }
+            })
             .collect();
         upstreams.sort_by(|a, b| b.queries.cmp(&a.queries).then_with(|| a.name.cmp(&b.name)));
         upstreams.truncate(8);
         agg.upstreams = upstreams;
+        agg.upstream_total_queries = upstream_total_queries;
+        if upstream_total_queries > 0 {
+            agg.avg_upstream_response_ms =
+                Some((upstream_total_us as f64) / (upstream_total_queries as f64) / 1_000.0);
+        }
+
+        let top = options.top.clamp(1, 50);
+        let mut clients: Vec<DetailClientRank> = client_map
+            .into_iter()
+            .map(|(key, m)| {
+                let mut transports = Vec::new();
+                if m.udp {
+                    transports.push("udp".to_owned());
+                }
+                if m.doh {
+                    transports.push("doh".to_owned());
+                }
+                if m.tcp {
+                    transports.push("tcp".to_owned());
+                }
+                DetailClientRank {
+                    key,
+                    matched_client_id: m.matched_client_id,
+                    client_ip: m.client_ip,
+                    queries: m.queries,
+                    cache_hits: m.cache_hits,
+                    avg_duration_ms: if m.queries > 0 {
+                        (m.dur_us_sum as f64) / (m.queries as f64) / 1_000.0
+                    } else {
+                        0.0
+                    },
+                    transports,
+                }
+            })
+            .collect();
+        clients.sort_by(|a, b| b.queries.cmp(&a.queries).then_with(|| a.key.cmp(&b.key)));
+        clients.truncate(top);
+        agg.top_clients = clients;
+
+        let mut domains: Vec<DetailDomainRank> = domain_map
+            .into_iter()
+            .map(|(qname, m)| DetailDomainRank {
+                qname,
+                primary_qtype: if m.primary_qtype == 0 {
+                    1
+                } else {
+                    m.primary_qtype
+                },
+                queries: m.queries,
+                upstream_queries: m.upstream_queries,
+                error_queries: m.error_queries,
+                top_error_rcode: m.top_error_rcode,
+                avg_duration_ms: if m.queries > 0 {
+                    (m.dur_us_sum as f64) / (m.queries as f64) / 1_000.0
+                } else {
+                    0.0
+                },
+            })
+            .collect();
+        match options.domain_tab.as_str() {
+            "slow" => domains.sort_by(|a, b| {
+                b.avg_duration_ms
+                    .total_cmp(&a.avg_duration_ms)
+                    .then_with(|| b.queries.cmp(&a.queries))
+            }),
+            "error" => domains.sort_by(|a, b| {
+                b.error_queries
+                    .cmp(&a.error_queries)
+                    .then_with(|| b.queries.cmp(&a.queries))
+            }),
+            _ => domains.sort_by(|a, b| {
+                b.queries
+                    .cmp(&a.queries)
+                    .then_with(|| a.qname.cmp(&b.qname))
+            }),
+        }
+        domains.truncate(top);
+        agg.top_domains = domains;
+        agg.timeline = timeline_map.into_values().collect();
         Ok(agg)
     }
 
@@ -966,12 +1439,63 @@ impl DetailShardStore {
     }
 }
 
+#[derive(Clone, Debug)]
+pub struct DetailOverviewOptions {
+    pub top: usize,
+    pub client_group: String,
+    pub domain_tab: String,
+    pub timeline_bucket_ms: u64,
+}
+
+impl Default for DetailOverviewOptions {
+    fn default() -> Self {
+        Self {
+            top: 10,
+            client_group: "client".to_owned(),
+            domain_tab: "all".to_owned(),
+            timeline_bucket_ms: 3_600_000,
+        }
+    }
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct DetailUpstreamOverview {
     pub name: String,
     pub queries: u64,
     pub successes: u64,
     pub avg_duration_ms: f64,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct DetailClientRank {
+    pub key: String,
+    pub matched_client_id: Option<String>,
+    pub client_ip: Option<String>,
+    pub queries: u64,
+    pub cache_hits: u64,
+    pub avg_duration_ms: f64,
+    pub transports: Vec<String>,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct DetailDomainRank {
+    pub qname: String,
+    pub primary_qtype: u16,
+    pub queries: u64,
+    pub upstream_queries: u64,
+    pub error_queries: u64,
+    pub top_error_rcode: Option<u8>,
+    pub avg_duration_ms: f64,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct DetailTimelineBucket {
+    pub bucket_start_ms: u64,
+    pub cache_hit: u64,
+    pub optimistic_hit: u64,
+    pub upstream: u64,
+    pub hosts: u64,
+    pub other: u64,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -986,8 +1510,15 @@ pub struct DetailOverviewAggregate {
     pub transport_udp: u64,
     pub transport_tcp: u64,
     pub transport_doh: u64,
+    pub avg_client_response_ms: Option<f64>,
+    pub avg_upstream_response_ms: Option<f64>,
+    pub upstream_total_queries: u64,
     pub rcodes: Vec<(u8, u64)>,
+    pub qtypes: Vec<(u16, u64)>,
     pub upstreams: Vec<DetailUpstreamOverview>,
+    pub top_clients: Vec<DetailClientRank>,
+    pub top_domains: Vec<DetailDomainRank>,
+    pub timeline: Vec<DetailTimelineBucket>,
 }
 
 const SELECT_COLUMNS: &str = "SELECT * FROM resolve_log WHERE id = ?";
@@ -2518,6 +3049,133 @@ mod tests {
             .unwrap_err();
         assert!(matches!(error.class(), PortErrorClass::Timeout));
         assert!(!root.exists());
+    }
+
+    #[tokio::test]
+    async fn aggregate_overview_report_excludes_cache_hits_from_upstream_stats_and_ranks_clients_and_domains()
+     {
+        let root = test_root("overview-report");
+        let store = DetailShardStore::new(root.clone(), Vec::new(), 2).unwrap();
+        let base_ms = u64::try_from(FIRST_DAY).unwrap() * DAY_MILLIS;
+
+        // 1) 真实回源记录：应计入 upstream 统计与耗时
+        let mut upstream_rec = record(FIRST_DAY, 10_000, 30, "api.example.", "c1", "desktop");
+        upstream_rec.set_upstream_duration_us(25_000);
+
+        // 2) 缓存命中记录（虽然带有 upstream_used_id，但 source = cache）：绝不能污染上游调用次数与均耗
+        let cache_event = ResolveEvent {
+            occurred_at: UNIX_EPOCH + Duration::from_millis(base_ms + 20_000),
+            duration_millis: 1,
+            dns_core_duration_micros: 400,
+            request_digest: Arc::from("digest-cache-hit"),
+            listener_id: Arc::from("udp-main"),
+            route_id: None,
+            client_id: Some(Arc::from("c1")),
+            client_ip: Some("192.0.2.10".parse().unwrap()),
+            client_match_source: Some(ClientMatchSource::Id),
+            matched_client_id: Some(Arc::from("desktop")),
+            client_bucket: Some(Arc::from("desktop")),
+            strategy_id: Some(Arc::from("default")),
+            upstream_id: Some(Arc::from("public")),
+            upstream_member_id: None,
+            upstream_used_id: Some(Arc::from("alidns")),
+            matched_rule_source: None,
+            matched_resource_id: None,
+            matched_rule_ordinal: None,
+            resource_version: None,
+            transport: TransportClass::Datagram,
+            qname: Arc::from("api.example."),
+            qtype: 1,
+            qclass: 1,
+            answers: Vec::new(),
+            rcode: 0,
+            cancellation_reason: None,
+            outcome: OutcomeClass::Success,
+            source: StatsSource::Cache,
+            cache_status: CacheStatus::Fresh,
+            runtime_revision: RuntimeRevision(1),
+        };
+        let cache_rec = ResolveDetailRecord::from_event(cache_event).unwrap();
+
+        // 3) 另一客户端的 NXDOMAIN 异常记录
+        let err_event = ResolveEvent {
+            occurred_at: UNIX_EPOCH + Duration::from_millis(base_ms + 30_000),
+            duration_millis: 45,
+            dns_core_duration_micros: 44_000,
+            request_digest: Arc::from("digest-nx"),
+            listener_id: Arc::from("udp-main"),
+            route_id: None,
+            client_id: None,
+            client_ip: Some("192.0.2.20".parse().unwrap()),
+            client_match_source: None,
+            matched_client_id: None,
+            client_bucket: None,
+            strategy_id: Some(Arc::from("default")),
+            upstream_id: Some(Arc::from("public")),
+            upstream_member_id: None,
+            upstream_used_id: Some(Arc::from("alidns")),
+            matched_rule_source: None,
+            matched_resource_id: None,
+            matched_rule_ordinal: None,
+            resource_version: None,
+            transport: TransportClass::Datagram,
+            qname: Arc::from("missing.example."),
+            qtype: 28,
+            qclass: 1,
+            answers: Vec::new(),
+            rcode: 3,
+            cancellation_reason: None,
+            outcome: OutcomeClass::Success,
+            source: StatsSource::Upstream,
+            cache_status: CacheStatus::Miss,
+            runtime_revision: RuntimeRevision(1),
+        };
+        let mut err_rec = ResolveDetailRecord::from_event(err_event).unwrap();
+        err_rec.set_upstream_duration_us(45_000);
+
+        store
+            .write_records(FIRST_DAY, &[upstream_rec, cache_rec, err_rec], deadline())
+            .await
+            .unwrap();
+
+        let report = store
+            .aggregate_overview_report(
+                base_ms,
+                base_ms + 3_600_000,
+                &super::DetailOverviewOptions {
+                    timeline_bucket_ms: 300_000,
+                    top: 10,
+                    client_group: "client".to_owned(),
+                    domain_tab: "all".to_owned(),
+                },
+                deadline(),
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(report.total_queries, 3);
+        assert_eq!(report.cache_hits, 1);
+        assert_eq!(report.upstream_queries, 2);
+        // 上游调用次数必须只有 2 次真实回源，不含 1 次缓存命中
+        assert_eq!(report.upstream_total_queries, 2);
+        assert_eq!(report.upstreams.len(), 1);
+        assert_eq!(report.upstreams[0].name, "alidns");
+        assert_eq!(report.upstreams[0].queries, 2);
+        assert_eq!(report.top_clients.len(), 2);
+        assert_eq!(report.top_clients[0].key, "id:desktop");
+        assert_eq!(
+            report.top_clients[0].matched_client_id.as_deref(),
+            Some("desktop")
+        );
+        assert_eq!(report.top_clients[0].queries, 2);
+        assert_eq!(report.top_domains.len(), 2);
+        assert_eq!(report.top_domains[0].qname, "api.example");
+        assert_eq!(report.top_domains[0].queries, 2);
+        assert_eq!(report.qtypes.len(), 2);
+        assert!(!report.timeline.is_empty());
+
+        store.shutdown(deadline()).await.unwrap();
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

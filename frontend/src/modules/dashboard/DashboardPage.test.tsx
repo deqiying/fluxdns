@@ -26,8 +26,8 @@ function mockMetrics(overrides: Partial<ReturnType<typeof useServiceMetrics>> = 
     refetch: vi.fn(), ...overrides,
   } as ReturnType<typeof useServiceMetrics>);
   vi.mocked(useServiceOverview).mockReturnValue({
-    data: serviceOverviewFixture, isLoading: false, error: null,
-  } as ReturnType<typeof useServiceOverview>);
+    data: serviceOverviewFixture, isLoading: false, isFetching: false, error: null, refetch: vi.fn(),
+  } as unknown as ReturnType<typeof useServiceOverview>);
   vi.mocked(useDashboardSummary).mockReturnValue({
     data: configSummaryFixture, isLoading: false, error: null,
   } as unknown as ReturnType<typeof useDashboardSummary>);
@@ -62,12 +62,44 @@ describe("DashboardPage", () => {
     expect(within(memory).queryByText("0")).not.toBeInTheDocument();
   });
 
-  it("展示解析来源分布、上游延迟与数据面摘要卡片", () => {
+  it("展示平均响应时间、上游平均响应、来源分布、上游响应、排行榜与数据面摘要", () => {
     renderDashboard();
     expect(screen.getByRole("img", { name: /QPS 与 RPM 请求趋势/ })).toBeInTheDocument();
+    const clientLatency = screen.getByRole("group", { name: "平均响应时间" });
+    expect(within(clientLatency).getByText("2.34")).toBeInTheDocument();
+    expect(within(clientLatency).getByText("ms")).toBeInTheDocument();
+    const upstreamLatency = screen.getByRole("group", { name: "上游平均响应" });
+    expect(within(upstreamLatency).getByText("28.4")).toBeInTheDocument();
+    expect(upstreamLatency).toHaveTextContent("42 次");
     expect(screen.getByRole("region", { name: "解析来源分布" })).toHaveTextContent("84.5%");
-    expect(screen.getByRole("region", { name: "上游延迟" })).toHaveTextContent("secure-dns");
+    expect(screen.getByRole("region", { name: "上游响应" })).toHaveTextContent("secure-dns");
     expect(screen.getByRole("region", { name: "数据面摘要" })).toHaveTextContent("2/2");
+    expect(screen.getByRole("region", { name: "客户端请求数排行" })).toHaveTextContent("desktop");
+    expect(screen.getByRole("region", { name: "域名查询排行" })).toHaveTextContent("api.github.com");
+  });
+
+  it("详情库回退内存统计时显示温和提示，接口错误时显式展示告警不伪装空数据", () => {
+    vi.mocked(useServiceOverview).mockReturnValue({
+      data: { ...serviceOverviewFixture, data_source: "memory_fallback", detail_status: "disabled" },
+      isLoading: false,
+      isFetching: false,
+      error: null,
+      refetch: vi.fn(),
+    } as unknown as ReturnType<typeof useServiceOverview>);
+    const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    const wrap = () => <QueryClientProvider client={client}><DashboardPage /></QueryClientProvider>;
+    const { rerender } = render(wrap());
+    expect(screen.getByRole("note")).toHaveTextContent("进程内存实时统计");
+
+    vi.mocked(useServiceOverview).mockReturnValue({
+      data: undefined,
+      isLoading: false,
+      isFetching: false,
+      error: new Error("503"),
+      refetch: vi.fn(),
+    } as unknown as ReturnType<typeof useServiceOverview>);
+    rerender(wrap());
+    expect(screen.getByRole("alert")).toHaveTextContent("统计报表加载失败");
   });
 
   it("CPU 卡片按进程百分比显示，不可用时保留原因和单位口径", () => {

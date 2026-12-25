@@ -34,8 +34,17 @@ const delta = (overrides: Partial<ServiceMetricsDelta> = {}): ServiceMetricsDelt
   online_clients: serviceMetricsFixture.online_clients,
   rss_bytes: serviceMetricsFixture.rss_bytes,
   cpu_percent: serviceMetricsFixture.cpu_percent,
+  client_avg_response_ms: serviceMetricsFixture.client_avg_response_ms,
+  client_avg_response_10m_ms: serviceMetricsFixture.client_avg_response_10m_ms,
+  upstream_avg_response_ms: serviceMetricsFixture.upstream_avg_response_ms,
+  upstream_avg_response_10m_ms: serviceMetricsFixture.upstream_avg_response_10m_ms,
+  upstream_requests_60s: serviceMetricsFixture.upstream_requests_60s,
+  upstream_requests_10m: serviceMetricsFixture.upstream_requests_10m,
+  upstream_success_rate_60s: serviceMetricsFixture.upstream_success_rate_60s,
   qps_samples: [],
   rpm_samples: [],
+  client_latency_samples: [],
+  upstream_latency_samples: [],
   ...overrides,
 });
 
@@ -117,5 +126,28 @@ describe("applyMetricsDelta", () => {
     if (outcome.status !== "applied") return;
     expect(outcome.metrics.sampled_at_ms).toBe(base);
     expect(outcome.metrics.qps_trend).toEqual(baseline.qps_trend);
+  });
+
+  it("增量帧正确拼接客户端与上游延迟趋势样本并更新延迟标量", () => {
+    const baseline: ServiceMetrics = {
+      ...snapshot(seconds(base - 2_000, 2), base - 1_000),
+      client_latency_trend: [sample(base - 2_000, 1.5), sample(base - 1_000, 2.0)],
+      upstream_latency_trend: [sample(base - 2_000, 20), sample(base - 1_000, 25)],
+    };
+    const outcome = applyMetricsDelta(baseline, delta({
+      sampled_at_ms: base,
+      client_avg_response_ms: { state: "available", value: 3.2 },
+      upstream_avg_response_ms: { state: "available", value: 35.4 },
+      upstream_requests_60s: 18,
+      qps_samples: [sample(base, 5)],
+      client_latency_samples: [sample(base, 3.2)],
+      upstream_latency_samples: [sample(base, 35.4)],
+    }));
+    expect(outcome.status).toBe("applied");
+    if (outcome.status !== "applied") return;
+    expect(outcome.metrics.client_avg_response_ms).toEqual({ state: "available", value: 3.2 });
+    expect(outcome.metrics.upstream_requests_60s).toBe(18);
+    expect(outcome.metrics.client_latency_trend.at(-1)?.value).toEqual({ state: "available", value: 3.2 });
+    expect(outcome.metrics.upstream_latency_trend.at(-1)?.value).toEqual({ state: "available", value: 35.4 });
   });
 });

@@ -83,6 +83,10 @@ impl ManagementQueryService {
         Arc::clone(&self.detail_store)
     }
 
+    pub(super) fn metrics(&self) -> Arc<MetricsOwner> {
+        Arc::clone(&self.metrics)
+    }
+
     pub(super) fn coordinator(&self) -> Arc<RuntimeCoordinator> {
         Arc::clone(&self.coordinator)
     }

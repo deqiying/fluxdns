@@ -1,4 +1,5 @@
 import { useEffect, useMemo, useRef, useState, type KeyboardEvent, type PointerEvent } from "react";
+import { Segmented } from "antd";
 import { Clock3 } from "lucide-react";
 import type { ServiceMetrics } from "./api";
 import { TREND_WINDOW_MS, type RateSample, type RateTrend } from "./rateTrend";
@@ -14,32 +15,45 @@ const PLOT_HEIGHT = HEIGHT - TOP - BOTTOM;
 /** 逐秒序列允许的最大相邻采样间隔，更宽的间隔按缺口处理。 */
 const SAMPLE_GAP_MS = 1_500;
 
-/** 双折线共享逐秒时间轴、各用独立的整数计数线性刻度；RPM 由页面推导的过去 60 秒请求数给出，缺口不插值，键盘和指针共用选点状态。 */
+type ChartMode = "rate" | "latency";
+
+/** 双模式实时趋势图：支持「请求趋势」(QPS/RPM) 与「响应延迟」(客户端均耗/上游均耗)，共享逐秒时间轴与缺口断线语义。 */
 export function MetricsTrendChart({ metrics, rateTrend }: { metrics: ServiceMetrics; rateTrend: RateTrend }) {
   const { timeZone } = useServerTimeZone();
   const formatTime = (at: number) => formatTimeParts(at, timeZone).time;
   const plotRef = useRef<HTMLDivElement>(null);
   const [width, setWidth] = useState(1000);
+  const [mode, setMode] = useState<ChartMode>("rate");
   const plotWidth = width - LEFT - RIGHT;
   const startAt = metrics.sampled_at_ms - TREND_WINDOW_MS;
   const endAt = metrics.sampled_at_ms;
+
+  const leftSeries = mode === "rate" ? rateTrend.qps : metrics.client_latency_trend;
+  const rightSeries = mode === "rate" ? rateTrend.rpm : metrics.upstream_latency_trend;
+
   const timeline = useMemo(
-    () => [...new Set([...rateTrend.qps, ...rateTrend.rpm].map(({ at_ms }) => at_ms))]
+    () => [...new Set([...leftSeries, ...rightSeries].map(({ at_ms }) => at_ms))]
       .filter((at) => at >= startAt && at <= endAt).sort((a, b) => a - b),
-    [rateTrend.qps, rateTrend.rpm, startAt, endAt],
+    [leftSeries, rightSeries, startAt, endAt],
   );
   const [selectedAt, setSelectedAt] = useState<number | undefined>(() => timeline.at(-1));
   const [followLatest, setFollowLatest] = useState(true);
   const [showTooltip, setShowTooltip] = useState(false);
-  const [showQps, setShowQps] = useState(true);
-  const [showRpm, setShowRpm] = useState(true);
-  const qpsMax = axisMaximum(rateTrend.qps, startAt, endAt);
-  const rpmMax = axisMaximum(rateTrend.rpm, startAt, endAt);
+  const [showLeft, setShowLeft] = useState(true);
+  const [showRight, setShowRight] = useState(true);
+
+  const leftMax = mode === "rate"
+    ? axisMaximum(leftSeries, startAt, endAt)
+    : latencyAxisMaximum(leftSeries, startAt, endAt);
+  const rightMax = mode === "rate"
+    ? axisMaximum(rightSeries, startAt, endAt)
+    : latencyAxisMaximum(rightSeries, startAt, endAt);
+
   const selected = timeline.length === 0 ? undefined : followLatest || selectedAt === undefined ? timeline.at(-1) : nearestTime(timeline, selectedAt);
   const selectedX = selected === undefined ? 0 : xPosition(selected, startAt, endAt, width);
-  const qpsSelected = nearestSample(rateTrend.qps, selected, startAt, endAt);
-  const rpmSelected = nearestSample(rateTrend.rpm, selected, startAt, endAt);
-  const hasValues = [...rateTrend.qps, ...rateTrend.rpm].some((sample) => sample.at_ms >= startAt && sample.at_ms <= endAt && sample.value.state === "available");
+  const leftSelected = nearestSample(leftSeries, selected, startAt, endAt);
+  const rightSelected = nearestSample(rightSeries, selected, startAt, endAt);
+  const hasValues = [...leftSeries, ...rightSeries].some((sample) => sample.at_ms >= startAt && sample.at_ms <= endAt && sample.value.state === "available");
   const ticks = axisTicks(startAt, endAt, width);
 
   useEffect(() => {
@@ -80,6 +94,13 @@ export function MetricsTrendChart({ metrics, rateTrend }: { metrics: ServiceMetr
     setSelectedAt(timeline[index]);
   };
 
+  const leftToneClass = mode === "rate" ? "qps" : "client-latency";
+  const rightToneClass = mode === "rate" ? "rpm" : "upstream-latency";
+  const leftLabel = mode === "rate" ? "QPS" : "客户端均耗";
+  const rightLabel = mode === "rate" ? "RPM" : "上游均耗";
+  const leftSub = mode === "rate" ? "请求/秒 · 左轴" : "ms · 左轴";
+  const rightSub = mode === "rate" ? "请求/分钟 · 右轴" : "ms · 右轴";
+
   return (
     <div
       className="metrics-chart"
@@ -91,57 +112,88 @@ export function MetricsTrendChart({ metrics, rateTrend }: { metrics: ServiceMetr
       onPointerLeave={(event) => {
         if (document.activeElement !== event.currentTarget) { setFollowLatest(true); setShowTooltip(false); }
       }}
-      aria-label={selected === undefined ? "最近十分钟没有趋势样本" : selectedLabel(selected, qpsSelected, rpmSelected, timeZone)}
+      aria-label={selected === undefined ? "最近十分钟没有趋势样本" : selectedLabel(mode, selected, leftSelected, rightSelected, timeZone)}
     >
       <div className="metrics-chart-heading">
         <div className="metrics-chart-title">
-          <h3>请求趋势</h3>
+          <h3>{mode === "rate" ? "请求趋势" : "响应延迟"}</h3>
+          <Segmented
+            size="small"
+            value={mode}
+            options={[
+              { label: "请求速率", value: "rate" },
+              { label: "响应延迟", value: "latency" },
+            ]}
+            onChange={(value) => {
+              setMode(value as ChartMode);
+              setShowLeft(true);
+              setShowRight(true);
+              setFollowLatest(true);
+            }}
+          />
           <span className="metrics-chart-range"><Clock3 size={13} aria-hidden="true" />{formatTime(startAt)} – {formatTime(endAt)} {timeZoneLabel(timeZone, endAt)}</span>
         </div>
         <div className="metrics-chart-legends">
           <button
             type="button"
-            className={`metrics-chart-legend metrics-chart-legend-btn${showQps ? " active" : " muted"}`}
-            aria-pressed={showQps}
-            onClick={() => { if (!showQps || showRpm) setShowQps((v) => !v); }}
+            className={`metrics-chart-legend metrics-chart-legend-btn${showLeft ? " active" : " muted is-hidden"}`}
+            aria-pressed={showLeft}
+            onClick={() => { if (!showLeft || showRight) setShowLeft((v) => !v); }}
           >
-            <i className="qps" /><strong>QPS</strong><span>请求/秒 · 左轴</span>
+            <i className={leftToneClass} /><strong>{leftLabel}</strong><span>{leftSub}</span>
           </button>
           <button
             type="button"
-            className={`metrics-chart-legend metrics-chart-legend-btn${showRpm ? " active" : " muted"}`}
-            aria-pressed={showRpm}
-            onClick={() => { if (!showRpm || showQps) setShowRpm((v) => !v); }}
+            className={`metrics-chart-legend metrics-chart-legend-btn${showRight ? " active" : " muted is-hidden"}`}
+            aria-pressed={showRight}
+            onClick={() => { if (!showRight || showLeft) setShowRight((v) => !v); }}
           >
-            <i className="rpm" /><strong>RPM</strong><span>请求/分钟 · 右轴</span>
+            <i className={rightToneClass} /><strong>{rightLabel}</strong><span>{rightSub}</span>
           </button>
         </div>
       </div>
       <div className="metrics-chart-plot" ref={plotRef}>
         <svg viewBox={`0 0 ${width} ${HEIGHT}`} role="img" aria-labelledby="metrics-chart-title metrics-chart-description" onPointerMove={selectFromPointer} onPointerDown={selectFromPointer}>
-          <title id="metrics-chart-title">QPS 与 RPM 请求趋势</title>
-          <desc id="metrics-chart-description">最近十分钟 {timeZone} 时间轴，逐秒一个采样点；左轴 QPS 为每秒请求量，右轴 RPM 为过去 60 秒的请求数，均为线性刻度，刻度值取整数（两轴都是请求计数）；缺口处不连接，快照自带窗口起点前的 60 秒前瞻样本，因此最左一分钟同样绘制 RPM，只有服务启动不足 660 秒时才按不可用处理。方向键按秒选择采样点，Home 和 End 跳转首尾。</desc>
+          <title id="metrics-chart-title">{mode === "rate" ? "QPS 与 RPM 请求趋势" : "客户端与上游响应延迟趋势"}</title>
+          <desc id="metrics-chart-description">
+            {mode === "rate"
+              ? `最近十分钟 ${timeZone} 时间轴，逐秒一个采样点；左轴 QPS 为每秒请求量，右轴 RPM 为过去 60 秒的请求数，均为线性刻度，刻度值取整数（两轴都是请求计数）；缺口处不连接，快照自带窗口起点前的 60 秒前瞻样本，因此最左一分钟同样绘制 RPM，只有服务启动不足 660 秒时才按不可用处理。方向键按秒选择采样点，Home 和 End 跳转首尾。`
+              : `最近十分钟 ${timeZone} 时间轴，逐秒一个采样点；左轴为客户端平均响应时间（ms），右轴为上游平均响应时间（ms）；无请求秒或无回源秒保持断开不插值。`}
+          </desc>
           {[0, 1, 2, 3, 4].map((step) => {
             const y = TOP + PLOT_HEIGHT * step / 4;
             return <line key={step} className="metrics-chart-grid" x1={LEFT} x2={width - RIGHT} y1={y} y2={y} />;
           })}
           {[0, 1, 2, 3, 4].map((step) => {
             const y = TOP + PLOT_HEIGHT * step / 4 + 4;
+            const leftVal = leftMax * (4 - step) / 4;
+            const rightVal = rightMax * (4 - step) / 4;
             return (
               <g key={step}>
-                {showQps ? <text className="metrics-chart-axis metrics-chart-axis-qps" x={LEFT - 10} y={y} textAnchor="end">{formatAxis(qpsMax * (4 - step) / 4)}</text> : null}
-                {showRpm ? <text className="metrics-chart-axis metrics-chart-axis-rpm" x={width - RIGHT + 10} y={y}>{formatAxis(rpmMax * (4 - step) / 4)}</text> : null}
+                {showLeft ? (
+                  <text className={`metrics-chart-axis metrics-chart-axis-${leftToneClass}`} x={LEFT - 10} y={y} textAnchor="end">
+                    {mode === "rate" ? formatAxis(leftVal) : formatLatencyAxis(leftVal)}
+                  </text>
+                ) : null}
+                {showRight ? (
+                  <text className={`metrics-chart-axis metrics-chart-axis-${rightToneClass}`} x={width - RIGHT + 10} y={y}>
+                    {mode === "rate" ? formatAxis(rightVal) : formatLatencyAxis(rightVal)}
+                  </text>
+                ) : null}
               </g>
             );
           })}
-          {showQps ? seriesPaths(rateTrend.qps, startAt, endAt, qpsMax, width).map((path, index) => (
-            <path key={`qps-${index}`} className="metrics-chart-qps-line" d={path} />
+          {showLeft ? seriesPaths(leftSeries, startAt, endAt, leftMax, width).map((path, index) => (
+            <path key={`left-${index}`} className={`metrics-chart-${leftToneClass}-line`} d={path} />
           )) : null}
-          {showRpm ? seriesPaths(rateTrend.rpm, startAt, endAt, rpmMax, width).map((path, index) => (
-            <path key={`rpm-${index}`} className="metrics-chart-rpm-line" d={path} />
+          {showRight ? seriesPaths(rightSeries, startAt, endAt, rightMax, width).map((path, index) => (
+            <path key={`right-${index}`} className={`metrics-chart-${rightToneClass}-line`} d={path} />
           )) : null}
           {selected !== undefined && showTooltip ? <line className="metrics-chart-cursor" x1={selectedX} x2={selectedX} y1={TOP} y2={TOP + PLOT_HEIGHT} /> : null}
-          {showTooltip ? [{ sample: qpsSelected, maximum: qpsMax, name: "qps", visible: showQps }, { sample: rpmSelected, maximum: rpmMax, name: "rpm", visible: showRpm }]
+          {showTooltip ? [
+            { sample: leftSelected, maximum: leftMax, name: leftToneClass, visible: showLeft },
+            { sample: rightSelected, maximum: rightMax, name: rightToneClass, visible: showRight },
+          ]
             .filter(({ visible }) => visible)
             .map(({ sample, maximum, name }) => sample?.value.state === "available" ? (
               <circle key={name} className={`metrics-chart-point metrics-chart-point-${name}`} cx={xPosition(sample.at_ms, startAt, endAt, width)} cy={TOP + PLOT_HEIGHT - sample.value.value / maximum * PLOT_HEIGHT} r={4} />
@@ -153,8 +205,8 @@ export function MetricsTrendChart({ metrics, rateTrend }: { metrics: ServiceMetr
         {showTooltip && selected !== undefined ? (
           <div className="metrics-chart-tooltip" style={{ left: Math.max(100, Math.min(width - 100, selectedX)) }}>
             <strong>{formatTime(selected)} {timeZoneLabel(timeZone, selected)}</strong>
-            {showQps ? <span><i className="qps" /><span>QPS</span><b>{formatSample(qpsSelected)}</b></span> : null}
-            {showRpm ? <span><i className="rpm" /><span>RPM</span><b>{formatSample(rpmSelected)}</b></span> : null}
+            {showLeft ? <span><i className={leftToneClass} /><span>{leftLabel}</span><b>{formatModeSample(mode, leftSelected)}</b></span> : null}
+            {showRight ? <span><i className={rightToneClass} /><span>{rightLabel}</span><b>{formatModeSample(mode, rightSelected)}</b></span> : null}
           </div>
         ) : null}
         {!hasValues ? <div className="metrics-chart-empty">{timeline.length === 0 ? "最近十分钟暂无趋势样本" : "趋势样本暂不可用，等待有效采样"}</div> : null}
@@ -178,6 +230,15 @@ function axisMaximum(samples: RateSample[], startAt: number, endAt: number): num
   const peak = Math.max(0, ...samples.flatMap(({ value, at_ms }) => value.state === "available" && at_ms >= startAt && at_ms <= endAt ? [value.value] : []));
   // 没有可用样本时同样给出最小整数轴 0–4：回退到 0–1 会显示 0.25/0.5/0.75 这类不存在于计数序列的小数刻度。
   return integerStep(Math.max(1, Math.ceil(peak)) / AXIS_INTERVALS) * AXIS_INTERVALS;
+}
+
+/** 延迟轴上限（毫秒）：支持亚毫秒和十毫秒级平滑刻度，避免全 0 或过密小数。 */
+function latencyAxisMaximum(samples: RateSample[], startAt: number, endAt: number): number {
+  const peak = Math.max(0, ...samples.flatMap(({ value, at_ms }) => value.state === "available" && at_ms >= startAt && at_ms <= endAt ? [value.value] : []));
+  const rawStep = Math.max(0.25, peak / AXIS_INTERVALS);
+  const magnitude = 10 ** Math.floor(Math.log10(rawStep));
+  const step = AXIS_STEP_MULTIPLIERS.map((m) => m * magnitude).find((c) => c >= rawStep) ?? 10 * magnitude;
+  return step * AXIS_INTERVALS;
 }
 
 /** 取不小于 value 的最小易读整数刻度：21.5 → 25、3.2 → 4、0.25 → 1。 */
@@ -244,10 +305,25 @@ function formatSample(sample: RateSample | undefined): string {
   return new Intl.NumberFormat("zh-CN", { maximumFractionDigits: 2 }).format(sample.value.value);
 }
 
+function formatModeSample(mode: ChartMode, sample: RateSample | undefined): string {
+  if (!sample || sample.value.state !== "available") return "暂不可用";
+  const formatted = new Intl.NumberFormat("zh-CN", { maximumFractionDigits: 2 }).format(sample.value.value);
+  return mode === "latency" ? `${formatted} ms` : formatted;
+}
+
 function formatAxis(value: number): string {
   return new Intl.NumberFormat("zh-CN", { maximumSignificantDigits: 3, notation: value >= 10_000 ? "compact" : "standard" }).format(value);
 }
 
-function selectedLabel(at: number, qps: RateSample | undefined, rpm: RateSample | undefined, timeZone: string): string {
-  return `${formatTimeParts(at, timeZone).time} ${timeZoneLabel(timeZone, at)}，QPS ${formatSample(qps)}，RPM ${formatSample(rpm)}`;
+function formatLatencyAxis(value: number): string {
+  if (value === 0) return "0";
+  return `${new Intl.NumberFormat("zh-CN", { maximumFractionDigits: value < 10 ? 1 : 0 }).format(value)}ms`;
+}
+
+function selectedLabel(mode: ChartMode, at: number, left: RateSample | undefined, right: RateSample | undefined, timeZone: string): string {
+  const prefix = `${formatTimeParts(at, timeZone).time} ${timeZoneLabel(timeZone, at)}`;
+  if (mode === "rate") {
+    return `${prefix}，QPS ${formatSample(left)}，RPM ${formatSample(right)}`;
+  }
+  return `${prefix}，客户端均耗 ${formatModeSample("latency", left)}，上游均耗 ${formatModeSample("latency", right)}`;
 }

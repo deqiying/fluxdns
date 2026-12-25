@@ -10,6 +10,8 @@ export type RateSample = Schemas["RateSample"];
  * 最近十分钟窗口加 60 秒前瞻，便于图表推导窗口最左一分钟的 RPM。
  */
 export const SERIES_SECONDS = 660;
+/** 本地逐秒延迟序列上限：与最近十分钟绘图窗口一致。 */
+export const SERIES_LATENCY_SECONDS = 600;
 /** 本地分钟序列上限，与 `rpm_trend` 的 `maxItems` 一致。 */
 export const SERIES_MINUTES = 10;
 
@@ -27,6 +29,8 @@ export function applyMetricsSnapshot(snapshot: ServiceMetrics): ServiceMetrics {
     ...snapshot,
     qps_trend: snapshot.qps_trend.slice(-SERIES_SECONDS),
     rpm_trend: snapshot.rpm_trend.slice(-SERIES_MINUTES),
+    client_latency_trend: snapshot.client_latency_trend.slice(-SERIES_LATENCY_SECONDS),
+    upstream_latency_trend: snapshot.upstream_latency_trend.slice(-SERIES_LATENCY_SECONDS),
   };
 }
 
@@ -48,7 +52,12 @@ export function applyMetricsDelta(
   if (firstAt !== undefined && lastAt !== undefined && firstAt !== lastAt + 1_000) {
     return { status: "resync", reason: "gap" };
   }
-  if (!isContiguous(delta.qps_samples, 1_000) || !isContiguous(delta.rpm_samples, 60_000)) {
+  if (
+    !isContiguous(delta.qps_samples, 1_000)
+    || !isContiguous(delta.rpm_samples, 60_000)
+    || !isContiguous(delta.client_latency_samples, 1_000)
+    || !isContiguous(delta.upstream_latency_samples, 1_000)
+  ) {
     return { status: "resync", reason: "gap" };
   }
   return {
@@ -60,8 +69,17 @@ export function applyMetricsDelta(
       online_clients: delta.online_clients,
       rss_bytes: delta.rss_bytes,
       cpu_percent: delta.cpu_percent,
+      client_avg_response_ms: delta.client_avg_response_ms,
+      client_avg_response_10m_ms: delta.client_avg_response_10m_ms,
+      upstream_avg_response_ms: delta.upstream_avg_response_ms,
+      upstream_avg_response_10m_ms: delta.upstream_avg_response_10m_ms,
+      upstream_requests_60s: delta.upstream_requests_60s,
+      upstream_requests_10m: delta.upstream_requests_10m,
+      upstream_success_rate_60s: delta.upstream_success_rate_60s,
       qps_trend: [...baseline.qps_trend, ...delta.qps_samples].slice(-SERIES_SECONDS),
       rpm_trend: [...baseline.rpm_trend, ...delta.rpm_samples].slice(-SERIES_MINUTES),
+      client_latency_trend: [...baseline.client_latency_trend, ...delta.client_latency_samples].slice(-SERIES_LATENCY_SECONDS),
+      upstream_latency_trend: [...baseline.upstream_latency_trend, ...delta.upstream_latency_samples].slice(-SERIES_LATENCY_SECONDS),
     },
   };
 }

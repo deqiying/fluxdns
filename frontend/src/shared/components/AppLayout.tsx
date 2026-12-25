@@ -115,6 +115,7 @@ export function AppLayout() {
             const count = route.modules.length === 1 ? moduleCounts.get(route.modules[0]) : undefined;
             return {
               key: route.path,
+              title: route.title,
               icon: <Icon size={16} strokeWidth={1.85} aria-hidden="true" />,
               label: (
                 <span className="fx-nav-label">
@@ -154,7 +155,13 @@ export function AppLayout() {
 
   const accountPanel = (compact = false) => (
     <div className={`sidebar-account${compact ? " sidebar-account-compact" : ""}`}>
-      <Avatar size={28}>{userInitial}</Avatar>
+      {compact ? (
+        <Tooltip title={userName} placement="right">
+          <Avatar size={28}>{userInitial}</Avatar>
+        </Tooltip>
+      ) : (
+        <Avatar size={28}>{userInitial}</Avatar>
+      )}
       {!compact ? (
         <div className="sidebar-account-copy">
           <Typography.Text ellipsis title={userName}>{userName}</Typography.Text>

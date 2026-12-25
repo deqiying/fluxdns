@@ -8,6 +8,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use sha2::{Digest, Sha256};
 
+use super::analytics::{RealtimeAnalytics, RealtimeResolutionSample};
 use super::contract::MemoryOsSample;
 use super::contract::{
     DecimalU64, HostEnvironment, MAX_ONLINE_IDENTITIES, Measurement, ProcessMetrics, RateSample,
@@ -54,18 +55,30 @@ impl MetricsCursor {
     }
 }
 
-/// 三张标量卡片的当前值；快照与增量帧共用，避免两条路径对窗口口径产生偏差。
+/// 标量卡片的当前值；快照与增量帧共用，避免两条路径对窗口口径产生偏差。
 #[derive(Clone, Debug)]
 struct RequestScalars {
     qps: Measurement<f64>,
     rpm: Measurement<f64>,
     online_clients: Measurement<u32>,
+    client_avg_response_ms: Measurement<f64>,
+    client_avg_response_10m_ms: Measurement<f64>,
+    upstream_avg_response_ms: Measurement<f64>,
+    upstream_avg_response_10m_ms: Measurement<f64>,
+    upstream_requests_60s: u64,
+    upstream_requests_10m: u64,
+    upstream_success_rate_60s: Option<f64>,
 }
 
 #[derive(Clone, Copy, Debug, Default)]
 struct RequestBucket {
     second: u64,
     count: u64,
+    client_response_count: u64,
+    client_response_us_sum: u64,
+    upstream_request_count: u64,
+    upstream_success_count: u64,
+    upstream_duration_us_sum: u64,
     occupied: bool,
 }
 
@@ -132,6 +145,7 @@ pub(crate) struct MetricsOwner {
     started_instant: Instant,
     host: HostEnvironment,
     requests: Mutex<RequestState>,
+    analytics: Mutex<RealtimeAnalytics>,
     process: RwLock<ProcessSnapshot>,
     memory_history: Mutex<MemoryHistory>,
     memory_sources: OnceLock<Arc<MemoryRuntimeSources>>,
@@ -154,6 +168,7 @@ impl MetricsOwner {
             // 主机信息在进程生命周期内不变，只在 owner 构造时读一次，避免请求路径重复触碰 OS API。
             host: host_environment(),
             requests: Mutex::new(RequestState::default()),
+            analytics: Mutex::new(RealtimeAnalytics::default()),
             process: RwLock::new(ProcessSnapshot::warming(
                 unix_millis(started_at),
                 started_instant,
@@ -236,8 +251,8 @@ impl MetricsOwner {
         if !bucket.occupied || bucket.second != second {
             *bucket = RequestBucket {
                 second,
-                count: 0,
                 occupied: true,
+                ..RequestBucket::default()
             };
         }
         bucket.count = bucket.count.saturating_add(1);
@@ -255,6 +270,106 @@ impl MetricsOwner {
         } else {
             state.online_gap_until = Some(second.saturating_add(ONLINE_WINDOW_SECONDS));
         }
+    }
+
+    /// 记录一次成功写回客户端的端到端响应耗时（微秒）。
+    pub(crate) fn record_client_response(&self, duration_us: u64) {
+        self.record_client_response_at(Instant::now(), duration_us);
+    }
+
+    fn record_client_response_at(&self, now: Instant, duration_us: u64) {
+        let second = self.elapsed_seconds(now);
+        let mut state = self
+            .requests
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let bucket = &mut state.buckets[second as usize % REQUEST_BUCKET_COUNT];
+        if !bucket.occupied || bucket.second != second {
+            *bucket = RequestBucket {
+                second,
+                occupied: true,
+                ..RequestBucket::default()
+            };
+        }
+        bucket.client_response_count = bucket.client_response_count.saturating_add(1);
+        bucket.client_response_us_sum = bucket.client_response_us_sum.saturating_add(duration_us);
+    }
+
+    /// 记录一次真实发往上游的往返耗时（含前台回源与后台乐观刷新）。
+    pub(crate) fn record_upstream_exchange(
+        &self,
+        upstream_name: &str,
+        duration_us: u64,
+        succeeded: bool,
+    ) {
+        self.record_upstream_exchange_at(
+            Instant::now(),
+            unix_millis(SystemTime::now()),
+            upstream_name,
+            duration_us,
+            succeeded,
+        );
+    }
+
+    fn record_upstream_exchange_at(
+        &self,
+        now: Instant,
+        now_ms: u64,
+        upstream_name: &str,
+        duration_us: u64,
+        succeeded: bool,
+    ) {
+        let second = self.elapsed_seconds(now);
+        {
+            let mut state = self
+                .requests
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let bucket = &mut state.buckets[second as usize % REQUEST_BUCKET_COUNT];
+            if !bucket.occupied || bucket.second != second {
+                *bucket = RequestBucket {
+                    second,
+                    occupied: true,
+                    ..RequestBucket::default()
+                };
+            }
+            bucket.upstream_request_count = bucket.upstream_request_count.saturating_add(1);
+            if succeeded {
+                bucket.upstream_success_count = bucket.upstream_success_count.saturating_add(1);
+            }
+            bucket.upstream_duration_us_sum =
+                bucket.upstream_duration_us_sum.saturating_add(duration_us);
+        }
+        let mut analytics = self
+            .analytics
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        analytics.record_upstream_exchange(now_ms, upstream_name, duration_us, succeeded);
+    }
+
+    /// 记录一次解析完成事件到进程内实时报表分析器（独立于 SQLite 详情开关）。
+    pub(crate) fn record_resolution_analytics(&self, sample: &RealtimeResolutionSample<'_>) {
+        let mut analytics = self
+            .analytics
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        analytics.record_resolution(sample);
+    }
+
+    /// 导出进程内实时聚合报表，用于详情关闭或分片读取异常时的自动无缝回退。
+    pub(crate) fn realtime_overview(
+        &self,
+        window: &str,
+        now_ms: u64,
+        top: usize,
+        client_group: &str,
+        domain_tab: &str,
+    ) -> crate::storage::DetailOverviewAggregate {
+        let analytics = self
+            .analytics
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        analytics.snapshot(window, now_ms, top, client_group, domain_tab)
     }
 
     pub(crate) fn service_metrics(&self) -> ServiceMetrics {
@@ -308,6 +423,13 @@ impl MetricsOwner {
                 now,
                 elapsed,
             ),
+            client_avg_response_ms: scalars.client_avg_response_ms,
+            client_avg_response_10m_ms: scalars.client_avg_response_10m_ms,
+            upstream_avg_response_ms: scalars.upstream_avg_response_ms,
+            upstream_avg_response_10m_ms: scalars.upstream_avg_response_10m_ms,
+            upstream_requests_60s: scalars.upstream_requests_60s,
+            upstream_requests_10m: scalars.upstream_requests_10m,
+            upstream_success_rate_60s: scalars.upstream_success_rate_60s,
             qps_trend: second_samples(
                 &state,
                 self.started_at,
@@ -319,6 +441,18 @@ impl MetricsOwner {
                 self.started_at,
                 completed_minutes.saturating_sub(completed_minutes.min(RPM_TREND_MINUTES)),
                 completed_minutes,
+            ),
+            client_latency_trend: second_client_latency_samples(
+                &state,
+                self.started_at,
+                elapsed.saturating_sub(elapsed.min(REQUEST_WINDOW_SECONDS)),
+                elapsed,
+            ),
+            upstream_latency_trend: second_upstream_latency_samples(
+                &state,
+                self.started_at,
+                elapsed.saturating_sub(elapsed.min(REQUEST_WINDOW_SECONDS)),
+                elapsed,
             ),
         };
         (metrics, MetricsCursor::at(elapsed))
@@ -363,8 +497,27 @@ impl MetricsOwner {
                 now,
                 elapsed,
             ),
+            client_avg_response_ms: scalars.client_avg_response_ms,
+            client_avg_response_10m_ms: scalars.client_avg_response_10m_ms,
+            upstream_avg_response_ms: scalars.upstream_avg_response_ms,
+            upstream_avg_response_10m_ms: scalars.upstream_avg_response_10m_ms,
+            upstream_requests_60s: scalars.upstream_requests_60s,
+            upstream_requests_10m: scalars.upstream_requests_10m,
+            upstream_success_rate_60s: scalars.upstream_success_rate_60s,
             qps_samples: second_samples(&state, self.started_at, next_second, elapsed),
             rpm_samples: minute_samples(&state, self.started_at, next_minute, completed_minutes),
+            client_latency_samples: second_client_latency_samples(
+                &state,
+                self.started_at,
+                next_second,
+                elapsed,
+            ),
+            upstream_latency_samples: second_upstream_latency_samples(
+                &state,
+                self.started_at,
+                next_second,
+                elapsed,
+            ),
         };
         Some((delta, MetricsCursor::at(elapsed)))
     }
@@ -525,7 +678,47 @@ fn window_measurement(elapsed: u64, window: u64, value: f64) -> Measurement<f64>
     }
 }
 
-/// 三张标量卡片与两条趋势共用同一把锁内的秒桶视图；在线身份同时按 60 秒窗口清理。
+fn sum_client_latency_window(state: &RequestState, now: u64, window_seconds: u64) -> (u64, u64) {
+    let first = now.saturating_sub(window_seconds.saturating_sub(1));
+    state
+        .buckets
+        .iter()
+        .filter(|bucket| bucket.occupied && bucket.second >= first && bucket.second <= now)
+        .fold((0_u64, 0_u64), |(cnt, sum), bucket| {
+            (
+                cnt.saturating_add(bucket.client_response_count),
+                sum.saturating_add(bucket.client_response_us_sum),
+            )
+        })
+}
+
+fn sum_upstream_window(state: &RequestState, now: u64, window_seconds: u64) -> (u64, u64, u64) {
+    let first = now.saturating_sub(window_seconds.saturating_sub(1));
+    state
+        .buckets
+        .iter()
+        .filter(|bucket| bucket.occupied && bucket.second >= first && bucket.second <= now)
+        .fold((0_u64, 0_u64, 0_u64), |(cnt, ok, sum), bucket| {
+            (
+                cnt.saturating_add(bucket.upstream_request_count),
+                ok.saturating_add(bucket.upstream_success_count),
+                sum.saturating_add(bucket.upstream_duration_us_sum),
+            )
+        })
+}
+
+fn avg_latency_measurement(count: u64, sum_us: u64, elapsed: u64) -> Measurement<f64> {
+    if count == 0 {
+        unavailable(UnavailableReason::Warmup, Some(elapsed))
+    } else {
+        let ms = (sum_us as f64) / (count as f64) / 1_000.0;
+        Measurement::Available {
+            value: (ms * 100.0).round() / 100.0,
+        }
+    }
+}
+
+/// 标量卡片与趋势共用同一把锁内的秒桶视图；在线身份同时按 60 秒窗口清理。
 fn request_scalars(state: &mut RequestState, elapsed: u64) -> RequestScalars {
     state
         .online
@@ -552,11 +745,86 @@ fn request_scalars(state: &mut RequestState, elapsed: u64) -> RequestScalars {
             value: u32::try_from(state.online.len()).unwrap_or(u32::MAX),
         }
     };
+    let (client_cnt_60, client_us_60) =
+        sum_client_latency_window(state, elapsed, QPS_WINDOW_SECONDS);
+    let (client_cnt_600, client_us_600) =
+        sum_client_latency_window(state, elapsed, RPM_WINDOW_SECONDS);
+    let (up_cnt_60, up_ok_60, up_us_60) = sum_upstream_window(state, elapsed, QPS_WINDOW_SECONDS);
+    let (up_cnt_600, _, up_us_600) = sum_upstream_window(state, elapsed, RPM_WINDOW_SECONDS);
+    let upstream_success_rate_60s = (up_cnt_60 > 0).then(|| {
+        let pct = (up_ok_60 as f64) * 100.0 / (up_cnt_60 as f64);
+        (pct * 10.0).round() / 10.0
+    });
     RequestScalars {
         qps,
         rpm,
         online_clients,
+        client_avg_response_ms: avg_latency_measurement(client_cnt_60, client_us_60, elapsed),
+        client_avg_response_10m_ms: avg_latency_measurement(client_cnt_600, client_us_600, elapsed),
+        upstream_avg_response_ms: avg_latency_measurement(up_cnt_60, up_us_60, elapsed),
+        upstream_avg_response_10m_ms: avg_latency_measurement(up_cnt_600, up_us_600, elapsed),
+        upstream_requests_60s: up_cnt_60,
+        upstream_requests_10m: up_cnt_600,
+        upstream_success_rate_60s,
     }
+}
+
+fn second_client_latency_samples(
+    state: &RequestState,
+    started_at: SystemTime,
+    first: u64,
+    last: u64,
+) -> Vec<RateSample> {
+    (first..last)
+        .map(|second| {
+            let bucket = state.buckets[second as usize % REQUEST_BUCKET_COUNT];
+            let value =
+                if bucket.occupied && bucket.second == second && bucket.client_response_count > 0 {
+                    let ms = (bucket.client_response_us_sum as f64)
+                        / (bucket.client_response_count as f64)
+                        / 1_000.0;
+                    Measurement::Available {
+                        value: (ms * 100.0).round() / 100.0,
+                    }
+                } else {
+                    unavailable(UnavailableReason::Warmup, None)
+                };
+            RateSample {
+                at_ms: unix_millis(started_at + Duration::from_secs(second)),
+                value,
+            }
+        })
+        .collect()
+}
+
+fn second_upstream_latency_samples(
+    state: &RequestState,
+    started_at: SystemTime,
+    first: u64,
+    last: u64,
+) -> Vec<RateSample> {
+    (first..last)
+        .map(|second| {
+            let bucket = state.buckets[second as usize % REQUEST_BUCKET_COUNT];
+            let value = if bucket.occupied
+                && bucket.second == second
+                && bucket.upstream_request_count > 0
+            {
+                let ms = (bucket.upstream_duration_us_sum as f64)
+                    / (bucket.upstream_request_count as f64)
+                    / 1_000.0;
+                Measurement::Available {
+                    value: (ms * 100.0).round() / 100.0,
+                }
+            } else {
+                unavailable(UnavailableReason::Warmup, None)
+            };
+            RateSample {
+                at_ms: unix_millis(started_at + Duration::from_secs(second)),
+                value,
+            }
+        })
+        .collect()
 }
 
 /// 逐秒桶样本：覆盖秒序 `[first, last)`；快照给完整窗口，增量帧只给新增后缀。
@@ -1530,6 +1798,56 @@ mod tests {
         assert_eq!(
             service.cpu_percent,
             unavailable(UnavailableReason::ObservationGap, None)
+        );
+    }
+
+    #[test]
+    fn client_and_upstream_latency_metrics_aggregate_windows_and_leave_idle_seconds_unavailable() {
+        let started_at = UNIX_EPOCH + Duration::from_secs(3_000);
+        let started = Instant::now();
+        let owner = MetricsOwner::new_at(started_at, started);
+
+        // 第 1 秒有两次客户端响应（1ms、3ms -> 均值 2ms）和一次上游请求（20ms，成功）
+        let t1 = started + Duration::from_secs(1);
+        let t1_ms = unix_millis(started_at + Duration::from_secs(1));
+        owner.record_client_response_at(t1, 1_000);
+        owner.record_client_response_at(t1, 3_000);
+        owner.record_upstream_exchange_at(t1, t1_ms, "alidns", 20_000, true);
+
+        // 第 3 秒有一次客户端响应（5ms）和一次上游请求失败（40ms），第 2 秒空闲
+        let t3 = started + Duration::from_secs(3);
+        let t3_ms = unix_millis(started_at + Duration::from_secs(3));
+        owner.record_client_response_at(t3, 5_000);
+        owner.record_upstream_exchange_at(t3, t3_ms, "alidns", 40_000, false);
+
+        let metrics = owner.service_metrics_at(
+            started_at + Duration::from_secs(4),
+            started + Duration::from_secs(4),
+        );
+        assert_eq!(
+            metrics.client_avg_response_ms,
+            Measurement::Available { value: 3.0 }
+        );
+        assert_eq!(
+            metrics.upstream_avg_response_ms,
+            Measurement::Available { value: 30.0 }
+        );
+        assert_eq!(metrics.upstream_requests_60s, 2);
+        assert_eq!(metrics.upstream_requests_10m, 2);
+        assert_eq!(metrics.upstream_success_rate_60s, Some(50.0));
+        assert_eq!(metrics.client_latency_trend.len(), 4);
+        assert_eq!(
+            metrics.client_latency_trend[1].value,
+            Measurement::Available { value: 2.0 }
+        );
+        // 空闲秒（第 2 秒）不能伪造为 0ms，必须保留不可用标记。
+        assert!(matches!(
+            metrics.client_latency_trend[2].value,
+            Measurement::Unavailable { .. }
+        ));
+        assert_eq!(
+            metrics.upstream_latency_trend[3].value,
+            Measurement::Available { value: 40.0 }
         );
     }
 

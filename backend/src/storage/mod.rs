@@ -17,10 +17,11 @@ mod writer;
 mod backend_contract_tests;
 
 pub use detail_query::{
-    DetailCommitCursor, DetailCommitNotification, DetailCommittedRecord, DetailPageDirection,
+    DetailClientRank, DetailCommitCursor, DetailCommitNotification, DetailCommittedRecord,
+    DetailDomainRank, DetailOverviewAggregate, DetailOverviewOptions, DetailPageDirection,
     DetailQuery, DetailQueryCacheOutcome, DetailQueryFilter, DetailQueryOutcome, DetailQueryPage,
     DetailQueryRcode, DetailQueryRecord, DetailQuerySort, DetailQuerySource, DetailQueryTransport,
-    DetailRecordId, DetailSortOrder,
+    DetailRecordId, DetailSortOrder, DetailTimelineBucket, DetailUpstreamOverview,
 };
 pub use detail_shards::{
     DEFAULT_MAX_ACTIVE_DETAIL_SHARDS, DETAIL_SHARD_LAYOUT_VERSION, DetailShardStore,

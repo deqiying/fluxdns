@@ -163,8 +163,35 @@ export const handlers = [
   http.get("/api/v2/service/metrics", readOnlyV2(serviceMetricsFixture)),
   http.get("/api/v2/service/overview", ({ request }) => {
     if (!authorized(request)) return v2Error(401, "AUTH_REQUIRED", "session required");
-    const window = new URL(request.url).searchParams.get("window") === "1h" ? "1h" : "24h";
-    return HttpResponse.json({ ...serviceOverviewFixture, window });
+    const params = new URL(request.url).searchParams;
+    const rawWindow = params.get("window");
+    const window = rawWindow === "1h" || rawWindow === "7d" || rawWindow === "30d" ? rawWindow : "24h";
+    const top = Math.max(1, Math.min(50, Number(params.get("top") ?? "10") || 10));
+    const clientGroup = params.get("client_group") === "ip" ? "ip" : "client";
+    const domainTab = params.get("domain_tab") === "slow" ? "slow" : params.get("domain_tab") === "error" ? "error" : "all";
+    const topClients = clientGroup === "ip"
+      ? serviceOverviewFixture.top_clients.map((item) => ({
+          ...item,
+          key: item.client_ip ?? item.key,
+          display_name: item.client_ip ?? item.display_name,
+        }))
+      : serviceOverviewFixture.top_clients;
+    const topDomains = [...serviceOverviewFixture.top_domains]
+      .filter((item) => (domainTab === "error" ? Number(item.error_queries) > 0 : true))
+      .sort((a, b) => (
+        domainTab === "slow"
+          ? b.avg_duration_ms - a.avg_duration_ms
+          : domainTab === "error"
+            ? Number(b.error_queries) - Number(a.error_queries)
+            : Number(b.queries) - Number(a.queries)
+      ))
+      .slice(0, top);
+    return HttpResponse.json({
+      ...serviceOverviewFixture,
+      window,
+      top_clients: topClients.slice(0, top),
+      top_domains: topDomains,
+    });
   }),
   http.post("/api/v2/diagnostics/route-simulate", async ({ request }) => {
     if (!authorized(request)) return v2Error(401, "AUTH_REQUIRED", "session required");

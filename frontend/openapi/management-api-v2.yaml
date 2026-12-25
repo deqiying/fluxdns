@@ -302,10 +302,13 @@ paths:
     get:
       operationId: getServiceOverview
       parameters:
-        - {name: window, in: query, required: false, schema: {type: string, enum: [1h, 24h]}}
+        - {name: window, in: query, required: false, schema: {type: string, enum: [1h, 24h, 7d, 30d]}}
+        - {name: top, in: query, required: false, schema: {type: integer, minimum: 1, maximum: 50}}
+        - {name: client_group, in: query, required: false, schema: {type: string, enum: [client, ip]}}
+        - {name: domain_tab, in: query, required: false, schema: {type: string, enum: [all, slow, error]}}
       responses:
         "200":
-          description: 解析来源、传输协议、RCODE、上游延迟与存储水位聚合概览
+          description: 解析来源、传输协议、RCODE、QTYPE、上游延迟、客户端/域名排行与存储水位一体化报表
           content: {application/json: {schema: {$ref: "#/components/schemas/ServiceOverview"}}}
         default: {$ref: "#/components/responses/Error"}
   /diagnostics/route-simulate:
@@ -1224,20 +1227,75 @@ components:
         queries: {$ref: "#/components/schemas/DecimalU64"}
         success_rate: {type: number, minimum: 0, maximum: 100}
         avg_duration_ms: {type: number, minimum: 0}
+    OverviewQtypeCount:
+      type: object
+      additionalProperties: false
+      required: [qtype, count]
+      properties:
+        qtype: {type: string, maxLength: 16}
+        count: {$ref: "#/components/schemas/DecimalU64"}
+    OverviewTimelineBucket:
+      type: object
+      additionalProperties: false
+      required: [bucket_start_ms, cache_hit, optimistic_hit, upstream, hosts, other]
+      properties:
+        bucket_start_ms: {$ref: "#/components/schemas/SafeInteger"}
+        cache_hit: {$ref: "#/components/schemas/DecimalU64"}
+        optimistic_hit: {$ref: "#/components/schemas/DecimalU64"}
+        upstream: {$ref: "#/components/schemas/DecimalU64"}
+        hosts: {$ref: "#/components/schemas/DecimalU64"}
+        other: {$ref: "#/components/schemas/DecimalU64"}
+    OverviewClientRank:
+      type: object
+      additionalProperties: false
+      required: [key, display_name, configured, matched_client_id, client_ip, queries, share_percent, cache_hit_rate, avg_duration_ms, transports]
+      properties:
+        key: {type: string, maxLength: 192}
+        display_name: {type: string, maxLength: 192}
+        configured: {type: boolean}
+        matched_client_id: {oneOf: [{type: string, maxLength: 128}, {type: "null"}]}
+        client_ip: {oneOf: [{type: string, maxLength: 64}, {type: "null"}]}
+        queries: {$ref: "#/components/schemas/DecimalU64"}
+        share_percent: {type: number, minimum: 0, maximum: 100}
+        cache_hit_rate: {type: number, minimum: 0, maximum: 100}
+        avg_duration_ms: {type: number, minimum: 0}
+        transports: {type: array, maxItems: 3, items: {type: string, enum: [udp, tcp, doh]}}
+    OverviewDomainRank:
+      type: object
+      additionalProperties: false
+      required: [qname, primary_qtype, queries, share_percent, upstream_queries, error_queries, top_error_rcode, avg_duration_ms]
+      properties:
+        qname: {type: string, maxLength: 1024}
+        primary_qtype: {type: string, maxLength: 16}
+        queries: {$ref: "#/components/schemas/DecimalU64"}
+        share_percent: {type: number, minimum: 0, maximum: 100}
+        upstream_queries: {$ref: "#/components/schemas/DecimalU64"}
+        error_queries: {$ref: "#/components/schemas/DecimalU64"}
+        top_error_rcode: {oneOf: [{type: string, maxLength: 16}, {type: "null"}]}
+        avg_duration_ms: {type: number, minimum: 0}
     ServiceOverview:
       type: object
       additionalProperties: false
-      required: [window, sampled_at_ms, available, total_queries, cache_hit_rate, sources, transports, rcodes, upstreams, detail_bytes, reference_size_bytes]
+      required: [window, sampled_at_ms, available, data_source, detail_status, total_queries, cache_hit_rate, avg_client_response_ms, avg_upstream_response_ms, upstream_total_queries, sources, transports, rcodes, qtypes, upstreams, top_clients, top_domains, timeline, detail_bytes, reference_size_bytes]
       properties:
-        window: {type: string, enum: [1h, 24h]}
+        window: {type: string, enum: [1h, 24h, 7d, 30d]}
         sampled_at_ms: {$ref: "#/components/schemas/SafeInteger"}
         available: {type: boolean}
+        data_source: {type: string, enum: [detail_store, memory_fallback, empty]}
+        detail_status: {type: string, enum: [ready, disabled, degraded]}
         total_queries: {$ref: "#/components/schemas/DecimalU64"}
         cache_hit_rate: {oneOf: [{type: number, minimum: 0, maximum: 100}, {type: "null"}]}
+        avg_client_response_ms: {oneOf: [{type: number, minimum: 0}, {type: "null"}]}
+        avg_upstream_response_ms: {oneOf: [{type: number, minimum: 0}, {type: "null"}]}
+        upstream_total_queries: {$ref: "#/components/schemas/DecimalU64"}
         sources: {$ref: "#/components/schemas/OverviewSourceBreakdown"}
         transports: {$ref: "#/components/schemas/OverviewTransportBreakdown"}
         rcodes: {type: array, maxItems: 16, items: {$ref: "#/components/schemas/OverviewRcodeCount"}}
+        qtypes: {type: array, maxItems: 16, items: {$ref: "#/components/schemas/OverviewQtypeCount"}}
         upstreams: {type: array, maxItems: 8, items: {$ref: "#/components/schemas/OverviewUpstreamStat"}}
+        top_clients: {type: array, maxItems: 50, items: {$ref: "#/components/schemas/OverviewClientRank"}}
+        top_domains: {type: array, maxItems: 50, items: {$ref: "#/components/schemas/OverviewDomainRank"}}
+        timeline: {type: array, maxItems: 96, items: {$ref: "#/components/schemas/OverviewTimelineBucket"}}
         detail_bytes: {oneOf: [{$ref: "#/components/schemas/DecimalU64"}, {type: "null"}]}
         reference_size_bytes: {oneOf: [{$ref: "#/components/schemas/DecimalU64"}, {type: "null"}]}
     RouteSimulateRequest:
@@ -1698,7 +1756,7 @@ components:
     ServiceMetrics:
       type: object
       additionalProperties: false
-      required: [sampled_at_ms, qps, rpm, online_clients, rss_bytes, cpu_percent, qps_trend, rpm_trend]
+      required: [sampled_at_ms, qps, rpm, online_clients, rss_bytes, cpu_percent, client_avg_response_ms, client_avg_response_10m_ms, upstream_avg_response_ms, upstream_avg_response_10m_ms, upstream_requests_60s, upstream_requests_10m, upstream_success_rate_60s, qps_trend, rpm_trend, client_latency_trend, upstream_latency_trend]
       properties:
         sampled_at_ms: {$ref: "#/components/schemas/SafeInteger"}
         qps: {$ref: "#/components/schemas/NumberMeasurement"}
@@ -1706,12 +1764,21 @@ components:
         online_clients: {$ref: "#/components/schemas/CountMeasurement"}
         rss_bytes: {$ref: "#/components/schemas/BytesMeasurement"}
         cpu_percent: {$ref: "#/components/schemas/NumberMeasurement"}
+        client_avg_response_ms: {$ref: "#/components/schemas/NumberMeasurement"}
+        client_avg_response_10m_ms: {$ref: "#/components/schemas/NumberMeasurement"}
+        upstream_avg_response_ms: {$ref: "#/components/schemas/NumberMeasurement"}
+        upstream_avg_response_10m_ms: {$ref: "#/components/schemas/NumberMeasurement"}
+        upstream_requests_60s: {$ref: "#/components/schemas/SafeInteger"}
+        upstream_requests_10m: {$ref: "#/components/schemas/SafeInteger"}
+        upstream_success_rate_60s: {oneOf: [{type: number, minimum: 0, maximum: 100}, {type: "null"}]}
         qps_trend: {type: array, maxItems: 660, items: {$ref: "#/components/schemas/RateSample"}}
         rpm_trend: {type: array, maxItems: 10, items: {$ref: "#/components/schemas/RateSample"}}
+        client_latency_trend: {type: array, maxItems: 600, items: {$ref: "#/components/schemas/RateSample"}}
+        upstream_latency_trend: {type: array, maxItems: 600, items: {$ref: "#/components/schemas/RateSample"}}
     ServiceMetricsDelta:
       type: object
       additionalProperties: false
-      required: [sampled_at_ms, qps, rpm, online_clients, rss_bytes, cpu_percent, qps_samples, rpm_samples]
+      required: [sampled_at_ms, qps, rpm, online_clients, rss_bytes, cpu_percent, client_avg_response_ms, client_avg_response_10m_ms, upstream_avg_response_ms, upstream_avg_response_10m_ms, upstream_requests_60s, upstream_requests_10m, upstream_success_rate_60s, qps_samples, rpm_samples, client_latency_samples, upstream_latency_samples]
       properties:
         sampled_at_ms: {$ref: "#/components/schemas/SafeInteger"}
         qps: {$ref: "#/components/schemas/NumberMeasurement"}
@@ -1719,8 +1786,17 @@ components:
         online_clients: {$ref: "#/components/schemas/CountMeasurement"}
         rss_bytes: {$ref: "#/components/schemas/BytesMeasurement"}
         cpu_percent: {$ref: "#/components/schemas/NumberMeasurement"}
+        client_avg_response_ms: {$ref: "#/components/schemas/NumberMeasurement"}
+        client_avg_response_10m_ms: {$ref: "#/components/schemas/NumberMeasurement"}
+        upstream_avg_response_ms: {$ref: "#/components/schemas/NumberMeasurement"}
+        upstream_avg_response_10m_ms: {$ref: "#/components/schemas/NumberMeasurement"}
+        upstream_requests_60s: {$ref: "#/components/schemas/SafeInteger"}
+        upstream_requests_10m: {$ref: "#/components/schemas/SafeInteger"}
+        upstream_success_rate_60s: {oneOf: [{type: number, minimum: 0, maximum: 100}, {type: "null"}]}
         qps_samples: {type: array, maxItems: 660, items: {$ref: "#/components/schemas/RateSample"}}
         rpm_samples: {type: array, maxItems: 10, items: {$ref: "#/components/schemas/RateSample"}}
+        client_latency_samples: {type: array, maxItems: 600, items: {$ref: "#/components/schemas/RateSample"}}
+        upstream_latency_samples: {type: array, maxItems: 600, items: {$ref: "#/components/schemas/RateSample"}}
     HostEnvironment:
       type: object
       additionalProperties: false

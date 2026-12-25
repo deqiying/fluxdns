@@ -62,6 +62,15 @@ const deltaScalars = {
   online_clients: serviceMetricsFixture.online_clients,
   rss_bytes: serviceMetricsFixture.rss_bytes,
   cpu_percent: serviceMetricsFixture.cpu_percent,
+  client_avg_response_ms: serviceMetricsFixture.client_avg_response_ms,
+  client_avg_response_10m_ms: serviceMetricsFixture.client_avg_response_10m_ms,
+  upstream_avg_response_ms: serviceMetricsFixture.upstream_avg_response_ms,
+  upstream_avg_response_10m_ms: serviceMetricsFixture.upstream_avg_response_10m_ms,
+  upstream_requests_60s: serviceMetricsFixture.upstream_requests_60s,
+  upstream_requests_10m: serviceMetricsFixture.upstream_requests_10m,
+  upstream_success_rate_60s: serviceMetricsFixture.upstream_success_rate_60s,
+  client_latency_samples: [],
+  upstream_latency_samples: [],
 };
 
 describe("ManagementEventClient", () => {
@@ -125,7 +134,14 @@ describe("ManagementEventClient", () => {
     socket.message({
       type: "metrics_delta",
       subscription_id: subscription.subscription_id,
-      data: { ...deltaScalars, sampled_at_ms: at + 2_000, qps_samples: [rateSample(at + 1_000)], rpm_samples: [rateSample(at)] },
+      data: {
+        ...deltaScalars,
+        sampled_at_ms: at + 2_000,
+        qps_samples: [rateSample(at + 1_000)],
+        rpm_samples: [rateSample(at)],
+        client_latency_samples: [rateSample(at + 1_000)],
+        upstream_latency_samples: [rateSample(at + 1_000)],
+      },
     });
     expect(metrics).toHaveBeenCalledTimes(2);
     expect(metrics.mock.calls[1][0].qps_trend.map(({ at_ms }) => at_ms)).toEqual([at, at + 1_000]);

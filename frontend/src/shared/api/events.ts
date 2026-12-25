@@ -333,10 +333,15 @@ function isMeasurement(value: unknown): boolean {
 /** 快照与增量帧共用的标量形状；缺字段的帧不能让卡片读到 undefined。 */
 function hasMeasurementScalars(value: Record<string, unknown>): boolean {
   return isMeasurement(value.qps) && isMeasurement(value.rpm) && isMeasurement(value.online_clients)
-    && isMeasurement(value.rss_bytes) && isMeasurement(value.cpu_percent);
+    && isMeasurement(value.rss_bytes) && isMeasurement(value.cpu_percent)
+    && isMeasurement(value.client_avg_response_ms) && isMeasurement(value.client_avg_response_10m_ms)
+    && isMeasurement(value.upstream_avg_response_ms) && isMeasurement(value.upstream_avg_response_10m_ms)
+    && typeof value.upstream_requests_60s === "number"
+    && typeof value.upstream_requests_10m === "number"
+    && (value.upstream_success_rate_60s === null || typeof value.upstream_success_rate_60s === "number");
 }
 
-/** 两条趋势序列都由 `{at_ms, value}` 组成，`value` 必须是 measurement。 */
+/** 趋势序列都由 `{at_ms, value}` 组成，`value` 必须是 measurement。 */
 function isSampleList(value: unknown): value is RateSample[] {
   return Array.isArray(value)
     && value.every((sample) => isRecord(sample) && typeof sample.at_ms === "number" && isMeasurement(sample.value));
@@ -348,16 +353,20 @@ function isServiceMetrics(value: unknown): value is ServiceMetrics {
     && typeof value.sampled_at_ms === "number"
     && hasMeasurementScalars(value)
     && isSampleList(value.qps_trend)
-    && isSampleList(value.rpm_trend);
+    && isSampleList(value.rpm_trend)
+    && isSampleList(value.client_latency_trend)
+    && isSampleList(value.upstream_latency_trend);
 }
 
-/** 增量帧校验组装与卡片都会用到的字段：最新标量与两条后缀序列。 */
+/** 增量帧校验组装与卡片都会用到的字段：最新标量与后缀序列。 */
 function isServiceMetricsDelta(value: unknown): value is ServiceMetricsDelta {
   return isRecord(value)
     && typeof value.sampled_at_ms === "number"
     && hasMeasurementScalars(value)
     && isSampleList(value.qps_samples)
-    && isSampleList(value.rpm_samples);
+    && isSampleList(value.rpm_samples)
+    && isSampleList(value.client_latency_samples)
+    && isSampleList(value.upstream_latency_samples);
 }
 
 export const managementEvents = new ManagementEventClient();

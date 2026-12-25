@@ -91,6 +91,7 @@ pub struct ResolutionEvent {
     pub upstream_id: Option<Arc<str>>,
     pub upstream_member_id: Option<Arc<str>>,
     pub upstream_used_id: Option<Arc<str>>,
+    pub upstream_duration_us: Option<u64>,
     pub matched_rule_source: Option<ResolveRuleSource>,
     pub matched_resource_id: Option<Arc<str>>,
     pub matched_rule_ordinal: Option<u64>,

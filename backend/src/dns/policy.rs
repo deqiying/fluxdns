@@ -293,6 +293,11 @@ impl PolicyDnsCore {
         self.upstreams.direct.get(id).map(Arc::clone)
     }
 
+    /// 注册上游往返观测回调，统计真实发往上游（含前台回源与后台刷新）的耗时与结果。
+    pub(crate) fn set_upstream_observer(&self, observer: UpstreamExchangeObserver) {
+        let _ = self.upstreams.observer.set(observer);
+    }
+
     pub fn cache(&self) -> &Arc<CacheFacade> {
         &self.cache
     }
@@ -645,6 +650,7 @@ struct PolicyUpstreamResult {
     outcome: PolicyUpstreamOutcome,
     upstream_target_id: Option<Arc<str>>,
     upstream_used_id: Option<Arc<str>>,
+    upstream_duration_us: Option<u64>,
     source: StatsSource,
     cache_status: CacheStatus,
     cache_commit: Option<CacheCommitCandidate>,
@@ -663,6 +669,7 @@ impl PolicyUpstreamResult {
             outcome: policy_upstream_outcome(result.outcome),
             upstream_target_id: Some(result.target_id),
             upstream_used_id: result.used_id,
+            upstream_duration_us: Some(result.duration_us),
             source: StatsSource::Upstream,
             cache_status,
             cache_commit: None,
@@ -674,12 +681,14 @@ impl PolicyUpstreamResult {
         outcome: UpstreamOutcome,
         upstream_target_id: Arc<str>,
         upstream_used_id: Option<Arc<str>>,
+        upstream_duration_us: Option<u64>,
         cache_status: CacheStatus,
     ) -> Self {
         Self {
             outcome: policy_upstream_outcome(outcome),
             upstream_target_id: Some(upstream_target_id),
             upstream_used_id,
+            upstream_duration_us,
             source: StatsSource::Upstream,
             cache_status,
             cache_commit: None,
@@ -700,6 +709,7 @@ impl PolicyUpstreamResult {
                 .upstream
                 .used_id()
                 .map(|id| Arc::from(id.as_str())),
+            upstream_duration_us: None,
             source: StatsSource::Cache,
             cache_status,
             cache_commit: None,
@@ -828,6 +838,7 @@ impl PolicyDnsCore {
                     upstream_id: None,
                     upstream_member_id: None,
                     upstream_used_id: None,
+                    upstream_duration_us: None,
                     source: StatsSource::Hosts,
                     cache_status: CacheStatus::Disabled,
                 }),
@@ -847,6 +858,7 @@ impl PolicyDnsCore {
                     upstream_id: Some(Arc::from(plan.upstream.as_str())),
                     upstream_member_id: None,
                     upstream_used_id: None,
+                    upstream_duration_us: None,
                     source: StatsSource::Upstream,
                     cache_status: CacheStatus::StoreUnavailable,
                 }),
@@ -898,6 +910,7 @@ impl PolicyDnsCore {
                 upstream_id,
                 upstream_member_id,
                 upstream_used_id,
+                upstream_duration_us: outcome.upstream_duration_us,
                 source: outcome.source,
                 cache_status: outcome.cache_status,
             }),
@@ -1080,6 +1093,7 @@ impl PolicyDnsCore {
                             UpstreamOutcome::Cancelled(reason),
                             Arc::from(plan.upstream.as_str()),
                             None,
+                            None,
                             miss_status,
                         ))
                     }
@@ -1118,6 +1132,7 @@ impl PolicyDnsCore {
                     outcome,
                     target_id,
                     used_id,
+                    duration_us,
                 } = outcome;
                 match outcome {
                     UpstreamOutcome::Response(response) => {
@@ -1127,6 +1142,7 @@ impl PolicyDnsCore {
                                 UpstreamOutcome::Response(response),
                                 target_id,
                                 used_id,
+                                Some(duration_us),
                                 miss_status,
                             ));
                         }
@@ -1154,6 +1170,7 @@ impl PolicyDnsCore {
                             outcome: PolicyUpstreamOutcome::Response(response),
                             upstream_target_id: Some(target_id),
                             upstream_used_id: used_id,
+                            upstream_duration_us: Some(duration_us),
                             source: StatsSource::Upstream,
                             cache_status: miss_status,
                             cache_commit: Some(cache_commit),
@@ -1165,6 +1182,7 @@ impl PolicyDnsCore {
                             UpstreamOutcome::Cancelled(reason),
                             target_id,
                             used_id,
+                            Some(duration_us),
                             miss_status,
                         ))
                     }
@@ -1174,6 +1192,7 @@ impl PolicyDnsCore {
                             UpstreamOutcome::TransportFailure(failure),
                             target_id,
                             used_id,
+                            Some(duration_us),
                             miss_status,
                         ))
                     }
@@ -1350,6 +1369,7 @@ impl PolicyDnsCore {
                 outcome: UpstreamOutcome::Response(response),
                 target_id,
                 used_id,
+                ..
             }) = core
                 .upstreams
                 .exchange(
@@ -1747,6 +1767,9 @@ fn answer_key(core: &PolicyDnsCore, request: &DnsRequest) -> Option<AnswerKey> {
         .map(|prepared| prepared.answer)
 }
 
+/// 上游往返观测回调：`(upstream_name, duration_us, succeeded)`。
+pub(crate) type UpstreamExchangeObserver = Arc<dyn Fn(&str, u64, bool) + Send + Sync>;
+
 #[derive(Clone)]
 struct UpstreamRuntime {
     direct: BTreeMap<ConfigId, Arc<dyn DnsExchange>>,
@@ -1755,6 +1778,7 @@ struct UpstreamRuntime {
     group_member_ecs: BTreeMap<ConfigId, Arc<BTreeMap<ConfigId, Option<ResolvedEcs>>>>,
     /// 每个 target 子树的内容摘要；只随该子树自身的配置变化。
     target_fingerprints: BTreeMap<ConfigId, CacheFingerprint>,
+    observer: Arc<std::sync::OnceLock<UpstreamExchangeObserver>>,
 }
 
 /// 发往 target 的最终查询；成员最终 ECS 不同时保留逐 connector 查询。
@@ -1771,11 +1795,12 @@ struct PreparedEcsPolicies {
     members: BTreeMap<String, EcsPolicy>,
 }
 
-/// 一次上游执行的终态和实际选中的配置成员 ID。
+/// 一次上游执行的终态、实际选中成员 ID 及本次上游往返耗时（微秒）。
 struct UpstreamExecutionResult {
     outcome: UpstreamOutcome,
     target_id: Arc<str>,
     used_id: Option<Arc<str>>,
+    duration_us: u64,
 }
 
 impl fmt::Debug for UpstreamRuntime {
@@ -1872,6 +1897,7 @@ impl UpstreamRuntime {
             all,
             group_member_ecs,
             target_fingerprints,
+            observer: Arc::new(std::sync::OnceLock::new()),
         })
     }
 
@@ -1976,6 +2002,7 @@ impl UpstreamRuntime {
                 reason: EcsUnrecordedReason::NoSelectedResponse,
             });
         }
+        let started = Instant::now();
         let (outcome, used_id, selected_leaf) = if let Some(executor) = self.groups.get(upstream) {
             let result = match late_sink {
                 Some(sink) => executor
@@ -2029,10 +2056,25 @@ impl UpstreamRuntime {
                 upstream_leaf_name: leaf.name,
             });
         }
+        let duration_us = started.elapsed().as_micros().min(u128::from(u64::MAX)) as u64;
+        if let Some(observer) = self.observer.get() {
+            match &outcome {
+                UpstreamOutcome::Response(_) => {
+                    let name = used_id.as_deref().unwrap_or(upstream.as_str());
+                    observer(name, duration_us, true);
+                }
+                UpstreamOutcome::TransportFailure(_) => {
+                    let name = used_id.as_deref().unwrap_or(upstream.as_str());
+                    observer(name, duration_us, false);
+                }
+                UpstreamOutcome::Cancelled(_) => {}
+            }
+        }
         Some(UpstreamExecutionResult {
             outcome,
             target_id: Arc::from(upstream.as_str()),
             used_id,
+            duration_us,
         })
     }
 }

@@ -374,7 +374,12 @@ impl DnsService {
         let resolution_event_sink = resolution_runtime
             .as_ref()
             .map(ResolutionRuntime::publisher);
-        let core = instrumented_core(core, resolution_event_sink.clone());
+        attach_upstream_observer(&runtime, &metrics);
+        let core = instrumented_core(
+            core,
+            resolution_event_sink.clone(),
+            Some(Arc::clone(&metrics)),
+        );
         let telemetry_sampler = telemetry.as_ref().map(|_| {
             Arc::new(TelemetrySampler::new(
                 resolution_runtime.as_ref().map(ResolutionRuntime::metrics),
@@ -858,6 +863,7 @@ impl DnsService {
         self.transport_tasks = transport_tasks;
         self.resource_tasks = resource_tasks;
         self.runtime = Arc::clone(&runtime);
+        attach_upstream_observer(&runtime, &self.metrics);
         self.reconcile_management_users(&runtime);
         start.send_replace(true);
         if let Some(telemetry) = &self.telemetry
@@ -874,7 +880,11 @@ impl DnsService {
     }
 
     fn instrument_core(&self, core: Arc<dyn DnsCore>) -> Arc<dyn DnsCore> {
-        instrumented_core(core, self.resolution_event_sink.clone())
+        instrumented_core(
+            core,
+            self.resolution_event_sink.clone(),
+            Some(Arc::clone(&self.metrics)),
+        )
     }
 
     /// 认证用户变化时撤销全部会话；只有 reload 能改变 `webui.users`（保存不编辑该段，
@@ -1248,22 +1258,34 @@ impl DnsService {
     }
 }
 
+fn attach_upstream_observer(runtime: &ActiveRuntime, metrics: &Arc<MetricsOwner>) {
+    if let Some(policy_core) = runtime.snapshot().policy_core() {
+        let metrics = Arc::clone(metrics);
+        policy_core.set_upstream_observer(Arc::new(move |name, duration_us, succeeded| {
+            metrics.record_upstream_exchange(name, duration_us, succeeded);
+        }));
+    }
+}
+
 fn instrumented_core(
     core: Arc<dyn DnsCore>,
     resolution_event_sink: Option<Arc<dyn ResolutionEventSink>>,
+    metrics: Option<Arc<MetricsOwner>>,
 ) -> Arc<dyn DnsCore> {
-    let Some(resolution_event_sink) = resolution_event_sink else {
+    if resolution_event_sink.is_none() && metrics.is_none() {
         return core;
-    };
+    }
     Arc::new(EventPublishingDnsCore {
         inner: core,
         resolution_event_sink,
+        metrics,
     })
 }
 
 struct EventPublishingDnsCore {
     inner: Arc<dyn DnsCore>,
-    resolution_event_sink: Arc<dyn ResolutionEventSink>,
+    resolution_event_sink: Option<Arc<dyn ResolutionEventSink>>,
+    metrics: Option<Arc<MetricsOwner>>,
 }
 
 impl DnsCore for EventPublishingDnsCore {
@@ -1272,7 +1294,11 @@ impl DnsCore for EventPublishingDnsCore {
         request: &'a DnsRequest,
     ) -> crate::ports::PortFuture<'a, Result<CoreOutcome, CoreError>> {
         Box::pin(async move {
-            if self.resolution_event_sink.detail_enabled() {
+            if self
+                .resolution_event_sink
+                .as_ref()
+                .is_some_and(|sink| sink.detail_enabled())
+            {
                 request
                     .context
                     .meta
@@ -1322,22 +1348,69 @@ impl EventPublishingDnsCore {
             },
             Err(_) => ResolutionTerminal::CoreFailure,
         };
-        let detail = self
-            .resolution_event_sink
-            .detail_enabled()
-            .then(|| ResolutionDetailSource {
-                completion: request.context.meta.completion.clone(),
-                request_id: request.context.meta.request_id,
-                client_id: request.context.client.client_id.clone(),
-                client_ip: request.context.client.client_addr,
-                question: request.query.question().clone(),
-                response: match &result {
-                    Ok(CoreOutcome::Response(response)) => Some(Arc::clone(response)),
-                    Ok(CoreOutcome::NoResponse) | Err(_) => None,
-                },
+        let source = observation
+            .as_ref()
+            .map(|value| value.source)
+            .unwrap_or(crate::ports::storage::StatsSource::Upstream);
+        let cache_lookup_status = observation
+            .as_ref()
+            .map(|value| value.cache_status)
+            .unwrap_or(CacheStatus::Disabled);
+        let occurred_at = SystemTime::now();
+        if let Some(metrics) = &self.metrics {
+            let rcode = match &terminal {
+                ResolutionTerminal::Response { rcode, .. } => (*rcode & 0x0f) as u8,
+                _ => 0,
+            };
+            let occurred_at_ms = occurred_at
+                .duration_since(std::time::UNIX_EPOCH)
+                .ok()
+                .and_then(|d| u64::try_from(d.as_millis()).ok())
+                .unwrap_or(0);
+            let qname = request.query.question().name().to_ascii();
+            let qtype = u16::from(request.query.question().query_type());
+            let client_ip = request.context.client.client_addr.map(|ip| match ip {
+                std::net::IpAddr::V6(v6) => v6
+                    .to_ipv4_mapped()
+                    .map_or(std::net::IpAddr::V6(v6), std::net::IpAddr::V4)
+                    .to_string(),
+                std::net::IpAddr::V4(v4) => v4.to_string(),
             });
+            let matched_client_id = observation
+                .as_ref()
+                .and_then(|v| v.client_match.as_ref())
+                .map(|m| m.matched_client_id.as_ref());
+            let sample = crate::management::analytics::RealtimeResolutionSample {
+                occurred_at_ms,
+                qname: &qname,
+                qtype,
+                client_ip,
+                matched_client_id,
+                source,
+                cache_status: cache_lookup_status,
+                transport: request.context.transport.class,
+                rcode,
+                outcome,
+                client_duration_us: dns_core_duration_micros,
+            };
+            metrics.record_resolution_analytics(&sample);
+        }
+        let Some(sink) = &self.resolution_event_sink else {
+            return result;
+        };
+        let detail = sink.detail_enabled().then(|| ResolutionDetailSource {
+            completion: request.context.meta.completion.clone(),
+            request_id: request.context.meta.request_id,
+            client_id: request.context.client.client_id.clone(),
+            client_ip: request.context.client.client_addr,
+            question: request.query.question().clone(),
+            response: match &result {
+                Ok(CoreOutcome::Response(response)) => Some(Arc::clone(response)),
+                Ok(CoreOutcome::NoResponse) | Err(_) => None,
+            },
+        });
         let event = ResolutionEvent {
-            occurred_at: SystemTime::now(),
+            occurred_at,
             duration_millis,
             dns_core_duration_micros,
             listener_id: Arc::from(request.context.meta.listener_id.as_ref()),
@@ -1365,6 +1438,9 @@ impl EventPublishingDnsCore {
             upstream_used_id: observation
                 .as_ref()
                 .and_then(|value| value.upstream_used_id.clone()),
+            upstream_duration_us: observation
+                .as_ref()
+                .and_then(|value| value.upstream_duration_us),
             matched_rule_source: observation
                 .as_ref()
                 .and_then(|value| value.matched_rule.as_ref())
@@ -1384,18 +1460,12 @@ impl EventPublishingDnsCore {
             transport: request.context.transport.class,
             terminal,
             outcome,
-            source: observation
-                .as_ref()
-                .map(|value| value.source)
-                .unwrap_or(crate::ports::storage::StatsSource::Upstream),
-            cache_lookup_status: observation
-                .as_ref()
-                .map(|value| value.cache_status)
-                .unwrap_or(CacheStatus::Disabled),
+            source,
+            cache_lookup_status,
             runtime_revision: request.context.runtime_revision,
             detail,
         };
-        let _ = self.resolution_event_sink.try_publish(ResolutionEnvelope {
+        let _ = sink.try_publish(ResolutionEnvelope {
             event: Arc::new(event),
             cache_commit: cache_commit
                 .map(|candidate| candidate.observe(&request.context.meta.completion)),
@@ -2662,6 +2732,7 @@ async fn run_tcp_connection(
             }
         };
         metrics.record_request(&inbound.request().context.client);
+        let received_at = inbound.request().context.meta.received_at;
         let response_handle = inbound.response().clone();
         let deadline = inbound.request().context.meta.deadline;
         let request_cancellation = inbound.request().context.meta.cancellation.clone();
@@ -2683,6 +2754,10 @@ async fn run_tcp_connection(
             }
         };
         drop(guard);
+        if matches!(result, Ok(crate::dns::DispatchOutcome::Responded)) {
+            let elapsed_us = received_at.elapsed().as_micros().min(u128::from(u64::MAX)) as u64;
+            metrics.record_client_response(elapsed_us);
+        }
 
         if let Err(error) = result {
             handle_dispatch_error(error);
@@ -2882,6 +2957,7 @@ where
             }
         };
         metrics.record_request(&inbound.request().context.client);
+        let received_at = inbound.request().context.meta.received_at;
         let response_handle = inbound.response().clone();
         let deadline = inbound.request().context.meta.deadline;
         let request_cancellation = inbound.request().context.meta.cancellation.clone();
@@ -2900,6 +2976,10 @@ where
             }
         };
         drop(guard);
+        if matches!(result, Ok(crate::dns::DispatchOutcome::Responded)) {
+            let elapsed_us = received_at.elapsed().as_micros().min(u128::from(u64::MAX)) as u64;
+            metrics.record_client_response(elapsed_us);
+        }
 
         if let Err(error) = result {
             handle_dispatch_error(error);
@@ -3105,7 +3185,8 @@ mod tests {
         let sink = Arc::new(CapturingResolutionSink::default());
         let publisher = super::EventPublishingDnsCore {
             inner: Arc::new(CrossTransportErrorCore),
-            resolution_event_sink: sink.clone(),
+            resolution_event_sink: Some(sink.clone()),
+            metrics: None,
         };
 
         let outcome = publisher
@@ -3129,6 +3210,7 @@ mod tests {
                         upstream_id: Some(Arc::from("upstream")),
                         upstream_member_id: None,
                         upstream_used_id: Some(Arc::from("upstream")),
+                        upstream_duration_us: None,
                         source: crate::ports::storage::StatsSource::Upstream,
                         cache_status: CacheStatus::Fresh,
                     }),

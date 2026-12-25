@@ -936,8 +936,35 @@ pub struct ServiceMetrics {
     pub online_clients: Measurement<u32>,
     pub rss_bytes: Measurement<DecimalU64>,
     pub cpu_percent: Measurement<f64>,
+    /// 近 60s 响应客户端的平均耗时（毫秒）；无有效响应样本时为 unavailable。
+    #[serde(default = "default_unavailable_f64")]
+    pub client_avg_response_ms: Measurement<f64>,
+    /// 近 10m 响应客户端的平均耗时（毫秒）。
+    #[serde(default = "default_unavailable_f64")]
+    pub client_avg_response_10m_ms: Measurement<f64>,
+    /// 近 60s 请求上游的平均往返耗时（毫秒，含前台回源与后台刷新）。
+    #[serde(default = "default_unavailable_f64")]
+    pub upstream_avg_response_ms: Measurement<f64>,
+    /// 近 10m 请求上游的平均往返耗时（毫秒）。
+    #[serde(default = "default_unavailable_f64")]
+    pub upstream_avg_response_10m_ms: Measurement<f64>,
+    /// 近 60s 真实发往上游的请求次数。
+    #[serde(default)]
+    pub upstream_requests_60s: u64,
+    /// 近 10m 真实发往上游的请求次数。
+    #[serde(default)]
+    pub upstream_requests_10m: u64,
+    /// 近 60s 上游请求成功率（0-100）；近 60s 无上游请求时为 null。
+    #[serde(default)]
+    pub upstream_success_rate_60s: Option<f64>,
     pub qps_trend: Vec<RateSample>,
     pub rpm_trend: Vec<RateSample>,
+    /// 最近 10 分钟逐秒客户端平均响应耗时（ms），无样本的秒标记 unavailable。
+    #[serde(default)]
+    pub client_latency_trend: Vec<RateSample>,
+    /// 最近 10 分钟逐秒上游平均响应耗时（ms），无样本的秒标记 unavailable。
+    #[serde(default)]
+    pub upstream_latency_trend: Vec<RateSample>,
 }
 
 /// 服务状态增量帧：标量按最新采样，曲线只带自上一帧以来新完成的秒桶/分钟桶。
@@ -954,10 +981,35 @@ pub struct ServiceMetricsDelta {
     pub online_clients: Measurement<u32>,
     pub rss_bytes: Measurement<DecimalU64>,
     pub cpu_percent: Measurement<f64>,
+    #[serde(default = "default_unavailable_f64")]
+    pub client_avg_response_ms: Measurement<f64>,
+    #[serde(default = "default_unavailable_f64")]
+    pub client_avg_response_10m_ms: Measurement<f64>,
+    #[serde(default = "default_unavailable_f64")]
+    pub upstream_avg_response_ms: Measurement<f64>,
+    #[serde(default = "default_unavailable_f64")]
+    pub upstream_avg_response_10m_ms: Measurement<f64>,
+    #[serde(default)]
+    pub upstream_requests_60s: u64,
+    #[serde(default)]
+    pub upstream_requests_10m: u64,
+    #[serde(default)]
+    pub upstream_success_rate_60s: Option<f64>,
     /// 新完成的逐秒桶，按时间升序，与上一帧的末桶相差整 1 秒；无新秒时为空数组。
     pub qps_samples: Vec<RateSample>,
     /// 新完成的分钟桶，按时间升序；无新分钟时为空数组。
     pub rpm_samples: Vec<RateSample>,
+    #[serde(default)]
+    pub client_latency_samples: Vec<RateSample>,
+    #[serde(default)]
+    pub upstream_latency_samples: Vec<RateSample>,
+}
+
+fn default_unavailable_f64() -> Measurement<f64> {
+    Measurement::Unavailable {
+        reason: UnavailableReason::Warmup,
+        observed_seconds: None,
+    }
 }
 
 /// 进程所在主机环境：进程生命周期内静态，只在启动时采集一次，与逐秒进程采样分开。
@@ -1071,19 +1123,76 @@ pub struct OverviewUpstreamStat {
     pub avg_duration_ms: f64,
 }
 
-/// 服务概览与解析分布：复用详情日分片与保留状态，无详情记录时通过 `available: false` 显式标识。
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct OverviewQtypeCount {
+    pub qtype: String,
+    pub count: DecimalU64,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct OverviewTimelineBucket {
+    pub bucket_start_ms: u64,
+    pub cache_hit: DecimalU64,
+    pub optimistic_hit: DecimalU64,
+    pub upstream: DecimalU64,
+    pub hosts: DecimalU64,
+    pub other: DecimalU64,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct OverviewClientRank {
+    pub key: String,
+    pub display_name: String,
+    pub configured: bool,
+    pub matched_client_id: Option<String>,
+    pub client_ip: Option<String>,
+    pub queries: DecimalU64,
+    pub share_percent: f64,
+    pub cache_hit_rate: f64,
+    pub avg_duration_ms: f64,
+    pub transports: Vec<String>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct OverviewDomainRank {
+    pub qname: String,
+    pub primary_qtype: String,
+    pub queries: DecimalU64,
+    pub share_percent: f64,
+    pub upstream_queries: DecimalU64,
+    pub error_queries: DecimalU64,
+    pub top_error_rcode: Option<String>,
+    pub avg_duration_ms: f64,
+}
+
+/// 服务概览与一体化统计报表：优先使用详情日分片，不可用或无样本时自动回退进程内实时统计。
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ServiceOverview {
     pub window: String,
     pub sampled_at_ms: u64,
     pub available: bool,
+    /// 当前报表的数据来源：`detail_store`（详情库）、`memory_fallback`（进程内实时统计）或 `empty`。
+    pub data_source: String,
+    /// 详情存储状态：`ready`、`disabled` 或 `degraded`。
+    pub detail_status: String,
     pub total_queries: DecimalU64,
     pub cache_hit_rate: Option<f64>,
+    pub avg_client_response_ms: Option<f64>,
+    pub avg_upstream_response_ms: Option<f64>,
+    pub upstream_total_queries: DecimalU64,
     pub sources: OverviewSourceBreakdown,
     pub transports: OverviewTransportBreakdown,
     pub rcodes: Vec<OverviewRcodeCount>,
+    pub qtypes: Vec<OverviewQtypeCount>,
     pub upstreams: Vec<OverviewUpstreamStat>,
+    pub top_clients: Vec<OverviewClientRank>,
+    pub top_domains: Vec<OverviewDomainRank>,
+    pub timeline: Vec<OverviewTimelineBucket>,
     pub detail_bytes: Option<DecimalU64>,
     pub reference_size_bytes: Option<DecimalU64>,
 }

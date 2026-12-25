@@ -1378,13 +1378,28 @@ pub(super) async fn apply_resolve_records(
             let json = serde_json::to_string(execution).map_err(|_| {
                 PortError::new(PortErrorClass::InvalidInput, "sqlite_storage.execution")
             })?;
-            sqlx::query("UPDATE resolve_log SET execution_json = ? WHERE id = ?")
-                .bind(json)
+            sqlx::query(
+                "UPDATE resolve_log SET execution_json = ?, response_duration_us = ? WHERE id = ?",
+            )
+            .bind(json)
+            .bind(
+                execution
+                    .response_duration_us
+                    .map(|value| i64::try_from(value).unwrap_or(i64::MAX)),
+            )
+            .bind(result.last_insert_rowid())
+            .execute(&mut **transaction)
+            .await
+            .map_err(|_| PortError::new(PortErrorClass::Unavailable, "sqlite_storage.execution"))?;
+        }
+        if let Some(upstream_us) = record.upstream_duration_us() {
+            sqlx::query("UPDATE resolve_log SET upstream_duration_us = ? WHERE id = ?")
+                .bind(i64::try_from(upstream_us).unwrap_or(i64::MAX))
                 .bind(result.last_insert_rowid())
                 .execute(&mut **transaction)
                 .await
                 .map_err(|_| {
-                    PortError::new(PortErrorClass::Unavailable, "sqlite_storage.execution")
+                    PortError::new(PortErrorClass::Unavailable, "sqlite_storage.duration")
                 })?;
         }
         if let Some(ecs) = record.ecs() {

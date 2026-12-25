@@ -410,6 +410,9 @@ async fn run_detail_projector(
                             None
                         };
                         let mut record = ResolveDetailRecord::from_resolution_event(&event)?;
+                        if let Some(upstream_us) = event.upstream_duration_us {
+                            record.set_upstream_duration_us(upstream_us);
+                        }
                         if let Some(execution) = execution {
                             record.set_execution(execution.execution);
                             if let Some(ecs) = execution.ecs { record.set_ecs(ecs); }
@@ -584,6 +587,7 @@ mod tests {
             upstream_id: None,
             upstream_member_id: None,
             upstream_used_id: None,
+            upstream_duration_us: None,
             matched_rule_source: None,
             matched_resource_id: None,
             matched_rule_ordinal: None,

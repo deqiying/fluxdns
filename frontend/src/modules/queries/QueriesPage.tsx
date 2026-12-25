@@ -1,4 +1,5 @@
 import { useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import { useInRouterContext, useLocation } from "react-router-dom";
 import {
   Alert,
   Button,
@@ -60,17 +61,28 @@ interface DetailSnapshot {
 }
 
 export function QueriesPage() {
+  const inRouter = useInRouterContext();
+  if (inRouter) return <QueriesPageInRouter />;
+  return <QueriesPageShell initialSearch={typeof window !== "undefined" ? window.location.search : ""} />;
+}
+
+function QueriesPageInRouter() {
+  const { search } = useLocation();
+  return <QueriesPageShell initialSearch={search} />;
+}
+
+function QueriesPageShell({ initialSearch }: { initialSearch: string }) {
   const { timeZone } = useServerTimeZone();
   const [preferences, setPreferences] = useState<QueryPreferences>({ advanced: false, pageSize: 10, sort: "occurred_at", order: "desc", autoRefresh: true });
   const updatePreferences = (changes: Partial<QueryPreferences>) => setPreferences((current) => ({ ...current, ...changes }));
   // 时区变化后重新建立日期/cursor/实时订阅上下文，不沿用旧时区解释的筛选或详情。
-  return <QueriesContent key={timeZone} timeZone={timeZone} preferences={preferences} updatePreferences={updatePreferences} />;
+  return <QueriesContent key={`${timeZone}:${initialSearch}`} timeZone={timeZone} initialSearch={initialSearch} preferences={preferences} updatePreferences={updatePreferences} />;
 }
 
-function QueriesContent({ timeZone, preferences, updatePreferences }: { timeZone: string; preferences: QueryPreferences; updatePreferences: (changes: Partial<QueryPreferences>) => void }) {
+function QueriesContent({ timeZone, initialSearch, preferences, updatePreferences }: { timeZone: string; initialSearch: string; preferences: QueryPreferences; updatePreferences: (changes: Partial<QueryPreferences>) => void }) {
   const { advanced, pageSize, sort, order, autoRefresh } = preferences;
   const drawerTitleId = useId();
-  const [draft, setDraft] = useState<QueryFilter>(() => defaultFilter(timeZone));
+  const [draft, setDraft] = useState<QueryFilter>(() => initialFilterFromSearch(timeZone, initialSearch));
   const [filter, setFilter] = useState<QueryFilter>(draft);
   const [datePreset, setDatePreset] = useState<DatePreset>("7d");
   const [navigation, setNavigation] = useState<Navigation>({ cursor: null, direction: "older" });
@@ -707,6 +719,19 @@ function ConnectionState({ enabled, state, lastUpdatedAt }: { enabled: boolean; 
 
 function defaultFilter(timeZone: string, now = Date.now()): QueryFilter {
   return calendarDayRange(now, 7, timeZone);
+}
+
+/** 支持从服务状态报表下钻时通过 URL 查询参数预填筛选条件。 */
+function initialFilterFromSearch(timeZone: string, search: string): QueryFilter {
+  const base = defaultFilter(timeZone);
+  if (!search) return base;
+  const params = new URLSearchParams(search);
+  const next: QueryFilter = { ...base };
+  for (const key of ["qname", "client_name", "client_ip", "client_id", "matched_client_id", "qtype", "rcode"] as const) {
+    const value = params.get(key)?.trim();
+    if (value) next[key] = value;
+  }
+  return normalizeFilter(next);
 }
 
 function normalizeFilter(filter: QueryFilter): QueryFilter {

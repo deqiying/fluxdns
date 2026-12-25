@@ -205,4 +205,28 @@ describe("MetricsTrendChart", () => {
       vi.stubGlobal("ResizeObserver", original);
     }
   });
+
+  it("可切换到响应延迟模式查看客户端均耗与上游均耗趋势", () => {
+    const clientLatency: RateSample[] = [
+      { at_ms: sampledAt - 2_000, value: { state: "available", value: 1.5 } },
+      { at_ms: sampledAt - 1_000, value: { state: "available", value: 2.5 } },
+    ];
+    const upstreamLatency: RateSample[] = [
+      { at_ms: sampledAt - 2_000, value: { state: "available", value: 20 } },
+      { at_ms: sampledAt - 1_000, value: { state: "available", value: 32 } },
+    ];
+    render(
+      <MetricsTrendChart
+        metrics={{
+          ...metrics,
+          client_latency_trend: clientLatency,
+          upstream_latency_trend: upstreamLatency,
+        }}
+        rateTrend={rateTrend()}
+      />,
+    );
+    fireEvent.click(screen.getByText("响应延迟"));
+    expect(screen.getByRole("img", { name: /客户端与上游响应延迟趋势/ })).toBeInTheDocument();
+    expect(screen.getByRole("group")).toHaveAttribute("aria-label", "13:16:14 UTC，客户端均耗 2.5 ms，上游均耗 32 ms");
+  });
 });

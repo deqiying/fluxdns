@@ -35,6 +35,8 @@
 > 2026-11-26 配置读写增量核对：基线 `be19359` 加工作树，仅更新配置读取失败表现、操作 ID/未决操作删除及两条能力表行；保存结果与磁盘状态见[前端应用实现](application.md#配置保存与磁盘状态2026-11-26)，其余页面沿历史范围。
 >
 > 2026-12-24 全站 UI 重构增量核对：12 个受保护页面及登录/初始化页全部去除装饰性副标题与内联长段说明，配置模块统一迁移至右侧 `ConfigFormDrawer`、`SafeDeleteModal` 与真实入站引用计数，并接入 `service/overview`、`config/summary`、`route-simulate`、`upstream-test`、`resources/refresh` 与 `change-password`；验证边界见下方证据表。
+>
+> 2026-12-25 服务状态报表与折叠侧栏增量核对：修复折叠侧边栏分组标题被 `!important` 样式裁切的问题并统一全站 6px 细圆角滚动条；`/dashboard` 升级为 4+3 顶区（新增响应客户端平均响应时间与上游平均响应时间/请求数）、双模式趋势图（请求速率 / 响应延迟）及同页完整统计报表（`1h/24h/7d/30d`、客户端请求数排行、域名查询排行、时段分布与 QTYPE/RCODE/协议分布），显式区分详情库/内存实时回退/接口错误；`/queries` 支持接收 URL 查询参数（`qname`、`client_name`、`client_ip` 等）实现报表下钻。
 
 ## 路由与数据源
 
@@ -44,8 +46,8 @@
 | --- | --- | --- |
 | `/initialize` | [InitializePage](../../../frontend/src/modules/auth/InitializePage.tsx) | setup 状态与首用户创建、竞争冲突刷新 |
 | `/login` | [LoginPage](../../../frontend/src/modules/auth/LoginPage.tsx) | 登录签发内存 Bearer，HttpOnly Cookie 仅用于认证刷新 |
-| `/dashboard` | [DashboardPage](../../../frontend/src/modules/dashboard/DashboardPage.tsx) | v2 HTTP/WS 的 RSS、CPU 占用、实时 QPS/RPM（卡底附近 600 秒平均值）、在线身份和双单位趋势图 |
-| `/queries` | [QueriesPage](../../../frontend/src/modules/queries/QueriesPage.tsx) | v2 cursor 查询、身份/来源/Answer、实时缓冲和稳定详情 |
+| `/dashboard` | [DashboardPage](../../../frontend/src/modules/dashboard/DashboardPage.tsx) | v2 HTTP/WS 的实时 QPS/RPM、平均响应时间、上游平均响应（含请求数/成功率）、在线客户端/RSS/CPU 紧凑条、双模式趋势图（请求速率 / 响应延迟）与同页统计报表（来源分布、上游响应、数据面摘要、客户端与域名排行、时段与 QTYPE/RCODE/协议分布） |
+| `/queries` | [QueriesPage](../../../frontend/src/modules/queries/QueriesPage.tsx) | v2 cursor 查询、身份/来源/Answer、实时缓冲、稳定详情及 URL 参数下钻预填 |
 | `/system-runtime` | [SystemPage](../../../frontend/src/modules/system/SystemPage.tsx) | v2 进程采样、版本/启动时间及分层内存分析 |
 | `/listeners` | [ListenersPage](../../../frontend/src/modules/listeners/ListenersPage.tsx) | UDP/TCP/DoH 类型化列表、运行状态列与编辑；标题区与 服务状态／解析记录 同构，只显示同步胶囊，不显示 revision |
 | `/upstreams` | [UpstreamsPage](../../../frontend/src/modules/upstreams/UpstreamsPage.tsx) | Hosts/DoH/Group 类型化读写及“上游 / 上游组”URL tab；上游组超时用“数字 + 单位”编辑，默认秒 |
@@ -79,9 +81,11 @@ dashboard 先取 v2 HTTP 快照再订阅 WS metrics；订阅后的逐秒序列�
 
 DashboardPage 的“深色样例/浅色显示”只切换本页 CSS 外观，指标和共享订阅保持不变；离开页面不保存主题。深色文字、缺数提示、双曲线/轴线和按钮采用独立对比色，沿用图表键盘名称与响应式容器。
 
-[`DashboardPage`](../../../frontend/src/modules/dashboard/DashboardPage.tsx) 将 RSS、CPU 占用、实时 QPS、实时 RPM 和在线身份显示为五张独立卡片，窄屏排列成两列；大号数值与单位分开排版，卡底左对齐写口径提示、右对齐写平均值，不可用时保留原始原因说明。两张速率卡片的主值取窗口内原始计数、不做除法：实时 QPS 是最近一个完整秒的请求数（逐秒桶的末位样本），实时 RPM 是过去 60 秒请求数（滚动求和的末位样本），因此与趋势图两条曲线的末端点同口径；平均值统一取近 600 秒窗口，平均 QPS 由后端 `rpm` 标量 ÷ 60 得到、平均 RPM 直接取 `rpm`，后端 `qps` 标量（近 60 秒均值）不再在本页显示。主值与平均值各自独立降级：末位样本不可用或还没有逐秒样本时按暖机/缺口原因显示，不用 0 或旧值替代；单卡宽度放不下时平均值换行并保持右对齐。CPU 与 RSS 复用同一进程采样快照，CPU 以占满一个核心为 100%，多线程可超过 100%。页头“实时连接正常”仅在 WS 为 `open`、快照未过期且查询无错误时出现；过期按本地收到指标的时刻判定，连续 3 个推送周期（3 秒）没有新数据才提示延迟，不与服务端 `sampled_at_ms` 相减，避免两端时钟偏移时状态按推送周期来回切换；延迟、中断和重连分别提示，不用设计稿的正常状态覆盖真实数据。
+[`DashboardPage`](../../../frontend/src/modules/dashboard/DashboardPage.tsx) 顶区采用 4 张核心 DNS KPI 卡（实时 QPS、实时 RPM、平均响应时间、上游平均响应）加下方 3 格紧凑系统条（在线客户端、当前内存、CPU 占用）：大号数值与单位分开排版，不可用时保留原始原因说明而不伪造零值。两张速率卡片的主值取窗口内原始计数、不做除法：实时 QPS 是最近一个完整秒的请求数（逐秒桶的末位样本），实时 RPM 是过去 60 秒请求数（滚动求和的末位样本），因此与趋势图两条曲线的末端点同口径；平均值统一取近 600 秒窗口，平均 QPS 由后端 `rpm` 标量 ÷ 60 得到、平均 RPM 直接取 `rpm`，后端 `qps` 标量（近 60 秒均值）不再在本页显示。平均响应时间展示近 60 秒响应客户端均值（ms）及近 10 分钟均值；上游平均响应展示近 60 秒发往上游均值（ms，含前台回源与后台乐观刷新）及 60 秒请求数与成功率。主值与平均值各自独立降级；CPU 与 RSS 复用同一进程采样快照，CPU 以占满一个核心为 100%，多线程可超过 100%。页头“实时连接正常”仅在 WS 为 `open`、快照未过期且查询无错误时出现；过期按本地收到指标的时刻判定，连续 3 个推送周期（3 秒）没有新数据才提示延迟，不与服务端 `sampled_at_ms` 相减。
 
-[`MetricsTrendChart`](../../../frontend/src/modules/dashboard/MetricsTrendChart.tsx) 在同一绘图区显示 QPS 蓝线和 RPM 青绿色线，分别标注左轴请求/秒、右轴请求/分钟；两条线都逐秒一个点，RPM 由 [`rateTrend`](../../../frontend/src/modules/dashboard/rateTrend.ts) 把快照逐秒 `qps_trend`（订阅基线加每秒增量拼装出的序列）与页面本地保留的最近 120 秒缓存合并后按过去 60 秒滚动求和得出，同一秒以最新快照为准，因此不依赖后端分钟级 `rpm_trend`：后端快照自带窗口起点前 60 秒前瞻秒桶，窗口最左一分钟也有完整求和窗口，只有服务启动不足 660 秒时才按 warmup 给出已覆盖秒数；缺口秒会让其后 60 秒断线，相邻可用样本间隔过大也断开连线，都不用部分窗口凑数。两个轴独立线性缩放，`axisMaximum` 把单格刻度取为不小于峰值四分之一的最小易读整数值：倍数取 1/1.2/1.25/1.5/2/2.5/3/4/5/6/8/10，小量级下非整数倍数被过滤成 1/2/3/4/5/6/8/10，10 倍量级起为 120/125/150/200/250/300/400/500/600/800/1000；轴上限恒为单格的四倍且不额外留余量，因此两轴刻度始终是整数并与同一组五条网格线对齐；横轴标签按分钟给出并在窄屏放宽到 2/5 分钟。采样时间、时间范围、横轴和提示框统一使用服务端展示时区，偏移按各自时间点计算。窗口外样本不参与刻度或选点，不可用区间不连接，孤立有效样本保留为圆端点；空趋势和全不可用趋势有明确提示。提示框由悬停、点按或键盘聚焦显示，离开交互后收起，避免常驻遮挡窄屏曲线；方向键、Home/End 沿共享时间轴按秒选择各序列最近样本，圆点位于该样本实际时间。ResizeObserver 让 SVG 使用容器像素宽度，保持轴文字大小，并在窄屏减少时间刻度。
+[`DashboardPage`](../../../frontend/src/modules/dashboard/DashboardPage.tsx) 在趋势图下方直接承载「统计报表」区，提供 `1h / 24h / 7d / 30d` 窗口切换与手动刷新，包含三列分析卡（来源分布环形图、上游响应条与测速入口、数据面摘要与数据源状态徽标）、双列 4 列定宽零横向滚动条排行表（客户端请求数排行支持按客户端/按源 IP、Top 10/20/50 与本地过滤；域名查询排行支持最热门/慢查询/异常 NX、Top 10/20/50 与本地过滤）以及底部时段堆叠柱图和 QTYPE/RCODE/协议分布。点击排行行通过路由查询参数跳转到 `/queries` 自动预填筛选。当详情库未启用、当前窗口无落盘或存储降级时显示温和的内存实时回退提示条；接口失败时显示明确错误提示与重试按钮，不将异常伪装为无数据。
+
+[`MetricsTrendChart`](../../../frontend/src/modules/dashboard/MetricsTrendChart.tsx) 支持在「请求速率 (QPS/RPM)」与「响应延迟 (客户端均耗/上游均耗 ms)」两种模式间切换，均复用同一逐秒时间轴与响应式 SVG 引擎，且均可点击图例切换单条曲线显隐；请求速率模式在同一绘图区显示 QPS 蓝线和 RPM 青绿色线，分别标注左轴请求/秒、右轴请求/分钟；响应延迟模式使用左轴客户端均耗（ms）与右轴上游均耗（ms），无样本的空闲秒断开不插值。两条速率线都逐秒一个点，RPM 由 [`rateTrend`](../../../frontend/src/modules/dashboard/rateTrend.ts) 把快照逐秒 `qps_trend`（订阅基线加每秒增量拼装出的序列）与页面本地保留的最近 120 秒缓存合并后按过去 60 秒滚动求和得出，同一秒以最新快照为准，因此不依赖后端分钟级 `rpm_trend`：后端快照自带窗口起点前 60 秒前瞻秒桶，窗口最左一分钟也有完整求和窗口，只有服务启动不足 660 秒时才按 warmup 给出已覆盖秒数；缺口秒会让其后 60 秒断线，相邻可用样本间隔过大也断开连线，都不用部分窗口凑数。两个轴独立线性缩放，`axisMaximum` 把单格刻度取为不小于峰值四分之一的最小易读整数值：倍数取 1/1.2/1.25/1.5/2/2.5/3/4/5/6/8/10，小量级下非整数倍数被过滤成 1/2/3/4/5/6/8/10，10 倍量级起为 120/125/150/200/250/300/400/500/600/800/1000；轴上限恒为单格的四倍且不额外留余量，因此两轴刻度始终是整数并与同一组五条网格线对齐；横轴标签按分钟给出并在窄屏放宽到 2/5 分钟。采样时间、时间范围、横轴和提示框统一使用服务端展示时区，偏移按各自时间点计算。窗口外样本不参与刻度或选点，不可用区间不连接，孤立有效样本保留为圆端点；空趋势和全不可用趋势有明确提示。提示框由悬停、点按或键盘聚焦显示，离开交互后收起，避免常驻遮挡窄屏曲线；方向键、Home/End 沿共享时间轴按秒选择各序列最近样本，圆点位于该样本实际时间。ResizeObserver 让 SVG 使用容器像素宽度，保持轴文字大小，并在窄屏减少时间刻度。
 
 [`QueriesPage`](../../../frontend/src/modules/queries/QueriesPage.tsx) 使用 `POST /api/v2/queries/search` 的 opaque previous/next cursor，默认最近 7 天、10 条、发生时间降序，保留 10/20/50/100 条选项；页面显式提交页大小，不改变后端默认值。域名、当前客户端名称、原始/历史匹配 ID、请求 IP、协议、来源、QTYPE、RCODE、结果与缓存状态均在服务端分页前过滤，不伪造页码或总数。query key 包含规范化请求，过滤、排序或页大小变化清除 cursor、实时缓冲和详情。
 

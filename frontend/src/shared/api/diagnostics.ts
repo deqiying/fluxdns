@@ -11,10 +11,35 @@ export type UpstreamTestResult = Schemas["UpstreamTestResult"];
 export type ResourceRefreshRequest = Schemas["ResourceRefreshRequest"];
 export type ResourceRefreshResult = Schemas["ResourceRefreshResult"];
 
-export const overviewKey = (window: "1h" | "24h" = "24h") => ["api", "v2", "service", "overview", window] as const;
+export type OverviewWindow = ServiceOverview["window"];
+export type OverviewClientGroup = "client" | "ip";
+export type OverviewDomainTab = "all" | "slow" | "error";
 
-export function fetchServiceOverview(window: "1h" | "24h" = "24h", signal?: AbortSignal): Promise<ServiceOverview> {
-  return apiV2Request(`/service/overview?window=${window}`, { signal });
+export interface ServiceOverviewParams {
+  window?: OverviewWindow;
+  top?: number;
+  clientGroup?: OverviewClientGroup;
+  domainTab?: OverviewDomainTab;
+}
+
+export const overviewKey = (params: ServiceOverviewParams = {}) => [
+  "api",
+  "v2",
+  "service",
+  "overview",
+  params.window ?? "24h",
+  params.top ?? 10,
+  params.clientGroup ?? "client",
+  params.domainTab ?? "all",
+] as const;
+
+export function fetchServiceOverview(params: ServiceOverviewParams = {}, signal?: AbortSignal): Promise<ServiceOverview> {
+  const search = new URLSearchParams();
+  search.set("window", params.window ?? "24h");
+  if (params.top !== undefined) search.set("top", String(params.top));
+  if (params.clientGroup) search.set("client_group", params.clientGroup);
+  if (params.domainTab) search.set("domain_tab", params.domainTab);
+  return apiV2Request(`/service/overview?${search.toString()}`, { signal });
 }
 
 export function simulateRoute(request: RouteSimulateRequest): Promise<RouteSimulateResult> {

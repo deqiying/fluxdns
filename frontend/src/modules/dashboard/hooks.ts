@@ -1,7 +1,7 @@
 import { useEffect, useState } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { getSummaryPollInterval } from "@/app/query-client";
-import { fetchServiceOverview, overviewKey } from "@/shared/api/diagnostics";
+import { fetchServiceOverview, overviewKey, type ServiceOverviewParams } from "@/shared/api/diagnostics";
 import { managementEvents, type EventConnectionState } from "@/shared/api/events";
 import { fetchConfigSummary } from "@/shared/config/api";
 import { configKeys } from "@/shared/config/query-keys";
@@ -80,10 +80,10 @@ export function useServiceMetrics() {
   return { ...query, connectionState, stale };
 }
 
-export function useServiceOverview(window: "1h" | "24h" = "24h") {
+export function useServiceOverview(params: ServiceOverviewParams = {}) {
   return useQuery({
-    queryKey: overviewKey(window),
-    queryFn: ({ signal }) => fetchServiceOverview(window, signal),
+    queryKey: overviewKey(params),
+    queryFn: ({ signal }) => fetchServiceOverview(params, signal),
     refetchInterval: () => getSummaryPollInterval(),
   });
 }

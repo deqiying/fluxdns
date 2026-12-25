@@ -1121,17 +1121,62 @@ export interface components {
             success_rate: number;
             avg_duration_ms: number;
         };
+        OverviewQtypeCount: {
+            qtype: string;
+            count: components["schemas"]["DecimalU64"];
+        };
+        OverviewTimelineBucket: {
+            bucket_start_ms: components["schemas"]["SafeInteger"];
+            cache_hit: components["schemas"]["DecimalU64"];
+            optimistic_hit: components["schemas"]["DecimalU64"];
+            upstream: components["schemas"]["DecimalU64"];
+            hosts: components["schemas"]["DecimalU64"];
+            other: components["schemas"]["DecimalU64"];
+        };
+        OverviewClientRank: {
+            key: string;
+            display_name: string;
+            configured: boolean;
+            matched_client_id: string | null;
+            client_ip: string | null;
+            queries: components["schemas"]["DecimalU64"];
+            share_percent: number;
+            cache_hit_rate: number;
+            avg_duration_ms: number;
+            transports: ("udp" | "tcp" | "doh")[];
+        };
+        OverviewDomainRank: {
+            qname: string;
+            primary_qtype: string;
+            queries: components["schemas"]["DecimalU64"];
+            share_percent: number;
+            upstream_queries: components["schemas"]["DecimalU64"];
+            error_queries: components["schemas"]["DecimalU64"];
+            top_error_rcode: string | null;
+            avg_duration_ms: number;
+        };
         ServiceOverview: {
             /** @enum {string} */
-            window: "1h" | "24h";
+            window: "1h" | "24h" | "7d" | "30d";
             sampled_at_ms: components["schemas"]["SafeInteger"];
             available: boolean;
+            /** @enum {string} */
+            data_source: "detail_store" | "memory_fallback" | "empty";
+            /** @enum {string} */
+            detail_status: "ready" | "disabled" | "degraded";
             total_queries: components["schemas"]["DecimalU64"];
             cache_hit_rate: number | null;
+            avg_client_response_ms: number | null;
+            avg_upstream_response_ms: number | null;
+            upstream_total_queries: components["schemas"]["DecimalU64"];
             sources: components["schemas"]["OverviewSourceBreakdown"];
             transports: components["schemas"]["OverviewTransportBreakdown"];
             rcodes: components["schemas"]["OverviewRcodeCount"][];
+            qtypes: components["schemas"]["OverviewQtypeCount"][];
             upstreams: components["schemas"]["OverviewUpstreamStat"][];
+            top_clients: components["schemas"]["OverviewClientRank"][];
+            top_domains: components["schemas"]["OverviewDomainRank"][];
+            timeline: components["schemas"]["OverviewTimelineBucket"][];
             detail_bytes: components["schemas"]["DecimalU64"] | null;
             reference_size_bytes: components["schemas"]["DecimalU64"] | null;
         };
@@ -1506,8 +1551,17 @@ export interface components {
             online_clients: components["schemas"]["CountMeasurement"];
             rss_bytes: components["schemas"]["BytesMeasurement"];
             cpu_percent: components["schemas"]["NumberMeasurement"];
+            client_avg_response_ms: components["schemas"]["NumberMeasurement"];
+            client_avg_response_10m_ms: components["schemas"]["NumberMeasurement"];
+            upstream_avg_response_ms: components["schemas"]["NumberMeasurement"];
+            upstream_avg_response_10m_ms: components["schemas"]["NumberMeasurement"];
+            upstream_requests_60s: components["schemas"]["SafeInteger"];
+            upstream_requests_10m: components["schemas"]["SafeInteger"];
+            upstream_success_rate_60s: number | null;
             qps_trend: components["schemas"]["RateSample"][];
             rpm_trend: components["schemas"]["RateSample"][];
+            client_latency_trend: components["schemas"]["RateSample"][];
+            upstream_latency_trend: components["schemas"]["RateSample"][];
         };
         ServiceMetricsDelta: {
             sampled_at_ms: components["schemas"]["SafeInteger"];
@@ -1516,8 +1570,17 @@ export interface components {
             online_clients: components["schemas"]["CountMeasurement"];
             rss_bytes: components["schemas"]["BytesMeasurement"];
             cpu_percent: components["schemas"]["NumberMeasurement"];
+            client_avg_response_ms: components["schemas"]["NumberMeasurement"];
+            client_avg_response_10m_ms: components["schemas"]["NumberMeasurement"];
+            upstream_avg_response_ms: components["schemas"]["NumberMeasurement"];
+            upstream_avg_response_10m_ms: components["schemas"]["NumberMeasurement"];
+            upstream_requests_60s: components["schemas"]["SafeInteger"];
+            upstream_requests_10m: components["schemas"]["SafeInteger"];
+            upstream_success_rate_60s: number | null;
             qps_samples: components["schemas"]["RateSample"][];
             rpm_samples: components["schemas"]["RateSample"][];
+            client_latency_samples: components["schemas"]["RateSample"][];
+            upstream_latency_samples: components["schemas"]["RateSample"][];
         };
         HostEnvironment: {
             /** @description 操作系统产品或发行版名称；读取失败为 null */
@@ -2141,7 +2204,10 @@ export interface operations {
     getServiceOverview: {
         parameters: {
             query?: {
-                window?: "1h" | "24h";
+                window?: "1h" | "24h" | "7d" | "30d";
+                top?: number;
+                client_group?: "client" | "ip";
+                domain_tab?: "all" | "slow" | "error";
             };
             header?: never;
             path?: never;
@@ -2149,7 +2215,7 @@ export interface operations {
         };
         requestBody?: never;
         responses: {
-            /** @description 解析来源、传输协议、RCODE、上游延迟与存储水位聚合概览 */
+            /** @description 解析来源、传输协议、RCODE、QTYPE、上游延迟、客户端/域名排行与存储水位一体化报表 */
             200: {
                 headers: {
                     [name: string]: unknown;

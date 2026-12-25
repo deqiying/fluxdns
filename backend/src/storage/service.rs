@@ -296,6 +296,15 @@ impl StorageRuntime {
         let mut detail_cancellation = None;
         let mut detail_task = None;
         let detail_writer = if config.dns.resolve_log.enable {
+            if let Err(error) = detail_store.startup_write_probe(deadline).await {
+                tracing::warn!(
+                    event = "detail_shard_startup_probe_failed",
+                    operation = error.operation(),
+                    class = error.class().as_str(),
+                    path = %config.database.records_path.display(),
+                    "解析详情目录启动可写探针失败（Docker 下若使用 cap_drop: ALL 请确认挂载目录归属与写权限），概览将自动回退内存实时统计"
+                );
+            }
             let (writer, worker) = ShardedResolveDetailWriter::channel(
                 Arc::clone(&detail_store),
                 DEFAULT_RESOLVE_LOG_QUEUE_CAPACITY,

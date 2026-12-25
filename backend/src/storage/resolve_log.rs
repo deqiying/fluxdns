@@ -26,6 +26,7 @@ const MAX_ANSWER_JSON_BYTES: usize = 4_096;
 pub struct ResolveDetailRecord {
     execution: Option<crate::dns::RequestTraceSnapshot>,
     ecs: Option<crate::dns::ecs::QueryEcs>,
+    upstream_duration_us: Option<u64>,
     occurred_at: SystemTime,
     duration_millis: u64,
     dns_core_duration_micros: u64,
@@ -161,6 +162,7 @@ impl ResolveDetailRecord {
         Ok(Self {
             execution: None,
             ecs: None,
+            upstream_duration_us: None,
             occurred_at: event.occurred_at,
             duration_millis: event.duration_millis,
             dns_core_duration_micros: event.dns_core_duration_micros,
@@ -194,6 +196,14 @@ impl ResolveDetailRecord {
             cache_status: event.cache_status,
             runtime_revision: event.runtime_revision,
         })
+    }
+
+    pub(crate) fn set_upstream_duration_us(&mut self, value: u64) {
+        self.upstream_duration_us = Some(value);
+    }
+
+    pub const fn upstream_duration_us(&self) -> Option<u64> {
+        self.upstream_duration_us
     }
 
     pub const fn occurred_at(&self) -> SystemTime {

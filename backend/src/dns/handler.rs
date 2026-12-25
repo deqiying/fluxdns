@@ -62,6 +62,8 @@ pub struct DnsResolutionObservation {
     pub upstream_member_id: Option<Arc<str>>,
     /// 产生响应内容的 direct/member ID；cache hit 时表示缓存生产来源。
     pub upstream_used_id: Option<Arc<str>>,
+    /// 本次前台真实访问上游的往返耗时（微秒）；缓存命中或本地 Hosts 时为 `None`。
+    pub upstream_duration_us: Option<u64>,
     pub source: StatsSource,
     pub cache_status: CacheStatus,
 }

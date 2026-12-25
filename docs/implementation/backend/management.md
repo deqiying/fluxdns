@@ -29,6 +29,8 @@
 > 2026-11-26 配置读写增量核对：基线 `be19359` 加工作树，重写入口、契约、诊断、配置状态、配置保存与磁盘操作、路由保护与首次用户写入各节；外部差异、配置事务与 2026-11-06 单次保存章节随实现删除。
 >
 > 2026-12-24 WebUI 配套 API 增量核对：新增列表项安全删除（`config::change` `Delete` + `writer::items` 空列表写回）、模块入站引用反查 `ConfigRead.inbound_references`、`GET /api/v2/config/summary`、`GET /api/v2/service/overview`、`POST /api/v2/diagnostics/route-simulate`、`POST /api/v2/diagnostics/upstream-test`、`POST /api/v2/resources/refresh` 与 `POST /api/v2/auth/change-password`；本轮完成 Rust 全量测试、Clippy、OpenAPI 契约测试与 `webui-embed` 构建，未做独立 live 进程/浏览器联合验收。
+>
+> 2026-12-25 实时延迟、同页报表与 Docker 详情库无数据修复增量核对：`ServiceMetrics` 与 WS `metrics_delta` 新增客户端/上游平均响应时间、上游 60s/10m 请求数与成功率及逐秒延迟趋势；新增进程内有界 [`RealtimeAnalytics`](../../../backend/src/management/analytics.rs) 支撑 `GET /api/v2/service/overview` 在 `resolve_log` 关闭、无落盘或存储降级时的自动回退；`GET /api/v2/service/overview` 扩展支持 `window=1h|24h|7d|30d`、`top`、`client_group`、`domain_tab`，返回客户端/域名排行、时段分布与 QTYPE/RCODE 分布并修正上游聚合仅计入真实 `source = 'upstream'` 记录；[`detail_shards.rs`](../../../backend/src/storage/detail_shards.rs) 升级日分片锁为 `RwLock`、修复 Docker/NAS 挂载下误判父级符号链接与 `nlink != 1` 以及 WAL 只读打开失败问题，并增加启动可写探针与失败节流告警。
 
 ## 入口与生命周期
 
@@ -199,7 +201,11 @@ Windows 使用 Bearer 子项当时的内嵌 binary、独立 `_fluxdns/p1-bearer-
 
 ## P1 服务与进程指标（2026-09-08）
 
-[`metrics.rs`](../../../backend/src/management/metrics.rs) 提供进程级唯一 `MetricsOwner`。UDP、TCP 和 DoH GET/POST 在入站基础校验完成且 `Runtime` 成功接纳后调用同一计数入口；上游重试、single-flight 分支和被容量拒绝的请求不会重复或提前计数。请求窗口使用 661 个有界秒桶保留当前不完整秒：QPS 为最近 60 秒请求数除以 60，RPM 为最近 600 秒请求数除以 10；快照的逐秒趋势输出已完成的最多 660 个秒桶和最多 10 个分钟桶。660 秒上限比十分钟绘图窗口多带 60 秒前瞻样本，使窗口最左一分钟也能按完整 60 秒窗口求和，不必退化成部分窗口。
+[`metrics.rs`](../../../backend/src/management/metrics.rs) 提供进程级唯一 `MetricsOwner`。UDP、TCP 和 DoH GET/POST 在入站基础校验完成且 `Runtime` 成功接纳后调用同一计数入口；上游重试、single-flight 分支和被容量拒绝的请求不会重复或提前计数。请求窗口使用 661 个有界秒桶保留当前不完整秒：QPS 为最近 60 秒请求数除以 60，RPM 为最近 600 秒请求数除以 10；同时在秒桶内累计响应客户端耗时（`record_client_response`）与发往上游耗时及成功次数（`record_upstream_exchange`，覆盖前台回源与后台乐观刷新、忽略已取消请求），输出 `client_avg_response_ms` / `client_avg_response_10m_ms`、`upstream_avg_response_ms` / `upstream_avg_response_10m_ms`、`upstream_requests_60s` / `upstream_requests_10m`、`upstream_success_rate_60s` 以及逐秒 `client_latency_trend` / `upstream_latency_trend`（空闲秒返回不可用，不伪造 `0 ms`）。快照的逐秒趋势输出已完成的最多 660 个秒桶和最多 10 个分钟桶（延迟趋势最多 600 个秒桶）。660 秒上限比十分钟绘图窗口多带 60 秒前瞻样本，使窗口最左一分钟也能按完整 60 秒窗口求和，不必退化成部分窗口。
+
+[`MetricsOwner`](../../../backend/src/management/metrics.rs) 同时持有进程内有界聚合器 [`RealtimeAnalytics`](../../../backend/src/management/analytics.rs)（`1h` 按 60 个分钟桶、`24h` 按 24 个小时桶保存，每小时客户端上限 512、域名上限 1024），无论 `dns.resolve_log.enable` 是否开启均记录请求来源、协议、QTYPE、RCODE、客户端与域名计数及上游调用指标。`GET /api/v2/service/overview` 优先通过 [`DetailShardStore::aggregate_overview_report`](../../../backend/src/storage/detail_query.rs)（单次聚合扫描 + `AND source = 'upstream'` 过滤 + `top_clients` / `top_domains` / `qtypes` / `timeline`）读取落盘详情，并在 `resolve_log` 关闭、窗口无落盘数据或分片存储读取降级时自动回退到 `RealtimeAnalytics`，通过 `data_source`（`detail_store` / `memory_fallback` / `empty`）与 `detail_status`（`ready` / `disabled` / `degraded`）显式告知前端。
+
+针对 Docker / 容器卷 / NAS 挂载环境，[`detail_shards.rs`](../../../backend/src/storage/detail_shards.rs) 仅检查受管目录与分片文件本身是否为符号链接（不再误拒宿主机祖先路径软链），Unix 侧移除过严的 `nlink != 1` 拒绝并保留 `(dev, ino)` 受保护文件冲突校验，只读池在 WAL `-shm` 无法建立时回退至 `create_if_missing(false)` + `PRAGMA query_only = ON`，并将按日锁升级为 `RwLock` 降低读写竞争；启动时执行 `startup_write_probe` 并在写入 worker 失败时按 30 秒节流输出 `tracing::warn!`。
 
 在线身份只保留 SHA-256 脱敏 key 与最后出现秒。有效 `client_id` 优先，否则使用规范化后的有效 IP；ID、IPv4 和 IPv6 使用不同域前缀，IPv4-mapped IPv6 归一为 IPv4。表容量固定 4096，容量丢失影响的 60 秒窗口返回 `observation_gap`；进程启动未覆盖 60/600 秒时返回 `warmup` 和 `observed_seconds`，没有请求只有在完整窗口后才报告真实 0。该路径不依赖详情开关，也不把原始身份写入统计库或 telemetry label。
 

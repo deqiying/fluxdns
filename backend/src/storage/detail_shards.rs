@@ -13,8 +13,7 @@ use sqlx::{Row, SqlitePool};
 use thiserror::Error;
 use time::{Date, Month};
 use tokio::sync::{
-    OwnedMutexGuard, OwnedRwLockReadGuard, OwnedRwLockWriteGuard, OwnedSemaphorePermit, RwLock,
-    Semaphore, mpsc,
+    OwnedRwLockReadGuard, OwnedRwLockWriteGuard, OwnedSemaphorePermit, RwLock, Semaphore, mpsc,
 };
 
 use crate::dns::Deadline;
@@ -76,7 +75,7 @@ struct DetailShardState {
 pub struct DetailShardStore {
     root: Arc<PathBuf>,
     protected_paths: Arc<Vec<PathBuf>>,
-    day_locks: Mutex<HashMap<i32, Weak<tokio::sync::Mutex<()>>>>,
+    day_locks: Mutex<HashMap<i32, Weak<RwLock<()>>>>,
     retention_gate: Arc<RwLock<()>>,
     permits: Arc<Semaphore>,
     max_active: usize,
@@ -110,6 +109,12 @@ impl Drop for CachedWriteShard {
     }
 }
 
+#[allow(dead_code)] // 区分只读并发与写/退役独占，避免概览或报表查询与后台批写互锁。
+enum DetailDayGuard {
+    Read(OwnedRwLockReadGuard<()>),
+    Write(OwnedRwLockWriteGuard<()>),
+}
+
 /// 已校验归属且受 registry 约束的单日 SQLite lease。
 #[allow(dead_code)] // BC-09/10 将消费只读 pool、日期定位和显式关闭入口。
 pub(crate) struct DetailShardLease {
@@ -118,7 +123,7 @@ pub(crate) struct DetailShardLease {
     pool: SqlitePool,
     active: Arc<AtomicUsize>,
     _retention_guard: OwnedRwLockReadGuard<()>,
-    _day_guard: OwnedMutexGuard<()>,
+    _day_guard: DetailDayGuard,
     _permit: OwnedSemaphorePermit,
 }
 
@@ -142,7 +147,7 @@ pub(crate) struct DetailShardRetirementLease {
     protected_paths: Arc<Vec<PathBuf>>,
     #[cfg(test)]
     fail_reclaim_delete_once: Arc<AtomicBool>,
-    _day_guard: OwnedMutexGuard<()>,
+    _day_guard: OwnedRwLockWriteGuard<()>,
 }
 
 impl DetailShardStore {
@@ -188,6 +193,22 @@ impl DetailShardStore {
     /// 内存探针只读当前是否持有可复用的当日写入分片连接。
     pub(crate) fn has_cached_writer(&self) -> bool {
         self.cached_writer_present.load(Ordering::Acquire)
+    }
+
+    /// 启动阶段探测详情分片目录可写性，尽早暴露 Docker 卷归属/权限问题而不留业务脏数据。
+    pub(crate) async fn startup_write_probe(&self, deadline: Deadline) -> Result<(), PortError> {
+        prepare_managed_root(&self.root, &self.protected_paths).await?;
+        let probe_path = self
+            .root
+            .join(format!(".fluxdns-write-probe-{}", std::process::id()));
+        deadline_future(deadline, "detail_shard.startup_probe", async {
+            tokio::fs::write(&probe_path, b"").await.map_err(|_| {
+                PortError::new(PortErrorClass::Unavailable, "detail_shard.startup_probe")
+            })?;
+            let _ = tokio::fs::remove_file(&probe_path).await;
+            Ok(())
+        })
+        .await?
     }
 
     pub fn root(&self) -> &Path {
@@ -245,8 +266,15 @@ impl DetailShardStore {
             return Ok(None);
         }
         let day_lock = self.day_lock(day_utc);
-        let day_guard =
-            deadline_future(deadline, "detail_shard.day_lease", day_lock.lock_owned()).await?;
+        let day_guard = if writable {
+            DetailDayGuard::Write(
+                deadline_future(deadline, "detail_shard.day_lease", day_lock.write_owned()).await?,
+            )
+        } else {
+            DetailDayGuard::Read(
+                deadline_future(deadline, "detail_shard.day_lease", day_lock.read_owned()).await?,
+            )
+        };
         let permit = match Arc::clone(&self.permits).try_acquire_owned() {
             Ok(permit) => permit,
             Err(tokio::sync::TryAcquireError::NoPermits) => {
@@ -406,7 +434,7 @@ impl DetailShardStore {
         let path = self.shard_path(day_utc)?;
         let day_lock = self.day_lock(day_utc);
         let _day_guard =
-            deadline_future(deadline, "detail_shard.day_lease", day_lock.lock_owned()).await?;
+            deadline_future(deadline, "detail_shard.day_lease", day_lock.write_owned()).await?;
         if !self.day_is_visible(day_utc) {
             return if self.day_is_retired(day_utc) {
                 Ok(SqliteResolveDetailFlushSummary {
@@ -568,7 +596,7 @@ impl DetailShardStore {
         let guard = deadline_future(
             deadline,
             "detail_shard.retire",
-            self.day_lock(day_utc).lock_owned(),
+            self.day_lock(day_utc).write_owned(),
         )
         .await?;
         self.close_cached_writer_for_day(day_utc, deadline).await?;
@@ -721,13 +749,13 @@ impl DetailShardStore {
         Ok(())
     }
 
-    fn day_lock(&self, day_utc: i32) -> Arc<tokio::sync::Mutex<()>> {
+    fn day_lock(&self, day_utc: i32) -> Arc<RwLock<()>> {
         let mut locks = self.day_locks.lock().unwrap();
         locks.retain(|_, lock| lock.strong_count() > 0);
         if let Some(lock) = locks.get(&day_utc).and_then(Weak::upgrade) {
             return lock;
         }
-        let lock = Arc::new(tokio::sync::Mutex::new(()));
+        let lock = Arc::new(RwLock::new(()));
         locks.insert(day_utc, Arc::downgrade(&lock));
         lock
     }
@@ -1026,6 +1054,7 @@ impl ShardedResolveDetailWorker {
             );
         }
         let mut summary = SqliteResolveDetailRunSummary::default();
+        let mut last_error_log: Option<Instant> = None;
         let mut interval = tokio::time::interval(flush_interval);
         interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         interval.tick().await;
@@ -1049,12 +1078,14 @@ impl ShardedResolveDetailWorker {
                     if self.pending.len() >= self.max_batch {
                         merge_run_flush(
                             &mut summary,
+                            &mut last_error_log,
                             self.flush(Deadline::new(Instant::now() + operation_timeout)).await,
                         );
                     }
                 }
                 _ = interval.tick() => merge_run_flush(
                     &mut summary,
+                    &mut last_error_log,
                     self.flush(Deadline::new(Instant::now() + operation_timeout)).await,
                 ),
             }
@@ -1075,11 +1106,26 @@ fn merge_flush(
 
 fn merge_run_flush(
     summary: &mut SqliteResolveDetailRunSummary,
+    last_error_log: &mut Option<Instant>,
     result: Result<SqliteResolveDetailFlushSummary, PortError>,
 ) {
     match result {
         Ok(value) => merge_flush(&mut summary.flush, value),
-        Err(_) => summary.failed_flushes = summary.failed_flushes.saturating_add(1),
+        Err(error) => {
+            summary.failed_flushes = summary.failed_flushes.saturating_add(1);
+            let now = Instant::now();
+            if last_error_log.is_none_or(|last| now.duration_since(last) >= Duration::from_secs(30))
+            {
+                *last_error_log = Some(now);
+                tracing::warn!(
+                    event = "detail_shard_flush_failed",
+                    operation = error.operation(),
+                    class = error.class().as_str(),
+                    failed_flushes = summary.failed_flushes,
+                    "解析详情分片写入失败，将在后续周期重试"
+                );
+            }
+        }
     }
 }
 
@@ -1119,32 +1165,64 @@ async fn open_shard_pool(
     writable: bool,
     deadline: Deadline,
 ) -> Result<SqlitePool, PortError> {
-    let options = if writable {
-        SqliteConnectOptions::new()
+    if writable {
+        let options = SqliteConnectOptions::new()
             .filename(path)
             .create_if_missing(true)
             .journal_mode(SqliteJournalMode::Wal)
             .synchronous(SqliteSynchronous::Normal)
             // 限制每个详情分片连接的 page cache 为 1 MiB。
             .pragma("cache_size", "-1024")
-            .busy_timeout(SQLITE_BUSY_TIMEOUT.min(deadline.remaining(Instant::now())))
-    } else {
-        SqliteConnectOptions::new()
-            .filename(path)
-            .read_only(true)
-            .pragma("cache_size", "-1024")
-            .busy_timeout(SQLITE_BUSY_TIMEOUT.min(deadline.remaining(Instant::now())))
-    };
-    deadline_future(
+            .busy_timeout(SQLITE_BUSY_TIMEOUT.min(deadline.remaining(Instant::now())));
+        return deadline_future(
+            deadline,
+            "detail_shard.open",
+            SqlitePoolOptions::new()
+                .max_connections(1)
+                .acquire_timeout(deadline.remaining(Instant::now()))
+                .connect_with(options),
+        )
+        .await?
+        .map_err(|_| PortError::new(PortErrorClass::Unavailable, "detail_shard.open"));
+    }
+
+    let ro_options = SqliteConnectOptions::new()
+        .filename(path)
+        .read_only(true)
+        .pragma("cache_size", "-1024")
+        .busy_timeout(SQLITE_BUSY_TIMEOUT.min(deadline.remaining(Instant::now())));
+    let first = deadline_future(
         deadline,
         "detail_shard.open",
         SqlitePoolOptions::new()
             .max_connections(1)
             .acquire_timeout(deadline.remaining(Instant::now()))
-            .connect_with(options),
+            .connect_with(ro_options),
     )
-    .await?
-    .map_err(|_| PortError::new(PortErrorClass::Unavailable, "detail_shard.open"))
+    .await?;
+    match first {
+        Ok(pool) => Ok(pool),
+        Err(_) => {
+            // Docker 卷或 WAL 恢复瞬间只读打开可能因缺少 -shm 报 SQLITE_CANTOPEN；
+            // 回退为不建文件的 query_only 连接，既保证零写入，又兼容 WAL 读取。
+            let fallback_options = SqliteConnectOptions::new()
+                .filename(path)
+                .create_if_missing(false)
+                .pragma("query_only", "ON")
+                .pragma("cache_size", "-1024")
+                .busy_timeout(SQLITE_BUSY_TIMEOUT.min(deadline.remaining(Instant::now())));
+            deadline_future(
+                deadline,
+                "detail_shard.open",
+                SqlitePoolOptions::new()
+                    .max_connections(1)
+                    .acquire_timeout(deadline.remaining(Instant::now()))
+                    .connect_with(fallback_options),
+            )
+            .await?
+            .map_err(|_| PortError::new(PortErrorClass::Unavailable, "detail_shard.open"))
+        }
+    }
 }
 
 async fn open_existing_writable_shard_pool(
@@ -1324,6 +1402,22 @@ async fn initialize_or_validate_shard(
                 .execute(&mut *transaction).await
                 .map_err(|_| PortError::new(PortErrorClass::Unavailable, "detail_shard.ecs_column"))?;
         }
+        let has_resp_us: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM pragma_table_info('resolve_log') WHERE name = 'response_duration_us'")
+            .fetch_one(&mut *transaction).await
+            .map_err(|_| PortError::new(PortErrorClass::Unavailable, "detail_shard.duration_column"))?;
+        if has_resp_us == 0 {
+            sqlx::query("ALTER TABLE resolve_log ADD COLUMN response_duration_us INTEGER")
+                .execute(&mut *transaction).await
+                .map_err(|_| PortError::new(PortErrorClass::Unavailable, "detail_shard.duration_column"))?;
+        }
+        let has_up_us: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM pragma_table_info('resolve_log') WHERE name = 'upstream_duration_us'")
+            .fetch_one(&mut *transaction).await
+            .map_err(|_| PortError::new(PortErrorClass::Unavailable, "detail_shard.duration_column"))?;
+        if has_up_us == 0 {
+            sqlx::query("ALTER TABLE resolve_log ADD COLUMN upstream_duration_us INTEGER")
+                .execute(&mut *transaction).await
+                .map_err(|_| PortError::new(PortErrorClass::Unavailable, "detail_shard.duration_column"))?;
+        }
         transaction.commit().await.map_err(|_| {
             PortError::new(PortErrorClass::Unavailable, "detail_shard.initialize")
         })?;
@@ -1440,7 +1534,7 @@ fn validate_managed_root(
     if !root.is_absolute() || root.file_name().is_none() {
         return Err(DetailShardStoreBuildError::InvalidPath);
     }
-    reject_linked_components(root)?;
+    // 仅校验受管目录本身（不再遍历 `/` 至宿主挂载点祖先，兼容 Docker/NAS 系统软链路径）。
     match fs::symlink_metadata(root) {
         Ok(metadata) if !metadata.is_dir() || is_link_or_reparse(&metadata) => {
             return Err(DetailShardStoreBuildError::InvalidPath);
@@ -1488,7 +1582,6 @@ fn validate_existing_managed_file(
     path: &Path,
     protected_paths: &[PathBuf],
 ) -> Result<(), PortError> {
-    reject_linked_components(path).map_err(build_error_to_port)?;
     match fs::symlink_metadata(path) {
         Ok(metadata) if !metadata.is_file() || is_link_or_reparse(&metadata) => {
             return Err(PortError::new(
@@ -1496,9 +1589,7 @@ fn validate_existing_managed_file(
                 "detail_shard.path",
             ));
         }
-        Ok(_) => {
-            opened_file_identity(path, true).map_err(build_error_to_port)?;
-        }
+        Ok(_) => {}
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
         Err(_) => {
             return Err(PortError::new(
@@ -1523,61 +1614,31 @@ fn build_error_to_port(_: DetailShardStoreBuildError) -> PortError {
     PortError::new(PortErrorClass::InvalidInput, "detail_shard.path")
 }
 
-fn reject_linked_components(path: &Path) -> Result<(), DetailShardStoreBuildError> {
-    let mut current = PathBuf::new();
-    for component in path.components() {
-        current.push(component.as_os_str());
-        match fs::symlink_metadata(&current) {
-            Ok(metadata) => {
-                if is_link_or_reparse(&metadata) || current != path && !metadata.is_dir() {
-                    return Err(DetailShardStoreBuildError::InvalidPath);
-                }
-            }
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => break,
-            Err(_) => return Err(DetailShardStoreBuildError::InvalidPath),
-        }
-    }
-    Ok(())
-}
-
 fn same_existing_file(left: &Path, right: &Path) -> bool {
     matches!(
-        (
-            opened_file_identity(left, false),
-            opened_file_identity(right, false)
-        ),
+        (opened_file_identity(left), opened_file_identity(right)),
         (Ok(left), Ok(right)) if left == right
     )
 }
 
 #[cfg(windows)]
-fn opened_file_identity(
-    path: &Path,
-    reject_hard_links: bool,
-) -> Result<String, DetailShardStoreBuildError> {
+fn opened_file_identity(path: &Path) -> Result<String, DetailShardStoreBuildError> {
     use std::os::windows::io::AsRawHandle;
     use windows_sys::Win32::Storage::FileSystem::{
-        BY_HANDLE_FILE_INFORMATION, FILE_ID_INFO, FileIdInfo, GetFileInformationByHandle,
-        GetFileInformationByHandleEx,
+        FILE_ID_INFO, FileIdInfo, GetFileInformationByHandleEx,
     };
 
     let file = fs::File::open(path).map_err(|_| DetailShardStoreBuildError::InvalidPath)?;
-    let mut info = std::mem::MaybeUninit::<BY_HANDLE_FILE_INFORMATION>::zeroed();
     let mut id = std::mem::MaybeUninit::<FILE_ID_INFO>::zeroed();
-    // 有效 File 句柄与准确结构长度；仅在两个 Win32 调用成功后读取结构。
+    // 有效 File 句柄与准确结构长度；仅在 Win32 调用成功后读取结构。
     unsafe {
-        if GetFileInformationByHandle(file.as_raw_handle(), info.as_mut_ptr()) == 0
-            || GetFileInformationByHandleEx(
-                file.as_raw_handle(),
-                FileIdInfo,
-                id.as_mut_ptr().cast(),
-                std::mem::size_of::<FILE_ID_INFO>() as u32,
-            ) == 0
+        if GetFileInformationByHandleEx(
+            file.as_raw_handle(),
+            FileIdInfo,
+            id.as_mut_ptr().cast(),
+            std::mem::size_of::<FILE_ID_INFO>() as u32,
+        ) == 0
         {
-            return Err(DetailShardStoreBuildError::InvalidPath);
-        }
-        let info = info.assume_init();
-        if reject_hard_links && info.nNumberOfLinks != 1 {
             return Err(DetailShardStoreBuildError::InvalidPath);
         }
         let id = id.assume_init();
@@ -1589,24 +1650,17 @@ fn opened_file_identity(
 }
 
 #[cfg(unix)]
-fn opened_file_identity(
-    path: &Path,
-    reject_hard_links: bool,
-) -> Result<String, DetailShardStoreBuildError> {
+fn opened_file_identity(path: &Path) -> Result<String, DetailShardStoreBuildError> {
     use std::os::unix::fs::MetadataExt;
 
+    // 不再一刀切拒绝 nlink != 1，兼容 overlayfs / FUSE / VirtioFS 等容器挂载卷；
+    // 通过 (dev, ino) 与 protected_paths 比对防止受保护文件被硬链覆盖。
     let metadata = fs::metadata(path).map_err(|_| DetailShardStoreBuildError::InvalidPath)?;
-    if reject_hard_links && metadata.nlink() != 1 {
-        return Err(DetailShardStoreBuildError::InvalidPath);
-    }
     Ok(format!("{}:{}", metadata.dev(), metadata.ino()))
 }
 
 #[cfg(not(any(windows, unix)))]
-fn opened_file_identity(
-    path: &Path,
-    _reject_hard_links: bool,
-) -> Result<String, DetailShardStoreBuildError> {
+fn opened_file_identity(path: &Path) -> Result<String, DetailShardStoreBuildError> {
     path.canonicalize()
         .map(|path| path.to_string_lossy().into_owned())
         .map_err(|_| DetailShardStoreBuildError::InvalidPath)

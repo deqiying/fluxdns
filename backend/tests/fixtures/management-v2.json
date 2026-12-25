@@ -75,8 +75,17 @@
     "online_clients": {"state": "available", "value": 2},
     "rss_bytes": {"state": "available", "value": "18446744073709551615"},
     "cpu_percent": {"state": "available", "value": 1.25},
+    "client_avg_response_ms": {"state": "unavailable", "reason": "warmup", "observed_seconds": null},
+    "client_avg_response_10m_ms": {"state": "unavailable", "reason": "warmup", "observed_seconds": null},
+    "upstream_avg_response_ms": {"state": "unavailable", "reason": "warmup", "observed_seconds": null},
+    "upstream_avg_response_10m_ms": {"state": "unavailable", "reason": "warmup", "observed_seconds": null},
+    "upstream_requests_60s": 0,
+    "upstream_requests_10m": 0,
+    "upstream_success_rate_60s": null,
     "qps_trend": [],
-    "rpm_trend": []
+    "rpm_trend": [],
+    "client_latency_trend": [],
+    "upstream_latency_trend": []
   },
   "runtime": {
     "version": "0.4.20",
@@ -150,6 +159,6 @@
     {"type": "resync_required", "subscription_id": "queries-1", "reason": "buffer_overflow"},
     {"type": "config_changed", "config_digest": "9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08"},
     {"type": "ping", "nonce": "heartbeat-1"},
-    {"type": "metrics_delta", "subscription_id": "metrics-1", "data": {"sampled_at_ms": 1758900000000, "qps": {"state": "available", "value": 4.25}, "rpm": {"state": "available", "value": 255.0}, "online_clients": {"state": "available", "value": 2}, "rss_bytes": {"state": "available", "value": "195454566"}, "cpu_percent": {"state": "available", "value": 1.25}, "qps_samples": [{"at_ms": 1758900000000, "value": {"state": "available", "value": 12.0}}], "rpm_samples": []}}
+    {"type": "metrics_delta", "subscription_id": "metrics-1", "data": {"sampled_at_ms": 1758900000000, "qps": {"state": "available", "value": 4.25}, "rpm": {"state": "available", "value": 255.0}, "online_clients": {"state": "available", "value": 2}, "rss_bytes": {"state": "available", "value": "195454566"}, "cpu_percent": {"state": "available", "value": 1.25}, "client_avg_response_ms": {"state": "available", "value": 2.4}, "client_avg_response_10m_ms": {"state": "available", "value": 2.8}, "upstream_avg_response_ms": {"state": "available", "value": 28.5}, "upstream_avg_response_10m_ms": {"state": "available", "value": 31.2}, "upstream_requests_60s": 42, "upstream_requests_10m": 380, "upstream_success_rate_60s": 99.5, "qps_samples": [{"at_ms": 1758900000000, "value": {"state": "available", "value": 12.0}}], "rpm_samples": [], "client_latency_samples": [{"at_ms": 1758900000000, "value": {"state": "available", "value": 2.4}}], "upstream_latency_samples": [{"at_ms": 1758900000000, "value": {"state": "available", "value": 28.5}}]}}
   ]
 }
