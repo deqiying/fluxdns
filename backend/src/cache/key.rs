@@ -155,6 +155,7 @@ pub fn build_answer_key(
 pub(crate) struct AnswerProbeMatch {
     kind: crate::dns::ecs::EcsCacheMatchKind,
     network: Option<(IpAddr, u8)>,
+    lookup_network: Option<(IpAddr, u8)>,
 }
 
 impl AnswerProbeMatch {
@@ -164,6 +165,10 @@ impl AnswerProbeMatch {
             cidr: self
                 .network
                 .map(|(address, prefix)| format!("{address}/{prefix}")),
+            lookup_cidr: self
+                .lookup_network
+                .map(|(address, prefix)| format!("{address}/{prefix}")),
+            members: None,
         }
     }
 }
@@ -210,6 +215,7 @@ impl AnswerKey {
                             EcsCacheMatchKind::NoEcs
                         },
                         network: None,
+                        lookup_network: None,
                     })
                 } else {
                     None
@@ -217,6 +223,7 @@ impl AnswerKey {
             )];
         };
         let source = subnet.source_prefix();
+        let lookup_network = Some((masked(subnet.addr(), source), source));
         covering_prefixes
             .iter()
             .rev()
@@ -227,6 +234,7 @@ impl AnswerKey {
                     observe.then(|| AnswerProbeMatch {
                         kind: EcsCacheMatchKind::Covering,
                         network: Some((masked(subnet.addr(), *prefix), *prefix)),
+                        lookup_network,
                     }),
                 )
             })
@@ -235,6 +243,7 @@ impl AnswerKey {
                 observe.then(|| AnswerProbeMatch {
                     kind: EcsCacheMatchKind::Exact,
                     network: Some((masked(subnet.addr(), source), source)),
+                    lookup_network,
                 }),
             )))
             .collect()

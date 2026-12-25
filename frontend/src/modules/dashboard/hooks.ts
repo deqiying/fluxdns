@@ -5,7 +5,13 @@ import { fetchServiceOverview, overviewKey, type ServiceOverviewParams } from "@
 import { managementEvents, type EventConnectionState } from "@/shared/api/events";
 import { fetchConfigSummary } from "@/shared/config/api";
 import { configKeys } from "@/shared/config/query-keys";
-import { getServiceMetrics, serviceMetricsKey } from "./api";
+import {
+  getOnlineClients,
+  getServiceMetrics,
+  onlineClientsKey,
+  serviceMetricsKey,
+  type OnlineClientsParams,
+} from "./api";
 
 /** 后端每秒推送一次指标；连续三个推送周期没有新数据才视为延迟。 */
 export const METRICS_STALE_AFTER_MS = 3_000;
@@ -93,5 +99,18 @@ export function useDashboardSummary() {
     queryKey: configKeys.summary(),
     queryFn: ({ signal }) => fetchConfigSummary(signal),
     refetchInterval: () => getSummaryPollInterval(),
+  });
+}
+
+export function useOnlineClients(
+  params: OnlineClientsParams = {},
+  options: { enabled?: boolean } = {},
+) {
+  return useQuery({
+    queryKey: onlineClientsKey(params),
+    queryFn: ({ signal }) => getOnlineClients(params, signal),
+    enabled: options.enabled ?? true,
+    staleTime: 3_000,
+    placeholderData: (previous) => previous,
   });
 }

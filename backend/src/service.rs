@@ -2837,7 +2837,10 @@ async fn run_tcp_connection(
                 return Ok(());
             }
         };
-        metrics.record_request(&inbound.request().context.client);
+        metrics.record_request(
+            &inbound.request().context.client,
+            inbound.request().context.transport.class,
+        );
         let received_at = inbound.request().context.meta.received_at;
         let response_handle = inbound.response().clone();
         let deadline = inbound.request().context.meta.deadline;
@@ -2964,7 +2967,10 @@ async fn run_doh_connection(
                         return Ok(());
                     }
                 };
-                metrics.record_request(&inbound.request().context.client);
+                metrics.record_request(
+                    &inbound.request().context.client,
+                    inbound.request().context.transport.class,
+                );
                 let received_at = inbound.request().context.meta.received_at;
                 let response_handle = inbound.response().clone();
                 let deadline = inbound.request().context.meta.deadline;
@@ -3068,7 +3074,10 @@ where
                 continue;
             }
         };
-        metrics.record_request(&inbound.request().context.client);
+        metrics.record_request(
+            &inbound.request().context.client,
+            inbound.request().context.transport.class,
+        );
         let received_at = inbound.request().context.meta.received_at;
         let response_handle = inbound.response().clone();
         let deadline = inbound.request().context.meta.deadline;

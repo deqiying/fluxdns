@@ -4,20 +4,21 @@ use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use axum::extract::rejection::PathRejection;
-use axum::extract::{Extension, Path, State};
+use axum::extract::{Extension, Path, Query, State};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use time::Date;
 
 use super::config_query;
 use super::contract::{
-    ConfigModule, ConfigRead, ConfigState, ConfigSummary, DecimalU64, ErrorCode, ProcessMetrics,
-    RetentionPreview, RetentionPreviewRequest, RetentionStatus as RetentionStatusResponse,
-    ServiceMetrics, SystemConfigRead,
+    ConfigModule, ConfigRead, ConfigState, ConfigSummary, DecimalU64, ErrorCode, OnlineClientItem,
+    OnlineClientsResponse, OnlineClientsState, ProcessMetrics, RetentionPreview,
+    RetentionPreviewRequest, RetentionStatus as RetentionStatusResponse, ServiceMetrics,
+    SystemConfigRead,
 };
-use super::metrics::MetricsOwner;
+use super::metrics::{MetricsOwner, OnlineClientsSnapshot};
 use super::router::{AuthServices, RequestId, internal_error, v2_error_response};
 use crate::dns::Deadline;
 use crate::runtime::RuntimeCoordinator;
@@ -73,6 +74,137 @@ impl ManagementQueryService {
 
     fn service_metrics(&self) -> ServiceMetrics {
         self.metrics.service_metrics()
+    }
+
+    fn online_clients(
+        &self,
+        query: OnlineClientsQuery,
+    ) -> Result<OnlineClientsResponse, ErrorCode> {
+        const DEFAULT_PAGE_SIZE: u32 = 10;
+        const MAX_PAGE_SIZE: u32 = 50;
+        const MAX_KEYWORD_LEN: usize = 128;
+
+        let page = query.page.unwrap_or(1);
+        let page_size = query.page_size.unwrap_or(DEFAULT_PAGE_SIZE);
+        if page == 0 || page_size == 0 || page_size > MAX_PAGE_SIZE {
+            return Err(ErrorCode::InvalidArgument);
+        }
+        let keyword = query
+            .q
+            .as_deref()
+            .map(str::trim)
+            .filter(|value| !value.is_empty());
+        if let Some(keyword) = keyword
+            && (keyword.len() > MAX_KEYWORD_LEN || keyword.chars().any(char::is_control))
+        {
+            return Err(ErrorCode::InvalidArgument);
+        }
+        let keyword_lower = keyword.map(str::to_lowercase);
+
+        match self.metrics.online_clients_snapshot() {
+            OnlineClientsSnapshot::Unavailable {
+                sampled_at_ms,
+                window_seconds,
+                reason,
+                observed_seconds,
+            } => Ok(OnlineClientsResponse {
+                sampled_at_ms,
+                window_seconds,
+                state: OnlineClientsState::Unavailable,
+                unavailable_reason: Some(reason),
+                observed_seconds,
+                total: 0,
+                filtered_total: 0,
+                page,
+                page_size,
+                items: Vec::new(),
+            }),
+            OnlineClientsSnapshot::Available {
+                sampled_at_ms,
+                window_seconds,
+                items,
+            } => {
+                let runtime = self.coordinator.load();
+                let clients = &runtime.snapshot().config().clients;
+                let client_index = crate::policy::ClientIndex::build(
+                    clients.iter().map(crate::policy::ClientRule::from_resolved),
+                )
+                .ok();
+                let total = u32::try_from(items.len()).unwrap_or(u32::MAX);
+                let mut projected: Vec<OnlineClientItem> = items
+                    .into_iter()
+                    .map(|item| {
+                        let matched = client_index.as_ref().and_then(|index| {
+                            match index.match_client(item.client_id.as_deref(), item.client_ip) {
+                                crate::policy::ClientMatch::Matched { client, .. } => {
+                                    Some(client.name.as_str().to_owned())
+                                }
+                                crate::policy::ClientMatch::Unknown => None,
+                            }
+                        });
+                        let client_ip = item.client_ip.map(|ip| ip.to_string());
+                        let configured = matched.is_some();
+                        let display_name = matched
+                            .or_else(|| client_ip.clone())
+                            .or_else(|| item.client_id.clone())
+                            .unwrap_or_else(|| "unknown".to_owned());
+                        OnlineClientItem {
+                            key: item.key,
+                            display_name,
+                            configured,
+                            client_id: item.client_id,
+                            client_ip,
+                            transports: item.transports,
+                            last_seen_at_ms: item.last_seen_at_ms,
+                        }
+                    })
+                    .filter(|item| match &keyword_lower {
+                        None => true,
+                        Some(needle) => {
+                            item.display_name.to_lowercase().contains(needle)
+                                || item
+                                    .client_ip
+                                    .as_deref()
+                                    .is_some_and(|ip| ip.to_lowercase().contains(needle))
+                                || item
+                                    .client_id
+                                    .as_deref()
+                                    .is_some_and(|id| id.to_lowercase().contains(needle))
+                        }
+                    })
+                    .collect();
+
+                projected.sort_by(|left, right| {
+                    right
+                        .last_seen_at_ms
+                        .cmp(&left.last_seen_at_ms)
+                        .then_with(|| left.display_name.cmp(&right.display_name))
+                        .then_with(|| left.key.cmp(&right.key))
+                });
+                let filtered_total = u32::try_from(projected.len()).unwrap_or(u32::MAX);
+                let offset = usize::try_from(page.saturating_sub(1))
+                    .unwrap_or(usize::MAX)
+                    .saturating_mul(page_size as usize);
+                let paged_items = projected
+                    .into_iter()
+                    .skip(offset)
+                    .take(page_size as usize)
+                    .collect();
+
+                Ok(OnlineClientsResponse {
+                    sampled_at_ms,
+                    window_seconds,
+                    state: OnlineClientsState::Available,
+                    unavailable_reason: None,
+                    observed_seconds: None,
+                    total,
+                    filtered_total,
+                    page,
+                    page_size,
+                    items: paged_items,
+                })
+            }
+        }
     }
 
     fn process_metrics(&self) -> ProcessMetrics {
@@ -218,9 +350,17 @@ impl ManagementQueryService {
     }
 }
 
+#[derive(Deserialize)]
+struct OnlineClientsQuery {
+    q: Option<String>,
+    page: Option<u32>,
+    page_size: Option<u32>,
+}
+
 pub(crate) fn routes() -> Router<Arc<AuthServices>> {
     Router::new()
         .route("/api/v2/service/metrics", get(get_service_metrics))
+        .route("/api/v2/service/online-clients", get(get_online_clients))
         .route("/api/v2/system/runtime", get(get_process_metrics))
         .route("/api/v2/system/memory", get(get_memory_analysis))
         .route("/api/v2/system/memory/snapshot", post(post_memory_snapshot))
@@ -245,6 +385,20 @@ async fn get_service_metrics(
         return internal_error(&request_id);
     };
     Json(queries.service_metrics()).into_response()
+}
+
+async fn get_online_clients(
+    State(services): State<Arc<AuthServices>>,
+    Extension(request_id): Extension<RequestId>,
+    Query(query): Query<OnlineClientsQuery>,
+) -> Response {
+    let Some(queries) = &services.queries else {
+        return internal_error(&request_id);
+    };
+    match queries.online_clients(query) {
+        Ok(response) => Json(response).into_response(),
+        Err(code) => v2_error_response(code, &request_id),
+    }
 }
 
 async fn get_process_metrics(

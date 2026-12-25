@@ -36,9 +36,12 @@ describe("ECS 四组执行事实", () => {
       expect(formatEcsSummary({ ...ecs, upstream: { ...observed, response } }).secondary).not.toContain("Scope");
     }
     render(<QueryEcsDiagnostics ecs={ecs} />);
-    expect(screen.getByLabelText("ECS 诊断")).toHaveTextContent("原始请求 ECS：203.0.113.42/32");
-    expect(screen.getByLabelText("ECS 诊断")).toHaveTextContent("实际 leaf：inner");
-    expect(screen.getByLabelText("ECS 诊断")).toHaveTextContent("后台刷新：无关联刷新");
+    expect(screen.getByLabelText("ECS 诊断")).toHaveTextContent("客户端入站 ECS");
+    expect(screen.getByLabelText("ECS 诊断")).toHaveTextContent("203.0.113.42/32");
+    expect(screen.getByLabelText("ECS 诊断")).toHaveTextContent("实际 leaf");
+    expect(screen.getByLabelText("ECS 诊断")).toHaveTextContent("inner");
+    expect(screen.getByLabelText("ECS 诊断")).toHaveTextContent("后台刷新");
+    expect(screen.getByLabelText("ECS 诊断")).toHaveTextContent("无关联刷新");
   });
 
   it("禁用 ECS 不等于 DNS 未请求上游，六种配置来源保持可见", () => {
@@ -50,13 +53,39 @@ describe("ECS 四组执行事实", () => {
     }
   });
 
-  it("缓存 /0 精确、覆盖、无 ECS 桶与异构成员不能混同", () => {
+  it("缓存 /0 精确、覆盖、无 ECS 桶与异构成员不能混同，且展示查找网段与成员组合", () => {
     expect(formatCacheMatch({ kind: "covering", cidr: "0.0.0.0/0" })).toBe("覆盖匹配 0.0.0.0/0");
     expect(formatCacheMatch({ kind: "exact", cidr: "0.0.0.0/0" })).toBe("精确匹配 0.0.0.0/0");
     expect(formatCacheMatch({ kind: "no_ecs", cidr: null })).toBe("无 ECS 桶");
     expect(formatCacheMatch({ kind: "members", cidr: null })).toBe("异构成员组合匹配");
-    const cached: Ecs = { ...ecs, upstream: { state: "not_sent", reason: "cache_hit" }, cache_match: { kind: "covering", cidr: "203.0.112.0/20" } };
-    expect(formatEcsSummary(cached)).toEqual({ primary: "本次未发送", secondary: "命中缓存 · 覆盖匹配 203.0.112.0/20" });
+    const cached: Ecs = {
+      ...ecs,
+      upstream: { state: "not_sent", reason: "cache_hit" },
+      cache_match: { kind: "covering", cidr: "203.0.112.0/20", lookup_cidr: "203.0.113.0/24" },
+    };
+    expect(formatEcsSummary(cached)).toEqual({
+      primary: "查找 203.0.113.0/24 → 覆盖匹配 203.0.112.0/20",
+      secondary: "命中缓存 · 本次未请求上游",
+    });
+    const membersCached: Ecs = {
+      ...ecs,
+      upstream: { state: "not_sent", reason: "cache_hit" },
+      cache_match: {
+        kind: "members",
+        cidr: null,
+        members: [
+          { upstream_leaf_name: "inner", cidr: "120.85.233.0/24" },
+          { upstream_leaf_name: "backup", cidr: null },
+        ],
+      },
+    };
+    render(<QueryEcsSummary ecs={membersCached} />);
+    const summary = screen.getByLabelText("ECS 摘要");
+    expect(summary).toHaveTextContent("异构成员组合匹配");
+    expect(summary).toHaveTextContent("inner");
+    expect(summary).toHaveTextContent("120.85.233.0/24");
+    expect(summary).toHaveTextContent("backup");
+    expect(summary).toHaveTextContent("无 ECS");
   });
 
   it("刷新 IPv6 优先但明确后台场景，旧缓存范围与刷新 Scope 独立", () => {

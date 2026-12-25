@@ -383,20 +383,28 @@ async fn group_all_failures_do_not_invent_a_selected_leaf() {
 
 #[tokio::test]
 async fn fresh_cache_uses_probe_range_and_does_not_claim_an_exchange() {
-    for (subnet, mode, kind, cidr) in [
+    for (subnet, mode, kind, cidr, lookup_cidr) in [
         (
             Some("203.0.113.99/32"),
             EcsSpec::Client,
             EcsCacheMatchKind::Covering,
             Some("0.0.0.0/0"),
+            Some("203.0.113.0/24"),
         ),
         (
             Some("0.0.0.0/0"),
             EcsSpec::Client,
             EcsCacheMatchKind::Exact,
             Some("0.0.0.0/0"),
+            Some("0.0.0.0/0"),
         ),
-        (None, EcsSpec::Disabled, EcsCacheMatchKind::NoEcs, None),
+        (
+            None,
+            EcsSpec::Disabled,
+            EcsCacheMatchKind::NoEcs,
+            None,
+            None,
+        ),
     ] {
         let config = fixture(
             mode,
@@ -422,7 +430,9 @@ async fn fresh_cache_uses_probe_range_and_does_not_claim_an_exchange() {
             ecs.cache_match,
             Some(EcsCacheMatch {
                 kind,
-                cidr: cidr.map(str::to_owned)
+                cidr: cidr.map(str::to_owned),
+                lookup_cidr: lookup_cidr.map(str::to_owned),
+                members: None,
             })
         );
         assert!(ecs.refresh.is_none());
@@ -571,7 +581,18 @@ async fn heterogeneous_members_cache_match_never_fabricates_a_single_cidr() {
         facts(&request).await.cache_match,
         Some(EcsCacheMatch {
             kind: EcsCacheMatchKind::Members,
-            cidr: None
+            cidr: None,
+            lookup_cidr: None,
+            members: Some(vec![
+                EcsCacheMatchMember {
+                    upstream_leaf_name: "one".into(),
+                    cidr: Some(GLOBAL_ECS.into()),
+                },
+                EcsCacheMatchMember {
+                    upstream_leaf_name: "two".into(),
+                    cidr: Some("2001:db8::/48".into()),
+                },
+            ]),
         })
     );
 }

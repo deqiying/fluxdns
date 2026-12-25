@@ -3,7 +3,6 @@ import { useInRouterContext, useLocation } from "react-router-dom";
 import {
   Alert,
   Button,
-  Descriptions,
   Drawer,
   Input,
   Popover,
@@ -13,10 +12,11 @@ import {
   Switch,
   Table,
   Tag,
+  Tooltip,
   Typography,
   type TableColumnsType,
 } from "antd";
-import { ChevronLeft, ChevronRight, Copy, Eye, Pin, RotateCw, Search, SlidersHorizontal, X } from "lucide-react";
+import { Check, ChevronLeft, ChevronRight, Copy, Eye, Pin, RotateCw, Search, SlidersHorizontal, X } from "lucide-react";
 import { PageFrame } from "@/shared/components/PageFrame";
 import { PageState } from "@/shared/components/PageState";
 import { formatDuration } from "@/shared/formatters";
@@ -42,7 +42,7 @@ const cacheLabels: Record<(typeof caches)[number], string> = {
 };
 const rcodes = ["NOERROR", "FORMERR", "SERVFAIL", "NXDOMAIN", "NOTIMP", "REFUSED", "OTHER"];
 
-type DatePreset = "24h" | "7d" | "custom";
+type DatePreset = "today" | "7d" | "custom";
 type Navigation = Pick<QueryRequest, "cursor" | "direction">;
 
 interface QueryPreferences {
@@ -84,7 +84,7 @@ function QueriesContent({ timeZone, initialSearch, preferences, updatePreference
   const drawerTitleId = useId();
   const [draft, setDraft] = useState<QueryFilter>(() => initialFilterFromSearch(timeZone, initialSearch));
   const [filter, setFilter] = useState<QueryFilter>(draft);
-  const [datePreset, setDatePreset] = useState<DatePreset>("7d");
+  const [datePreset, setDatePreset] = useState<DatePreset>("today");
   const [navigation, setNavigation] = useState<Navigation>({ cursor: null, direction: "older" });
   const [detail, setDetail] = useState<DetailSnapshot>();
   const [detailPinned, setDetailPinned] = useState(false);
@@ -172,15 +172,26 @@ function QueriesContent({ timeZone, initialSearch, preferences, updatePreference
     const next = defaultFilter(timeZone);
     setDraft(next);
     setFilter(next);
-    setDatePreset("7d");
+    setDatePreset("today");
     updatePreferences({ advanced: false, sort: "occurred_at", order: "desc" });
+    resetContext();
+  };
+
+  const quickFilterClient = (
+    patch: Partial<Pick<QueryFilter, "client_name" | "client_ip" | "matched_client_id">>,
+    expandAdvanced = false,
+  ) => {
+    const next = normalizeFilter({ ...filter, ...patch });
+    setDraft(next);
+    setFilter(next);
+    if (expandAdvanced) updatePreferences({ advanced: true });
     resetContext();
   };
 
   const choosePreset = (preset: DatePreset) => {
     setDatePreset(preset);
     if (preset === "custom") return;
-    setDraft((current) => ({ ...current, ...calendarDayRange(Date.now(), preset === "24h" ? 1 : 7, timeZone) }));
+    setDraft((current) => ({ ...current, ...calendarDayRange(Date.now(), preset === "today" ? 1 : 7, timeZone) }));
   };
 
   const openDetail = (record: QueryRecord, open: boolean) => {
@@ -301,7 +312,13 @@ function QueriesContent({ timeZone, initialSearch, preferences, updatePreference
       title: "客户端",
       key: "identity",
       width: 170,
-      render: (_, record) => <IdentityCell record={record} />,
+      render: (_, record) => (
+        <IdentityCell
+          record={record}
+          activeFilter={filter}
+          onQuickFilter={quickFilterClient}
+        />
+      ),
     },
   ];
 
@@ -337,7 +354,7 @@ function QueriesContent({ timeZone, initialSearch, preferences, updatePreference
           <Segmented<DatePreset>
             aria-label="日期范围"
             value={datePreset}
-            options={[{ label: "今天", value: "24h" }, { label: "7 天", value: "7d" }, { label: "自定义", value: "custom" }]}
+            options={[{ label: "今天", value: "today" }, { label: "7 天", value: "7d" }, { label: "自定义", value: "custom" }]}
             onChange={choosePreset}
           />
           {datePreset === "custom" ? (
@@ -396,7 +413,37 @@ function QueriesContent({ timeZone, initialSearch, preferences, updatePreference
             <strong className="query-card-qname">{record.qname}</strong>
             <small>{record.qtype} · {record.transport.toUpperCase()}</small>
             <button type="button" className="query-result-trigger" ref={(node) => { if (node) detailTriggers.current.set(record.id, node); else detailTriggers.current.delete(record.id); }} aria-label={`查看 ${record.qname} 的详情`} aria-haspopup="dialog" aria-expanded={detail?.record.id === record.id} onClick={() => pinDetail(record)}><ResponseCell record={record} /><Eye size={16} aria-hidden /></button>
-            <div className="query-card-meta"><span>{formatClientIdentity(record).primary}</span><span>{record.identity.client_ip}</span></div>
+            <div className="query-card-meta">
+              {record.current_client_name ? (
+                <button
+                  type="button"
+                  className="query-client-chip"
+                  onClick={() => quickFilterClient({ client_name: record.current_client_name! })}
+                >
+                  {formatClientIdentity(record).primary}
+                </button>
+              ) : record.matched.source !== "none" ? (() => {
+                const matchedId = record.matched.matched_client_id;
+                return (
+                  <button
+                    type="button"
+                    className="query-client-chip"
+                    onClick={() => quickFilterClient({ matched_client_id: matchedId }, true)}
+                  >
+                    {formatClientIdentity(record).primary}
+                  </button>
+                );
+              })() : (
+                <span>{formatClientIdentity(record).primary}</span>
+              )}
+              <button
+                type="button"
+                className="query-client-ip-chip query-mono"
+                onClick={() => quickFilterClient({ client_ip: record.identity.client_ip })}
+              >
+                {record.identity.client_ip}
+              </button>
+            </div>
           </article>)}</div> : null}
           <div className="query-pagination">
             <Typography.Text type="secondary">当前显示 {visibleItems.length} 条</Typography.Text>
@@ -439,14 +486,69 @@ function TimeCell({ value }: { value: number }) {
   return <CellStack primary={time.time} secondary={time.date} />;
 }
 
-function IdentityCell({ record }: { record: QueryRecord }) {
+function IdentityCell({
+  record,
+  activeFilter,
+  onQuickFilter,
+}: {
+  record: QueryRecord;
+  activeFilter: QueryFilter;
+  onQuickFilter: (
+    patch: Partial<Pick<QueryFilter, "client_name" | "client_ip" | "matched_client_id">>,
+    expandAdvanced?: boolean,
+  ) => void;
+}) {
   const identity = formatClientIdentity(record);
-  return (
-    <CellStack
-      primary={identity.primary}
-      secondary={identity.clientIp}
-    />
+  const currentClientName = record.current_client_name;
+  const matchedClientId = record.matched.source !== "none" ? record.matched.matched_client_id : null;
+  const canFilterName = Boolean(currentClientName);
+  const canFilterMatchedId = !canFilterName && Boolean(matchedClientId);
+  const nameActive = Boolean(
+    (currentClientName && activeFilter.client_name === currentClientName)
+    || (canFilterMatchedId && matchedClientId && activeFilter.matched_client_id === matchedClientId),
   );
+  const ipActive = activeFilter.client_ip === record.identity.client_ip;
+
+  const primaryNode = currentClientName ? (
+    <Tooltip title={`按客户端「${currentClientName}」筛选`}>
+      <button
+        type="button"
+        className={`query-client-chip${nameActive ? " is-active" : ""}`}
+        aria-label={`按客户端 ${currentClientName} 筛选`}
+        onClick={() => onQuickFilter({ client_name: currentClientName })}
+      >
+        {identity.primary}
+      </button>
+    </Tooltip>
+  ) : matchedClientId ? (
+    <Tooltip title={`按历史匹配 ID「${matchedClientId}」筛选`}>
+      <button
+        type="button"
+        className={`query-client-chip${nameActive ? " is-active" : ""}`}
+        aria-label={`按历史匹配 ID ${matchedClientId} 筛选`}
+        onClick={() => onQuickFilter({ matched_client_id: matchedClientId }, true)}
+      >
+        {identity.primary}
+      </button>
+    </Tooltip>
+  ) : (
+    <span className="query-cell-muted">{identity.primary}</span>
+  );
+
+  const secondaryNode = (
+    <Tooltip title={`按请求 IP「${identity.clientIp}」筛选`}>
+      <button
+        type="button"
+        className={`query-client-ip-chip query-mono${ipActive ? " is-active" : ""}`}
+        aria-label={`按请求 IP ${identity.clientIp} 筛选`}
+        onClick={() => onQuickFilter({ client_ip: identity.clientIp })}
+      >
+        {identity.clientIp}
+      </button>
+    </Tooltip>
+  );
+
+  return <CellStack primary={primaryNode} secondary={secondaryNode} />;
 }
 
 function ResponseCell({ record }: { record: QueryRecord }) {
@@ -465,60 +567,206 @@ function QueryDetails({ snapshot, pinned, onPin, onClose, mobile = false }: { sn
   const { record } = snapshot;
   const { timeZone } = useServerTimeZone();
   const [copyStatus, setCopyStatus] = useState("");
+  const [copiedAnswerKey, setCopiedAnswerKey] = useState<string | null>(null);
   const answers = record.answers.state === "unavailable" ? [] : record.answers.records;
-  const durations = formatDurationSummary(record);
-  const copyDomain = async () => {
+  const source = sourceLabel(record);
+  const rcodeTone = record.rcode === "NOERROR"
+    ? "fx-pill-green"
+    : record.rcode === "NXDOMAIN"
+      ? "fx-pill-amber"
+      : "fx-pill-rose";
+
+  const copyText = async (value: string, label: string, answerKey?: string) => {
     try {
       if (!navigator.clipboard?.writeText) throw new Error("Clipboard API unavailable");
-      await navigator.clipboard.writeText(record.qname);
-      setCopyStatus("域名已复制");
+      await navigator.clipboard.writeText(value);
+      setCopyStatus(`${label}已复制`);
+      if (answerKey) {
+        setCopiedAnswerKey(answerKey);
+        window.setTimeout(() => setCopiedAnswerKey((current) => current === answerKey ? null : current), 1_500);
+      }
     } catch {
-      setCopyStatus("复制不可用，请选择域名手工复制");
+      setCopyStatus(`复制不可用，请选择${label}手工复制`);
     }
   };
+
+  const totalDuration = formatDuration(record.duration_us === null ? null : record.duration_us / 1_000);
+  const coreDuration = formatDuration(record.dns_core_duration_us === null ? null : record.dns_core_duration_us / 1_000);
+  const respDuration = responseDuration(record);
+
   return (
     <div className="query-details-popover" role={mobile ? "region" : "dialog"} aria-label={`${record.qname} 解析详情`}>
       <div className="query-detail-heading">
-        <Typography.Title level={5}>{record.qname}</Typography.Title>
+        <div className="query-detail-title-group">
+          <Typography.Title level={5} className="fx-mono">{record.qname}</Typography.Title>
+          <div className="query-detail-meta">
+            <span className="query-detail-type-badge fx-mono">{record.qtype}</span>
+            <span className="query-detail-proto-badge fx-mono">{record.transport.toUpperCase()}</span>
+            <span className="fx-mono">{formatQueryTimestamp(record.occurred_at_ms, timeZone)}</span>
+            {!mobile ? <span className={`query-detail-mode-tag${pinned ? " is-pinned" : ""}`}>{pinned ? "点击固定" : "悬停预览"}</span> : null}
+          </div>
+        </div>
         <Space size={2}>
-          <Button type="text" size="small" aria-label="复制域名" icon={<Copy size={15} />} onClick={() => void copyDomain()} />
-          {!mobile ? <Button type="text" size="small" aria-label={pinned ? "取消固定" : "固定详情"} aria-pressed={pinned} icon={<Pin size={15} />} onClick={onPin} /> : null}
-          <Button type="text" size="small" aria-label="关闭详情" icon={<X size={15} />} onClick={onClose} />
+          <Tooltip title="复制域名">
+            <Button type="text" size="small" aria-label="复制域名" icon={<Copy size={14} />} onClick={() => void copyText(record.qname, "域名")} />
+          </Tooltip>
+          {!mobile ? (
+            <Tooltip title={pinned ? "取消固定" : "固定详情"}>
+              <Button
+                type="text"
+                size="small"
+                className={pinned ? "query-pin-active" : undefined}
+                aria-label={pinned ? "取消固定" : "固定详情"}
+                aria-pressed={pinned}
+                icon={<Pin size={14} />}
+                onClick={onPin}
+              />
+            </Tooltip>
+          ) : null}
+          <Tooltip title="关闭">
+            <Button type="text" size="small" aria-label="关闭详情" icon={<X size={14} />} onClick={onClose} />
+          </Tooltip>
         </Space>
       </div>
-      {copyStatus ? <div role="status">{copyStatus}</div> : null}
-      <div className="query-detail-meta">{record.qtype} · {record.transport.toUpperCase()} · {formatQueryTimestamp(record.occurred_at_ms, timeZone)} · {pinned ? "点击固定" : "悬停预览"}</div>
-      <div className="query-detail-result"><span>{record.rcode} · {sourceLabel(record).label} · {responseStatusLabel(record)}</span><strong className="query-mono">{durations.response}</strong></div>
-      {["failed", "cancelled"].includes(record.response_status) ? <Alert type="warning" showIcon title={responseStatusLabel(record)} /> : null}
-      <div className="query-answer-list">
-        <Typography.Text strong>Answer</Typography.Text>
-        {record.answers.state === "unavailable" ? <Typography.Text type="secondary">结果未保留</Typography.Text> : null}
-        {record.answers.state === "truncated" ? <Alert type="warning" showIcon title={`保留 ${answers.length} 条，共 ${record.answers.total_count} 条`} /> : null}
-        {record.answers.state === "available" && answers.length === 0 ? <Typography.Text type="secondary">{record.rcode === "NOERROR" && record.answers.total_count === 0 ? "NOERROR · NODATA" : "响应没有 Answer 记录"}</Typography.Text> : null}
-        {answers.map((answer, index) => <div className="query-answer-row" key={`${answer.name}:${answer.type}:${index}`}>
-          <span>{answer.type}</span><div>{answer.name !== record.qname ? <code className="query-answer-owner">{answer.name}</code> : null}<code>{answer.data}</code></div><span>{answer.ttl_seconds}s</span>
-        </div>)}
+
+      {copyStatus ? <div className="query-detail-copy-status" role="status">{copyStatus}</div> : null}
+
+      <div className="query-detail-banner">
+        <div className="query-detail-banner-left">
+          <span className={`fx-pill fx-mono ${rcodeTone}`}>{record.rcode}</span>
+          <Tag color={source.color}>{source.label}</Tag>
+          <span className="query-detail-delivery">{responseStatusLabel(record)}</span>
+        </div>
+        <div className="query-detail-banner-right">
+          <span className="query-detail-banner-label">响应耗时</span>
+          <strong className="query-mono">{respDuration}</strong>
+        </div>
       </div>
-      <Descriptions size="small" column={1} colon={false}>
-        <Descriptions.Item label={record.source === "cache" ? "缓存来源链路" : "本次应答"}><span className="query-detail-route">{formatRoute(record)}</span></Descriptions.Item>
-        {record.cache_activity ? <Descriptions.Item label="后台活动"><CacheActivityTags record={record} />{record.cache_activity.upstream_target_name ? <div className="query-detail-route">刷新链路：{[record.listener_name, record.cache_activity.upstream_target_name, record.cache_activity.upstream_used_name].filter(Boolean).join(" → ")}</div> : null}</Descriptions.Item> : null}
-        <Descriptions.Item label="客户端">{formatClientIdentity(record).primary} / {record.identity.client_ip}</Descriptions.Item>
-      </Descriptions>
+
+      {["failed", "cancelled"].includes(record.response_status) ? <Alert className="query-detail-alert" type="warning" showIcon title={responseStatusLabel(record)} /> : null}
+
+      <div className="query-answer-list">
+        <div className="query-section-head">
+          <span className="query-section-title">Answer</span>
+          {record.answers.state !== "unavailable" ? (
+            <span className="query-section-count fx-mono">{record.answers.total_count} 条</span>
+          ) : null}
+        </div>
+        {record.answers.state === "unavailable" ? <div className="query-answer-empty">结果未保留</div> : null}
+        {record.answers.state === "truncated" ? <Alert className="query-detail-alert" type="warning" showIcon title={`保留 ${answers.length} 条，共 ${record.answers.total_count} 条`} /> : null}
+        {record.answers.state === "available" && answers.length === 0 ? (
+          <div className="query-answer-empty">{record.rcode === "NOERROR" && record.answers.total_count === 0 ? "NOERROR · NODATA" : "响应没有 Answer 记录"}</div>
+        ) : null}
+        {answers.length > 0 ? (
+          <div className="query-answer-cards">
+            {answers.map((answer, index) => {
+              const rowKey = `${answer.name}:${answer.type}:${index}`;
+              const typeTone = answer.type === "A"
+                ? "fx-pill-blue"
+                : answer.type === "AAAA"
+                  ? "fx-pill-teal"
+                  : answer.type === "CNAME"
+                    ? "fx-pill-muted"
+                    : "fx-pill-amber";
+              return (
+                <div className="query-answer-row" key={rowKey}>
+                  <span className={`query-answer-type fx-pill fx-mono ${typeTone}`}>{answer.type}</span>
+                  <div className="query-answer-body">
+                    {answer.name !== record.qname ? <code className="query-answer-owner">{answer.name}</code> : null}
+                    <code className="query-answer-data">{answer.data}</code>
+                  </div>
+                  <div className="query-answer-side">
+                    <span className="query-answer-ttl fx-mono">{answer.ttl_seconds}s</span>
+                    <button
+                      type="button"
+                      className="query-answer-copy"
+                      aria-label={`复制 ${answer.data}`}
+                      onClick={() => void copyText(answer.data, "记录值", rowKey)}
+                    >
+                      {copiedAnswerKey === rowKey ? <Check size={12} aria-hidden="true" /> : <Copy size={12} aria-hidden="true" />}
+                    </button>
+                  </div>
+                </div>
+              );
+            })}
+          </div>
+        ) : null}
+      </div>
+
+      <div className="query-detail-kv-card">
+        <div className="fx-qd-kv">
+          <span className="fx-qd-k">{record.source === "cache" ? "缓存来源链路" : "本次应答"}</span>
+          <span className="fx-qd-v fx-mono query-detail-route">{formatRoute(record)}</span>
+        </div>
+        {record.cache_activity ? (
+          <div className="fx-qd-kv">
+            <span className="fx-qd-k">后台活动</span>
+            <span className="fx-qd-v">
+              <span className="query-detail-tags"><CacheActivityTags record={record} /></span>
+              {record.cache_activity.upstream_target_name ? (
+                <div className="query-detail-subroute fx-mono">
+                  刷新链路：{[record.listener_name, record.cache_activity.upstream_target_name, record.cache_activity.upstream_used_name].filter(Boolean).join(" → ")}
+                </div>
+              ) : null}
+            </span>
+          </div>
+        ) : null}
+        <div className="fx-qd-kv">
+          <span className="fx-qd-k">客户端</span>
+          <span className="fx-qd-v fx-mono">{formatClientIdentity(record).primary} · {record.identity.client_ip}</span>
+        </div>
+      </div>
+
       <QueryEcsSummary ecs={record.ecs} />
+
       <details className="query-diagnostics">
-        <summary>诊断信息</summary>
-        <Descriptions size="small" column={1} colon={false}>
-          <Descriptions.Item label="原始身份">{record.identity.client_id ?? "未传入 ID"} · {record.identity.client_ip}</Descriptions.Item>
-          <Descriptions.Item label="当时匹配">{formatHistoricalMatch(record)}</Descriptions.Item>
-          <Descriptions.Item label="当前名称">{record.current_client_name ?? "配置中已无对应名称"}</Descriptions.Item>
-          <Descriptions.Item label="总耗时">{durations.total}</Descriptions.Item>
-          <Descriptions.Item label="主链耗时">{durations.dnsCore}</Descriptions.Item>
-          <Descriptions.Item label="响应耗时"><span tabIndex={0} title="收到完整请求至服务端成功写出响应，不含后台刷新，也不是客户端接收确认">{durations.response}</span></Descriptions.Item>
-          <Descriptions.Item label="发生时间">{formatQueryTimestamp(record.occurred_at_ms, timeZone)}</Descriptions.Item>
-          <Descriptions.Item label="记录 ID"><code>{record.id}</code></Descriptions.Item>
-          <Descriptions.Item label="目录快照">{snapshot.directoryRevision}</Descriptions.Item>
-        </Descriptions>
-        <QueryEcsDiagnostics ecs={record.ecs} />
+        <summary>
+          <ChevronRight size={14} className="query-diagnostics-caret" aria-hidden="true" />
+          <span>诊断信息</span>
+        </summary>
+        <div className="query-diagnostics-body">
+          <div className="query-diag-durations">
+            <div className="query-diag-dur-item">
+              <span>总耗时</span>
+              <strong className="fx-mono">{totalDuration}</strong>
+            </div>
+            <div className="query-diag-dur-item">
+              <span>主链耗时</span>
+              <strong className="fx-mono">{coreDuration}</strong>
+            </div>
+            <div className="query-diag-dur-item" title="收到完整请求至服务端成功写出响应，不含后台刷新，也不是客户端接收确认">
+              <span>响应耗时</span>
+              <strong className="fx-mono">{respDuration}</strong>
+            </div>
+          </div>
+          <div className="query-diag-kv-list">
+            <div className="fx-qd-kv">
+              <span className="fx-qd-k">原始身份</span>
+              <span className="fx-qd-v fx-mono">{record.identity.client_id ?? "未传入 ID"} · {record.identity.client_ip}</span>
+            </div>
+            <div className="fx-qd-kv">
+              <span className="fx-qd-k">当时匹配</span>
+              <span className="fx-qd-v fx-mono">{formatHistoricalMatch(record)}</span>
+            </div>
+            <div className="fx-qd-kv">
+              <span className="fx-qd-k">当前名称</span>
+              <span className="fx-qd-v">{record.current_client_name ?? "配置中已无对应名称"}</span>
+            </div>
+            <div className="fx-qd-kv">
+              <span className="fx-qd-k">发生时间</span>
+              <span className="fx-qd-v fx-mono">{formatQueryTimestamp(record.occurred_at_ms, timeZone)}</span>
+            </div>
+            <div className="fx-qd-kv">
+              <span className="fx-qd-k">记录 ID</span>
+              <span className="fx-qd-v fx-mono"><code>{record.id}</code></span>
+            </div>
+            <div className="fx-qd-kv">
+              <span className="fx-qd-k">目录快照</span>
+              <span className="fx-qd-v fx-mono">{snapshot.directoryRevision}</span>
+            </div>
+          </div>
+          <QueryEcsDiagnostics ecs={record.ecs} />
+        </div>
       </details>
     </div>
   );
@@ -718,7 +966,7 @@ function ConnectionState({ enabled, state, lastUpdatedAt }: { enabled: boolean; 
 }
 
 function defaultFilter(timeZone: string, now = Date.now()): QueryFilter {
-  return calendarDayRange(now, 7, timeZone);
+  return calendarDayRange(now, 1, timeZone);
 }
 
 /** 支持从服务状态报表下钻时通过 URL 查询参数预填筛选条件。 */

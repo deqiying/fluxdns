@@ -143,7 +143,7 @@ async fn get_service_overview(
     let Some(queries) = &services.queries else {
         return v2_error_response(ErrorCode::ServiceUnavailable, &request_id);
     };
-    let (window, span_ms, timeline_bucket_ms) = match params.window.as_deref().unwrap_or("24h") {
+    let (window, span_ms, timeline_bucket_ms) = match params.window.as_deref().unwrap_or("1h") {
         "1h" => ("1h", 3_600_000_u64, 300_000_u64),
         "24h" => ("24h", 86_400_000_u64, 3_600_000_u64),
         "7d" => ("7d", 7 * 86_400_000_u64, 86_400_000_u64),

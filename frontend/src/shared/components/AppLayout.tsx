@@ -1,8 +1,9 @@
 import { useEffect, useMemo, useState } from "react";
 import type { MenuProps } from "antd";
-import { Avatar, Breadcrumb, Button, Drawer, Layout, Menu, Tooltip, Typography, message } from "antd";
+import { Avatar, Breadcrumb, Button, Drawer, Dropdown, Layout, Menu, Tooltip, message } from "antd";
 import {
   Activity,
+  ChevronDown,
   FileCode2,
   Gauge,
   KeyRound,
@@ -153,43 +154,33 @@ export function AppLayout() {
     />
   );
 
-  const accountPanel = (compact = false) => (
-    <div className={`sidebar-account${compact ? " sidebar-account-compact" : ""}`}>
-      {compact ? (
-        <Tooltip title={userName} placement="right">
-          <Avatar size={28}>{userInitial}</Avatar>
-        </Tooltip>
-      ) : (
-        <Avatar size={28}>{userInitial}</Avatar>
-      )}
-      {!compact ? (
-        <div className="sidebar-account-copy">
-          <Typography.Text ellipsis title={userName}>{userName}</Typography.Text>
+  const accountMenuItems: MenuProps["items"] = [
+    {
+      key: "account-info",
+      disabled: true,
+      label: (
+        <div className="fx-account-menu-head">
+          <strong>{userName}</strong>
+          <span>当前登录</span>
         </div>
-      ) : null}
-      {!compact ? (
-        <Tooltip title="修改密码" placement="top">
-          <Button
-            aria-label="修改密码"
-            type="text"
-            size="small"
-            icon={<KeyRound size={15} aria-hidden="true" />}
-            onClick={() => setPasswordOpen(true)}
-          />
-        </Tooltip>
-      ) : null}
-      <Tooltip title="退出登录" placement="top">
-        <Button
-          aria-label="退出登录"
-          type="text"
-          size="small"
-          icon={<LogOut size={15} aria-hidden="true" />}
-          loading={auth.isLoggingOut}
-          onClick={() => void handleLogout()}
-        />
-      </Tooltip>
-    </div>
-  );
+      ),
+    },
+    { type: "divider" },
+    {
+      key: "change-password",
+      icon: <KeyRound size={14} aria-hidden="true" />,
+      label: "修改密码",
+      onClick: () => setPasswordOpen(true),
+    },
+    {
+      key: "logout",
+      danger: true,
+      disabled: auth.isLoggingOut,
+      icon: <LogOut size={14} aria-hidden="true" />,
+      label: auth.isLoggingOut ? "正在退出..." : "退出登录",
+      onClick: () => void handleLogout(),
+    },
+  ];
 
   const tzBrief = timeZoneLabel(timeZone, Date.now(), "offset");
 
@@ -211,7 +202,6 @@ export function AppLayout() {
             {!collapsed ? <strong>FluxDNS</strong> : null}
           </div>
           <div className="sidebar-navigation">{navigationMenu("app-menu")}</div>
-          <div className="sidebar-footer">{accountPanel(collapsed)}</div>
         </div>
       </Sider>
       <Drawer
@@ -228,7 +218,6 @@ export function AppLayout() {
         onClose={() => setMobileNavigationOpen(false)}
       >
         {navigationMenu("app-menu mobile-app-menu")}
-        {accountPanel()}
       </Drawer>
       <Layout className="app-workspace">
         <Header className="app-header">
@@ -277,13 +266,30 @@ export function AppLayout() {
               </Tooltip>
               <Tooltip title={isDark ? "切换浅色主题" : "切换深色主题"}>
                 <Button
+                  className="fx-header-icon-btn"
                   aria-label={isDark ? "切换浅色主题" : "切换深色主题"}
                   type="text"
                   size="small"
-                  icon={isDark ? <Sun size={16} aria-hidden="true" /> : <Moon size={16} aria-hidden="true" />}
+                  icon={isDark ? <Sun size={15} aria-hidden="true" /> : <Moon size={15} aria-hidden="true" />}
                   onClick={toggleTheme}
                 />
               </Tooltip>
+              <span className="fx-header-divider" aria-hidden="true" />
+              <Dropdown
+                menu={{ items: accountMenuItems }}
+                trigger={["click"]}
+                placement="bottomRight"
+              >
+                <button
+                  type="button"
+                  className="fx-header-account-btn"
+                  aria-label={`账号菜单：${userName}`}
+                >
+                  <Avatar size={22} className="fx-header-avatar">{userInitial}</Avatar>
+                  <span className="fx-header-account-name" title={userName}>{userName}</span>
+                  <ChevronDown size={13} aria-hidden="true" className="fx-header-account-caret" />
+                </button>
+              </Dropdown>
             </div>
           </div>
         </Header>

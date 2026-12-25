@@ -669,7 +669,7 @@ pub enum CacheOutcome {
     Bypass,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Transport {
     Udp,
@@ -821,10 +821,21 @@ ecs_dto_enum!(EcsCacheMatchKind {
 });
 
 #[derive(Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct EcsCacheMatchMember {
+    pub upstream_leaf_name: String,
+    pub cidr: Option<String>,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields, try_from = "crate::dns::ecs::EcsCacheMatch")]
 pub struct EcsCacheMatch {
     pub kind: EcsCacheMatchKind,
     pub cidr: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lookup_cidr: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub members: Option<Vec<EcsCacheMatchMember>>,
 }
 
 impl TryFrom<crate::dns::ecs::EcsValue> for EcsValue {
@@ -883,6 +894,16 @@ impl TryFrom<crate::dns::ecs::EcsCacheMatch> for EcsCacheMatch {
         Ok(Self {
             kind: value.kind.into(),
             cidr: value.cidr,
+            lookup_cidr: value.lookup_cidr,
+            members: value.members.map(|members| {
+                members
+                    .into_iter()
+                    .map(|member| EcsCacheMatchMember {
+                        upstream_leaf_name: member.upstream_leaf_name,
+                        cidr: member.cidr,
+                    })
+                    .collect()
+            }),
         })
     }
 }
@@ -906,7 +927,7 @@ macro_rules! ecs_dto_safe_debug {
         }
     })+ };
 }
-ecs_dto_safe_debug!(EcsValue, EcsExchange, EcsCacheMatch);
+ecs_dto_safe_debug!(EcsValue, EcsExchange, EcsCacheMatch, EcsCacheMatchMember);
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -1000,6 +1021,43 @@ pub enum Measurement<T> {
 pub struct RateSample {
     pub at_ms: u64,
     pub value: Measurement<f64>,
+}
+
+/// 在线客户端列表状态（与 `ServiceMetrics.online_clients` 共用 60 秒滑动窗口口径）。
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OnlineClientsState {
+    Available,
+    Unavailable,
+}
+
+/// 单个最近 60 秒内活跃的在线客户端条目。
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct OnlineClientItem {
+    pub key: String,
+    pub display_name: String,
+    pub configured: bool,
+    pub client_id: Option<String>,
+    pub client_ip: Option<String>,
+    pub transports: Vec<Transport>,
+    pub last_seen_at_ms: u64,
+}
+
+/// 分页与搜索后的在线客户端列表响应。
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct OnlineClientsResponse {
+    pub sampled_at_ms: u64,
+    pub window_seconds: u32,
+    pub state: OnlineClientsState,
+    pub unavailable_reason: Option<UnavailableReason>,
+    pub observed_seconds: Option<u64>,
+    pub total: u32,
+    pub filtered_total: u32,
+    pub page: u32,
+    pub page_size: u32,
+    pub items: Vec<OnlineClientItem>,
 }
 
 /// 服务状态快照：请求窗口与在线身份来自 DNS 接纳计数，RSS 与 CPU 复用同一进程采样快照。

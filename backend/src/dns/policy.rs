@@ -929,6 +929,7 @@ impl PolicyDnsCore {
             query,
             member_queries,
             member_policies,
+            member_ecs_summary,
             ..
         } = prepared;
         let Some(answer) = answer else {
@@ -976,11 +977,11 @@ impl PolicyDnsCore {
             if request.context.meta.completion.ecs_enabled()
                 && let Some(matched) = &probe.matched
             {
-                request
-                    .context
-                    .meta
-                    .completion
-                    .cache_match(matched.observation());
+                let mut observation = matched.observation();
+                if observation.kind == crate::dns::ecs::EcsCacheMatchKind::Members {
+                    observation.members = member_ecs_summary.clone();
+                }
+                request.context.meta.completion.cache_match(observation);
             }
             return Some(PolicyUpstreamResult::cache(
                 UpstreamOutcome::Response(response),
@@ -1004,11 +1005,11 @@ impl PolicyDnsCore {
             if request.context.meta.completion.ecs_enabled()
                 && let Some(matched) = &probe.matched
             {
-                request
-                    .context
-                    .meta
-                    .completion
-                    .cache_match(matched.observation());
+                let mut observation = matched.observation();
+                if observation.kind == crate::dns::ecs::EcsCacheMatchKind::Members {
+                    observation.members = member_ecs_summary.clone();
+                }
+                request.context.meta.completion.cache_match(observation);
             }
             if let Some(short_ttl) = stale_response.short_cache_ttl() {
                 // 短期响应乐观返回同步改写 RR TTL 与 SOA.MINIMUM，且不超过 10s 短寿命。
@@ -1787,6 +1788,8 @@ struct PreparedUpstreamQuery {
     member_queries: Option<Arc<HashMap<ConnectorId, super::CanonicalQuery>>>,
     ecs: AnswerEcs,
     member_policies: Option<Arc<PreparedEcsPolicies>>,
+    /// 仅在开启详情采集且为异构成员组时填充，供缓存命中记录各成员最终 ECS。
+    member_ecs_summary: Option<Vec<crate::dns::ecs::EcsCacheMatchMember>>,
 }
 
 /// ECS 值相同不代表来源相同；按实际 leaf 保留同次准备的来源。
@@ -1929,6 +1932,7 @@ impl UpstreamRuntime {
                 query,
                 member_queries: None,
                 member_policies: policies.map(Arc::new),
+                member_ecs_summary: None,
             }
         };
         if !matches!(
@@ -1965,6 +1969,23 @@ impl UpstreamRuntime {
         {
             return uniform(first.clone(), policies);
         }
+        let member_ecs_summary = (observe
+            && !queries.is_empty()
+            && queries.len() <= crate::dns::ecs::MAX_ECS_CACHE_MATCH_MEMBERS)
+            .then(|| {
+                queries
+                    .iter()
+                    .map(|(member, query)| crate::dns::ecs::EcsCacheMatchMember {
+                        upstream_leaf_name: member.as_str().to_owned(),
+                        cidr: query.edns_client_subnet().and_then(|subnet| {
+                            match super::ecs_observation::subnet_value(subnet) {
+                                super::ecs::EcsValue::Present { cidr, .. } => Some(cidr),
+                                _ => None,
+                            }
+                        }),
+                    })
+                    .collect()
+            });
         let ecs = AnswerEcs::members(
             queries
                 .iter()
@@ -1983,6 +2004,7 @@ impl UpstreamRuntime {
             member_queries: Some(Arc::new(member_queries)),
             member_policies: policies.map(Arc::new),
             ecs,
+            member_ecs_summary,
         }
     }
 

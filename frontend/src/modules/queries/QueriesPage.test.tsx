@@ -79,7 +79,7 @@ describe("QueriesPage 展示语义", () => {
     await user.click(screen.getByRole("button", { name: "查看 example.test. 的详情" }));
     await screen.findByRole("dialog");
     view.changeTimeZone("Asia/Shanghai");
-    await waitFor(() => expect(requests.at(-1)).toMatchObject({ cursor: null, page_size: 50, sort: "duration", order: "asc", filter: { from_ms: Date.parse("2026-11-04T16:00:00Z"), to_ms: Date.parse("2026-11-11T16:00:00Z") } }));
+    await waitFor(() => expect(requests.at(-1)).toMatchObject({ cursor: null, page_size: 50, sort: "duration", order: "asc", filter: { from_ms: Date.parse("2026-11-10T16:00:00Z"), to_ms: Date.parse("2026-11-11T16:00:00Z") } }));
     expect(requests.at(-1)?.filter.qname).toBeUndefined();
     expect(screen.getByRole("switch", { name: "自动刷新" })).not.toBeChecked();
     expect(screen.getByLabelText("域名")).toHaveValue("");
@@ -109,7 +109,7 @@ describe("QueriesPage 展示语义", () => {
     expect(connection).toHaveAttribute("title", timeZone);
   });
 
-  it("上海时区统一用于列表、详情、默认七天和自定义日期的请求边界", async () => {
+  it("上海时区统一用于列表、详情、默认今天和自定义日期的请求边界", async () => {
     const user = userEvent.setup();
     vi.spyOn(Date, "now").mockReturnValue(Date.parse("2026-11-10T16:30:00Z"));
     const requests: QueryRequest[] = [];
@@ -124,12 +124,12 @@ describe("QueriesPage 展示语义", () => {
       const trigger = await screen.findByRole("button", { name: "查看 example.test. 的详情" });
       expect(screen.getByRole("table")).toHaveTextContent("00:30:00");
       expect(screen.getByRole("table")).toHaveTextContent("2026-11-11");
-      expect(requests[0].filter).toMatchObject({ from_ms: Date.parse("2026-11-04T16:00:00Z"), to_ms: Date.parse("2026-11-11T16:00:00Z") });
+      expect(requests[0].filter).toMatchObject({ from_ms: Date.parse("2026-11-10T16:00:00Z"), to_ms: Date.parse("2026-11-11T16:00:00Z") });
       await user.click(trigger);
       expect(await screen.findByRole("dialog")).toHaveTextContent("2026-11-11 00:30:00.123 Asia/Shanghai (UTC+08:00)");
       await user.click(screen.getByRole("button", { name: "关闭详情" }));
       await user.click(screen.getByText("自定义", { selector: ".ant-segmented-item-label" }));
-      expect(screen.getByLabelText("开始")).toHaveValue("2026-11-05");
+      expect(screen.getByLabelText("开始")).toHaveValue("2026-11-11");
       expect(screen.getByLabelText("结束")).toHaveValue("2026-11-11");
       fireEvent.change(screen.getByLabelText("开始"), { target: { value: "2026-11-11" } });
       await user.click(screen.getByRole("button", { name: "查询" }));
@@ -197,7 +197,8 @@ describe("QueriesPage 展示语义", () => {
     expect(detail).toHaveTextContent("总耗时");
     expect(detail).toHaveTextContent("主链耗时");
     expect(detail).toHaveTextContent("响应耗时");
-    await user.click(within(detail).getByText("总耗时", { selector: ".ant-descriptions-item-label" }));
+    expect(detail).not.toHaveTextContent("总耗时 总耗时");
+    await user.click(within(detail).getByText("总耗时"));
     expect(detail).toBeInTheDocument();
     await user.click(second);
     expect(await screen.findByRole("dialog", { name: "cached.example.test. 解析详情" })).toHaveTextContent("后台刷新");
@@ -553,5 +554,36 @@ describe("QueriesPage 身份与来源标签", () => {
     await user.keyboard("{Escape}");
     await waitFor(() => expect(screen.queryByRole("dialog")).not.toBeInTheDocument());
     await waitFor(() => expect(screen.getByRole("button", { name: "查看 example.test. 的详情" })).toHaveFocus());
+  });
+
+  it("点击客户端列名称与请求 IP 可分别快速添加筛选条件", async () => {
+    const user = userEvent.setup();
+    const requests: QueryRequest[] = [];
+    const sample = v2QueryRecordsFixture[0];
+    const clientName = sample.current_client_name ?? "desktop";
+    server.use(http.post("/api/v2/queries/search", async ({ request }) => {
+      requests.push(await request.json() as QueryRequest);
+      return HttpResponse.json({
+        ...v2QueryPageFixture,
+        items: [{ ...sample, current_client_name: clientName }],
+      });
+    }));
+    const restore = openAllBreakpoints();
+    try {
+      renderPage();
+      await screen.findByText(sample.qname);
+      await user.click(screen.getByRole("button", { name: `按客户端 ${clientName} 筛选` }));
+      await waitFor(() => expect(requests.at(-1)?.filter.client_name).toBe(clientName));
+      expect(screen.getByLabelText("客户端")).toHaveValue(clientName);
+
+      await user.click(screen.getByRole("button", { name: `按请求 IP ${sample.identity.client_ip} 筛选` }));
+      await waitFor(() => expect(requests.at(-1)?.filter).toMatchObject({
+        client_name: clientName,
+        client_ip: sample.identity.client_ip,
+      }));
+      expect(screen.getByLabelText("请求 IP")).toHaveValue(sample.identity.client_ip);
+    } finally {
+      restore();
+    }
   });
 });

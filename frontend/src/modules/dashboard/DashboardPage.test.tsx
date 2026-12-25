@@ -1,14 +1,15 @@
 import { fireEvent, render, screen, within } from "@testing-library/react";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { beforeEach, describe, expect, it, vi } from "vitest";
-import { configSummaryFixture, serviceMetricsFixture, serviceOverviewFixture } from "@/mocks/fixtures";
+import { configSummaryFixture, onlineClientsFixture, serviceMetricsFixture, serviceOverviewFixture } from "@/mocks/fixtures";
 import { DashboardPage } from "./DashboardPage";
-import { useDashboardSummary, useServiceMetrics, useServiceOverview } from "./hooks";
+import { useDashboardSummary, useOnlineClients, useServiceMetrics, useServiceOverview } from "./hooks";
 
 vi.mock("./hooks", () => ({
   useServiceMetrics: vi.fn(),
   useServiceOverview: vi.fn(),
   useDashboardSummary: vi.fn(),
+  useOnlineClients: vi.fn(),
 }));
 
 function renderDashboard() {
@@ -31,6 +32,9 @@ function mockMetrics(overrides: Partial<ReturnType<typeof useServiceMetrics>> = 
   vi.mocked(useDashboardSummary).mockReturnValue({
     data: configSummaryFixture, isLoading: false, error: null,
   } as unknown as ReturnType<typeof useDashboardSummary>);
+  vi.mocked(useOnlineClients).mockReturnValue({
+    data: onlineClientsFixture, isLoading: false, isFetching: false, error: null, refetch: vi.fn(),
+  } as unknown as ReturnType<typeof useOnlineClients>);
 }
 
 describe("DashboardPage", () => {
@@ -64,6 +68,7 @@ describe("DashboardPage", () => {
 
   it("展示平均响应时间、上游平均响应、来源分布、上游响应、排行榜与数据面摘要", () => {
     renderDashboard();
+    expect(vi.mocked(useServiceOverview)).toHaveBeenCalledWith(expect.objectContaining({ window: "1h" }));
     expect(screen.getByRole("img", { name: /QPS 与 RPM 请求趋势/ })).toBeInTheDocument();
     const clientLatency = screen.getByRole("group", { name: "平均响应时间" });
     expect(within(clientLatency).getByText("2.34")).toBeInTheDocument();

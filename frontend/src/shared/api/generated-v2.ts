@@ -319,6 +319,23 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/service/online-clients": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** @description 返回最近 60 秒滑动窗口内活跃的在线客户端列表，与 /service/metrics 的 online_clients 计数严格同源；支持关键词搜索与分页。 */
+        get: operations["getOnlineClients"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/service/overview": {
         parameters: {
             query?: never;
@@ -1568,14 +1585,24 @@ export interface components {
             /** @enum {string} */
             reason: "not_observed" | "no_selected_response" | "deadline" | "budget";
         };
+        EcsCacheMatchMember: {
+            upstream_leaf_name: components["schemas"]["Name"];
+            cidr: components["schemas"]["EcsIpv4Cidr"] | components["schemas"]["EcsIpv6Cidr"] | null;
+        };
         EcsCacheMatch: {
             /** @enum {string} */
             kind: "covering" | "exact";
             cidr: components["schemas"]["EcsIpv4Cidr"] | components["schemas"]["EcsIpv6Cidr"];
+            lookup_cidr?: components["schemas"]["EcsIpv4Cidr"] | components["schemas"]["EcsIpv6Cidr"];
         } | {
-            /** @enum {string} */
-            kind: "no_ecs" | "members";
+            /** @constant */
+            kind: "no_ecs";
             cidr: null;
+        } | {
+            /** @constant */
+            kind: "members";
+            cidr: null;
+            members?: components["schemas"]["EcsCacheMatchMember"][];
         };
         QueryEcs: {
             request: components["schemas"]["EcsValue"];
@@ -1673,6 +1700,28 @@ export interface components {
         RateSample: {
             at_ms: components["schemas"]["SafeInteger"];
             value: components["schemas"]["NumberMeasurement"];
+        };
+        OnlineClientItem: {
+            key: string;
+            display_name: string;
+            configured: boolean;
+            client_id: string | null;
+            client_ip: string | null;
+            transports: components["schemas"]["Transport"][];
+            last_seen_at_ms: components["schemas"]["SafeInteger"];
+        };
+        OnlineClientsResponse: {
+            sampled_at_ms: components["schemas"]["SafeInteger"];
+            window_seconds: number;
+            /** @enum {string} */
+            state: "available" | "unavailable";
+            unavailable_reason: ("warmup" | "no_samples" | "observation_gap" | "sampling_failed" | "unsupported") | null;
+            observed_seconds: components["schemas"]["SafeInteger"] | null;
+            total: number;
+            filtered_total: number;
+            page: number;
+            page_size: number;
+            items: components["schemas"]["OnlineClientItem"][];
         };
         ServiceMetrics: {
             sampled_at_ms: components["schemas"]["SafeInteger"];
@@ -2386,9 +2435,35 @@ export interface operations {
             default: components["responses"]["Error"];
         };
     };
+    getOnlineClients: {
+        parameters: {
+            query?: {
+                q?: string;
+                page?: number;
+                page_size?: number;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description 60 秒滑动窗口在线客户端分页列表 */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["OnlineClientsResponse"];
+                };
+            };
+            default: components["responses"]["Error"];
+        };
+    };
     getServiceOverview: {
         parameters: {
             query?: {
+                /** @description 统计时间窗口，默认 1h */
                 window?: "1h" | "24h" | "7d" | "30d";
                 top?: number;
                 client_group?: "client" | "ip";

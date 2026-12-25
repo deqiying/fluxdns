@@ -1,10 +1,11 @@
 import type { ReactNode } from "react";
 import { useInRouterContext, useNavigate } from "react-router-dom";
 import { Alert, Button, Flex, Tooltip, Typography } from "antd";
-import { RefreshCw } from "lucide-react";
+import { ChevronDown, RefreshCw } from "lucide-react";
 import type { components } from "@/shared/api/generated-v2";
 import { ApiError, getSafeErrorMessage } from "@/shared/api/errors";
 import { ConfigSyncBadge } from "@/shared/components/ConfigStateSummary";
+import { OnlineClientsPopover } from "@/shared/components/OnlineClientsPopover";
 import { PageFrame } from "@/shared/components/PageFrame";
 import { InlineUnavailable, PageState } from "@/shared/components/PageState";
 import { useConfigModule, useConfigState } from "@/shared/config/hooks";
@@ -232,10 +233,24 @@ function SystemPageContent({ navigate }: { navigate: (path: string) => void }) {
     )
   );
 
+  const onlineClientsMeasurement = serviceQuery.data?.online_clients;
   const onlineClientsValue = failureValue(serviceQuery.isError, serviceQuery.error) ?? (
-    serviceQuery.data === undefined
+    onlineClientsMeasurement === undefined
       ? "—"
-      : measurementValue(serviceQuery.data.online_clients, (value) => `${formatCount(value)} 个`)
+      : onlineClientsMeasurement.state === "available"
+        ? (
+          <OnlineClientsPopover
+            available
+            count={onlineClientsMeasurement.value}
+            onSelectPath={navigate}
+            className="fx-sys-online-trigger fx-mono"
+            ariaLabel={`查看在线客户端，当前 ${formatCount(onlineClientsMeasurement.value)} 个`}
+          >
+            <span>{formatCount(onlineClientsMeasurement.value)} 个</span>
+            <ChevronDown size={13} aria-hidden="true" />
+          </OnlineClientsPopover>
+        )
+        : <InlineUnavailable reasonCode={onlineClientsMeasurement.reason} />
   );
 
   const workPathValue = failureValue(systemQuery.isError, systemQuery.error) ?? (
@@ -254,7 +269,7 @@ function SystemPageContent({ navigate }: { navigate: (path: string) => void }) {
               <Tooltip title={`采样时间：${formatEpochMillis(metrics.sampled_at_ms, timeZone)}`}>
                 <span className="fx-pill fx-pill-green fx-sys-status-dot">运行中</span>
               </Tooltip>
-              <span className="fx-sys-version fx-mono">{metrics.version}</span>
+              <span className="fx-pill fx-pill-muted fx-mono">v{metrics.version}</span>
               <span className="fx-sys-sample-time fx-mono" role="group" aria-label="采样时间">
                 {formatEpochMillis(metrics.sampled_at_ms, timeZone)}
               </span>
@@ -319,6 +334,7 @@ function SystemPageContent({ navigate }: { navigate: (path: string) => void }) {
               <div className="fx-card-head">
                 <h3 id="system-runtime-host-title">运行环境</h3>
               </div>
+              <KvRow label="FluxDNS 版本"><span className="fx-pill fx-pill-blue fx-mono">v{metrics.version}</span></KvRow>
               <KvRow label="操作系统">{hostText(host?.os)}</KvRow>
               <KvRow label="内核 / 构建版本"><span className="fx-mono">{hostText(host?.kernel)}</span></KvRow>
               <KvRow label="CPU 架构">

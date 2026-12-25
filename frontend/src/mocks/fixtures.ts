@@ -274,8 +274,40 @@ export const configSummaryFixture = {
   restart_required: [],
 } satisfies V2Schemas["ConfigSummary"];
 
+export const onlineClientsFixture = {
+  sampled_at_ms: serviceMetricsSampledAt,
+  window_seconds: 60,
+  state: "available",
+  unavailable_reason: null,
+  observed_seconds: null,
+  total: 2,
+  filtered_total: 2,
+  page: 1,
+  page_size: 10,
+  items: [
+    {
+      key: "a1b2c3d4e5f60708090a0b0c",
+      display_name: "desktop",
+      configured: true,
+      client_id: "desktop-01",
+      client_ip: "192.168.10.14",
+      transports: ["doh", "udp"],
+      last_seen_at_ms: serviceMetricsSampledAt - 2_000,
+    },
+    {
+      key: "f1e2d3c4b5a69788796a5b4c",
+      display_name: "192.168.10.22",
+      configured: false,
+      client_id: null,
+      client_ip: "192.168.10.22",
+      transports: ["udp"],
+      last_seen_at_ms: serviceMetricsSampledAt - 18_000,
+    },
+  ],
+} satisfies V2Schemas["OnlineClientsResponse"];
+
 export const serviceOverviewFixture = {
-  window: "24h",
+  window: "1h",
   sampled_at_ms: serviceMetricsSampledAt,
   available: true,
   data_source: "detail_store",

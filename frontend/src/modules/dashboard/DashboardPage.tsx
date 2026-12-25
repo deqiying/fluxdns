@@ -1,9 +1,10 @@
 import { useMemo, useState } from "react";
 import { useInRouterContext, useNavigate } from "react-router-dom";
-import { Alert, Button, Input, Segmented } from "antd";
+import { Alert, Button, Input, Segmented, Tooltip } from "antd";
 import {
   Activity,
   AlertTriangle,
+  ChevronDown,
   Clock,
   Cpu,
   Gauge,
@@ -15,6 +16,7 @@ import {
   Zap,
   type LucideIcon,
 } from "lucide-react";
+import { OnlineClientsPopover } from "@/shared/components/OnlineClientsPopover";
 import { PageFrame } from "@/shared/components/PageFrame";
 import { PageState, InlineUnavailable } from "@/shared/components/PageState";
 import { RouteSimulateModal, UpstreamTestModal } from "@/shared/components/DiagnosticModals";
@@ -56,7 +58,7 @@ function DashboardPageInRouter() {
 
 function DashboardContent({ navigate }: { navigate: (path: string) => void }) {
   const { timeZone } = useServerTimeZone();
-  const [windowRange, setWindowRange] = useState<OverviewWindow>("24h");
+  const [windowRange, setWindowRange] = useState<OverviewWindow>("1h");
   const [clientGroup, setClientGroup] = useState<OverviewClientGroup>("client");
   const [domainTab, setDomainTab] = useState<OverviewDomainTab>("all");
   const [clientTop, setClientTop] = useState<TopLimit>(10);
@@ -123,7 +125,7 @@ function DashboardContent({ navigate }: { navigate: (path: string) => void }) {
                 formatter={(value) => formatCount(Number(value))}
                 unit="请求/秒"
                 hint="最近一秒"
-                icon={Activity}
+                icon={Zap}
                 tone="qps"
                 footer={{ label: "平均 QPS", measurement: averageQps(metrics.rpm) }}
               />
@@ -162,29 +164,65 @@ function DashboardContent({ navigate }: { navigate: (path: string) => void }) {
 
             {/* 3 格紧凑系统条 */}
             <div className="fx-system-strip">
-              <SystemStripCell
-                label="在线客户端"
-                measurement={metrics.online_clients}
-                formatter={(value) => formatCount(Number(value))}
-                unit="个"
-                hint="60s 活跃"
-                icon={Users}
-              />
-              <SystemStripCell
-                label="当前内存"
-                measurement={metrics.rss_bytes}
-                formatter={(value) => formatBytes(String(value))}
-                hint="RSS"
-                icon={Cpu}
-              />
-              <SystemStripCell
-                label="CPU 占用"
-                measurement={metrics.cpu_percent}
-                formatter={(value) => formatRate(Number(value))}
-                unit="%"
-                hint="单核 100%"
-                icon={Gauge}
-              />
+              <OnlineClientsPopover
+                available={metrics.online_clients.state === "available"}
+                count={metrics.online_clients.state === "available" ? Number(metrics.online_clients.value) : undefined}
+                unavailableText={
+                  metrics.online_clients.state === "unavailable"
+                    ? unavailableLabel(metrics.online_clients.reason, metrics.online_clients.observed_seconds)
+                    : undefined
+                }
+                onSelectPath={navigate}
+                className="fx-system-cell-btn"
+                ariaLabel="查看在线客户端"
+              >
+                <SystemStripCell
+                  label="在线客户端"
+                  measurement={metrics.online_clients}
+                  formatter={(value) => formatCount(Number(value))}
+                  unit="个"
+                  hint="60s 活跃"
+                  icon={Users}
+                  tone="green"
+                  interactive
+                  trailing={<ChevronDown size={14} className="fx-system-cell-caret" aria-hidden="true" />}
+                />
+              </OnlineClientsPopover>
+              <Tooltip title="查看系统运行状态与内存分析">
+                <button
+                  type="button"
+                  className="fx-system-cell-btn"
+                  onClick={() => navigate("/system-runtime")}
+                >
+                  <SystemStripCell
+                    label="当前内存"
+                    measurement={metrics.rss_bytes}
+                    formatter={(value) => formatBytes(String(value))}
+                    hint="RSS"
+                    icon={Cpu}
+                    tone="blue"
+                    interactive
+                  />
+                </button>
+              </Tooltip>
+              <Tooltip title="查看系统运行状态">
+                <button
+                  type="button"
+                  className="fx-system-cell-btn"
+                  onClick={() => navigate("/system-runtime")}
+                >
+                  <SystemStripCell
+                    label="CPU 占用"
+                    measurement={metrics.cpu_percent}
+                    formatter={(value) => formatRate(Number(value))}
+                    unit="%"
+                    hint="单核 100%"
+                    icon={Gauge}
+                    tone="indigo"
+                    interactive
+                  />
+                </button>
+              </Tooltip>
             </div>
 
             {/* 双模式实时趋势图 */}
@@ -364,9 +402,15 @@ function DashboardAnalyticsRow({
         : { label: "无样本", className: "fx-pill fx-pill-blue" }
     : null;
 
-  const maxUpstreamDuration = Math.max(
+  const upstreamItems = overview?.upstreams.slice(0, 5) ?? [];
+  const totalUpstreamQueries = Math.max(
     1,
-    ...(overview?.upstreams ?? []).map((item) => item.avg_duration_ms),
+    Number(overview?.upstream_total_queries ?? "0")
+      || upstreamItems.reduce((sum, item) => sum + Number(item.queries), 0),
+  );
+  const maxUpstreamQueries = Math.max(
+    1,
+    ...upstreamItems.map((item) => Number(item.queries)),
   );
 
   return (
@@ -440,28 +484,49 @@ function DashboardAnalyticsRow({
             测速
           </Button>
         </div>
-        <div className="fx-analytics-body">
-          {overview && overview.upstreams.length > 0 ? (
-            <div className="fx-upstream-bars">
-              {overview.upstreams.slice(0, 5).map((item) => {
-                const width = Math.min(100, Math.max(8, Math.round((item.avg_duration_ms / Math.max(maxUpstreamDuration, 60)) * 100)));
-                const tone = item.avg_duration_ms < 50 ? "var(--fx-green)" : item.avg_duration_ms < 120 ? "var(--fx-accent)" : "var(--fx-amber)";
-                return (
-                  <button key={item.name} type="button" className="fx-upstream-bar-row" onClick={() => onProbe(item.name)}>
-                    <div className="fx-upstream-bar-head">
+        <div className="fx-analytics-body fx-upstream-body">
+          {upstreamItems.length > 0 ? (
+            <div className="fx-upstream-table">
+              <div className="fx-upstream-header" aria-hidden="true">
+                <span>上游</span>
+                <span>请求量 / 占比</span>
+                <span className="fx-col-right">均耗 / 成功率</span>
+              </div>
+              <div className="fx-upstream-bars">
+                {upstreamItems.map((item) => {
+                  const queries = Number(item.queries);
+                  const sharePct = Math.min(100, (queries / totalUpstreamQueries) * 100);
+                  const barWidth = Math.min(100, Math.max(4, Math.round((queries / maxUpstreamQueries) * 100)));
+                  const latencyTone = item.avg_duration_ms < 50
+                    ? "var(--fx-green)"
+                    : item.avg_duration_ms < 120
+                      ? "var(--fx-accent)"
+                      : "var(--fx-amber)";
+                  const successTone = item.success_rate >= 99
+                    ? "var(--fx-text-3)"
+                    : item.success_rate >= 95
+                      ? "var(--fx-amber)"
+                      : "var(--fx-rose)";
+                  return (
+                    <button key={item.name} type="button" className="fx-upstream-grid-row" onClick={() => onProbe(item.name)}>
                       <span className="fx-mono fx-upstream-name" title={item.name}>{item.name}</span>
-                      <span className="fx-mono fx-upstream-meta">
-                        <span>{formatCount(Number(item.queries))} 次</span>
-                        <b style={{ color: tone }}>{formatMs(item.avg_duration_ms)}</b>
-                        <span>{item.success_rate.toFixed(1)}%</span>
-                      </span>
-                    </div>
-                    <div className="fx-bar-track">
-                      <div className="fx-bar-fill" style={{ width: `${width}%`, background: tone }} />
-                    </div>
-                  </button>
-                );
-              })}
+                      <div className="fx-upstream-share-cell">
+                        <div className="fx-upstream-share-top fx-mono">
+                          <strong>{formatCount(queries)} 次</strong>
+                          <span>{sharePct.toFixed(1)}%</span>
+                        </div>
+                        <div className="fx-bar-track fx-bar-track-sm">
+                          <div className="fx-bar-fill" style={{ width: `${barWidth}%` }} />
+                        </div>
+                      </div>
+                      <div className="fx-upstream-perf-cell fx-mono">
+                        <strong style={{ color: latencyTone }}>{formatMs(item.avg_duration_ms)}</strong>
+                        <span style={{ color: successTone }}>{item.success_rate.toFixed(1)}%</span>
+                      </div>
+                    </button>
+                  );
+                })}
+              </div>
             </div>
           ) : (
             <div className="fx-analytics-empty">暂无上游调用样本</div>
@@ -995,6 +1060,9 @@ function SystemStripCell({
   unit,
   hint,
   icon: Icon,
+  tone = "neutral",
+  interactive = false,
+  trailing,
 }: {
   label: string;
   measurement: Measurement;
@@ -1002,11 +1070,20 @@ function SystemStripCell({
   unit?: string;
   hint: string;
   icon: LucideIcon;
+  tone?: "neutral" | "green" | "blue" | "indigo";
+  interactive?: boolean;
+  trailing?: React.ReactNode;
 }) {
   return (
-    <div className="fx-system-cell" role="group" aria-label={label}>
+    <div
+      className={`fx-system-cell${interactive ? " fx-system-cell-interactive" : ""}`}
+      role="group"
+      aria-label={label}
+    >
       <div className="fx-system-cell-left">
-        <Icon size={16} strokeWidth={1.8} className="fx-system-cell-icon" aria-hidden="true" />
+        <span className={`fx-system-cell-icon-wrap fx-system-cell-icon-${tone}`} aria-hidden="true">
+          <Icon size={14} strokeWidth={1.9} />
+        </span>
         <span className="fx-system-cell-label">{label}</span>
         <span className="fx-system-cell-hint">{hint}</span>
       </div>
@@ -1019,6 +1096,7 @@ function SystemStripCell({
         ) : (
           <InlineUnavailable reasonCode={unavailableLabel(measurement.reason, measurement.observed_seconds)} />
         )}
+        {trailing}
       </div>
     </div>
   );
@@ -1054,13 +1132,15 @@ function Metric({
   footerUnit?: string;
 }) {
   return (
-    <div className="service-status-metric" role="group" aria-label={label}>
+    <div className={`service-status-metric service-status-metric-${tone}`} role="group" aria-label={label}>
       <div className="service-status-metric-heading">
         <span className="metric-label">{label}</span>
-        <Icon className={`metric-icon metric-icon-${tone}`} size={18} strokeWidth={1.8} aria-hidden="true" />
+        <span className={`metric-icon-badge metric-icon-badge-${tone}`} aria-hidden="true">
+          <Icon className={`metric-icon metric-icon-${tone}`} size={16} strokeWidth={1.9} />
+        </span>
       </div>
       {measurement.state === "available" ? (
-        <div className="service-status-value">
+        <div className="service-status-value fx-mono">
           <span>{formatter(measurement.value)}</span>
           {unit ? <>{" "}<span className="service-status-unit">{unit}</span></> : null}
         </div>
@@ -1072,7 +1152,7 @@ function Metric({
       <div className="service-status-foot">
         <span className="service-status-hint">{hint}</span>
         {footer ? (
-          <span className="service-status-average">
+          <span className="service-status-average fx-mono">
             {footer.label ? `${footer.label} ` : null}
             {footer.text !== undefined ? (
               <strong>{footer.text}</strong>

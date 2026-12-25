@@ -40,7 +40,7 @@ export const overviewKey = (params: ServiceOverviewParams = {}) => [
   "v2",
   "service",
   "overview",
-  params.window ?? "24h",
+  params.window ?? "1h",
   params.top ?? 10,
   params.clientGroup ?? "client",
   params.domainTab ?? "all",
@@ -59,7 +59,7 @@ export const resourceRefreshLogsKey = (params: ResourceRefreshLogsParams) => [
 
 export function fetchServiceOverview(params: ServiceOverviewParams = {}, signal?: AbortSignal): Promise<ServiceOverview> {
   const search = new URLSearchParams();
-  search.set("window", params.window ?? "24h");
+  search.set("window", params.window ?? "1h");
   if (params.top !== undefined) search.set("top", String(params.top));
   if (params.clientGroup) search.set("client_group", params.clientGroup);
   if (params.domainTab) search.set("domain_tab", params.domainTab);

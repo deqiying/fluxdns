@@ -12,11 +12,11 @@ use super::analytics::{RealtimeAnalytics, RealtimeResolutionSample};
 use super::contract::MemoryOsSample;
 use super::contract::{
     DecimalU64, HostEnvironment, MAX_ONLINE_IDENTITIES, Measurement, ProcessMetrics, RateSample,
-    ServiceMetrics, ServiceMetricsDelta, UnavailableReason,
+    ServiceMetrics, ServiceMetricsDelta, Transport, UnavailableReason,
 };
 use super::memory_os::MemoryHistory;
 use super::memory_sources::MemoryRuntimeSources;
-use crate::dns::{Cancellation, ClientIdentity};
+use crate::dns::{Cancellation, ClientIdentity, TransportClass};
 use crate::runtime::TaskError;
 
 const REQUEST_WINDOW_SECONDS: u64 = 600;
@@ -32,6 +32,45 @@ const REQUEST_BUCKET_COUNT: usize = QPS_TREND_SECONDS as usize + 1;
 /// 分钟趋势与增量帧最多覆盖的已完成分钟数。
 const RPM_TREND_MINUTES: u64 = 10;
 const ONLINE_WINDOW_SECONDS: u64 = 60;
+const ONLINE_CLIENT_ID_MAX_BYTES: usize = 128;
+const TRANSPORT_BIT_UDP: u8 = 1 << 0;
+const TRANSPORT_BIT_TCP: u8 = 1 << 1;
+const TRANSPORT_BIT_DOH: u8 = 1 << 2;
+
+#[derive(Clone, Debug)]
+struct OnlineClientEntry {
+    client_id: Option<String>,
+    client_ip: Option<IpAddr>,
+    last_seen_sec: u64,
+    last_seen_at_ms: u64,
+    transport_mask: u8,
+}
+
+/// 进程内在线客户端快照条目；仅经受 Bearer 保护的 Management API 投影输出。
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) struct OnlineClientSnapshotItem {
+    pub(crate) key: String,
+    pub(crate) client_id: Option<String>,
+    pub(crate) client_ip: Option<IpAddr>,
+    pub(crate) transports: Vec<Transport>,
+    pub(crate) last_seen_at_ms: u64,
+}
+
+/// 与 `ServiceMetrics.online_clients` 完全同源的 60 秒在线客户端快照。
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) enum OnlineClientsSnapshot {
+    Available {
+        sampled_at_ms: u64,
+        window_seconds: u32,
+        items: Vec<OnlineClientSnapshotItem>,
+    },
+    Unavailable {
+        sampled_at_ms: u64,
+        window_seconds: u32,
+        reason: UnavailableReason,
+        observed_seconds: Option<u64>,
+    },
+}
 const PROCESS_SAMPLE_INTERVAL: Duration = Duration::from_secs(1);
 const PROCESS_SAMPLE_STALE_AFTER: Duration = Duration::from_secs(3);
 const ALLOCATOR_TRIM_INTERVAL: Duration = Duration::from_secs(300);
@@ -86,7 +125,7 @@ struct RequestBucket {
 
 struct RequestState {
     buckets: Box<[RequestBucket; REQUEST_BUCKET_COUNT]>,
-    online: HashMap<[u8; 32], u64>,
+    online: HashMap<[u8; 32], OnlineClientEntry>,
     online_gap_until: Option<u64>,
 }
 
@@ -237,14 +276,27 @@ impl MetricsOwner {
         (self.host.process_id, unix_millis(self.started_at))
     }
 
-    /// 在 transport 已完成基础校验且 Runtime 接纳请求后计数；不保存原始身份。
-    pub(crate) fn record_request(&self, client: &ClientIdentity) {
-        self.record_request_at(Instant::now(), client);
+    /// 在 transport 已完成基础校验且 Runtime 接纳请求后计数并记录 60s 在线活跃状态。
+    pub(crate) fn record_request(&self, client: &ClientIdentity, transport: TransportClass) {
+        self.record_request_at(
+            Instant::now(),
+            unix_millis(SystemTime::now()),
+            client,
+            transport,
+        );
     }
 
-    fn record_request_at(&self, now: Instant, client: &ClientIdentity) {
+    fn record_request_at(
+        &self,
+        now: Instant,
+        now_ms: u64,
+        client: &ClientIdentity,
+        transport: TransportClass,
+    ) {
         let second = self.elapsed_seconds(now);
         let identity = online_identity(client);
+        let transport_bit = transport_mask_bit(transport);
+        let normalized_ip = client.client_addr.map(normalize_ip);
         let mut state = self
             .requests
             .lock()
@@ -261,16 +313,89 @@ impl MetricsOwner {
 
         state
             .online
-            .retain(|_, last_seen| second.saturating_sub(*last_seen) < ONLINE_WINDOW_SECONDS);
+            .retain(|_, entry| second.saturating_sub(entry.last_seen_sec) < ONLINE_WINDOW_SECONDS);
         let Some(identity) = identity else {
             return;
         };
-        if let Some(last_seen) = state.online.get_mut(&identity) {
-            *last_seen = second;
+        if let Some(entry) = state.online.get_mut(&identity) {
+            entry.last_seen_sec = second;
+            entry.last_seen_at_ms = entry.last_seen_at_ms.max(now_ms);
+            entry.transport_mask |= transport_bit;
+            if normalized_ip.is_some() {
+                entry.client_ip = normalized_ip;
+            }
         } else if state.online.len() < MAX_ONLINE_IDENTITIES {
-            state.online.insert(identity, second);
+            state.online.insert(
+                identity,
+                OnlineClientEntry {
+                    client_id: client.client_id.as_ref().map(|id| {
+                        truncate_host_text(id.as_str().to_owned(), ONLINE_CLIENT_ID_MAX_BYTES)
+                    }),
+                    client_ip: normalized_ip,
+                    last_seen_sec: second,
+                    last_seen_at_ms: now_ms,
+                    transport_mask: transport_bit,
+                },
+            );
         } else {
             state.online_gap_until = Some(second.saturating_add(ONLINE_WINDOW_SECONDS));
+        }
+    }
+
+    /// 导出最近 60 秒滑动窗口内的在线客户端快照，与 `ServiceMetrics.online_clients` 严格同源。
+    pub(crate) fn online_clients_snapshot(&self) -> OnlineClientsSnapshot {
+        self.online_clients_snapshot_at(SystemTime::now(), Instant::now())
+    }
+
+    fn online_clients_snapshot_at(
+        &self,
+        sampled_at: SystemTime,
+        now: Instant,
+    ) -> OnlineClientsSnapshot {
+        let mut state = self
+            .requests
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let elapsed = self.elapsed_seconds(now.max(Instant::now()));
+        let sampled_at_ms = unix_millis(sampled_at);
+        let window_seconds = ONLINE_WINDOW_SECONDS as u32;
+        state
+            .online
+            .retain(|_, entry| elapsed.saturating_sub(entry.last_seen_sec) < ONLINE_WINDOW_SECONDS);
+        if elapsed < METRICS_WARMUP_SECONDS {
+            return OnlineClientsSnapshot::Unavailable {
+                sampled_at_ms,
+                window_seconds,
+                reason: UnavailableReason::Warmup,
+                observed_seconds: Some(elapsed),
+            };
+        }
+        if state
+            .online_gap_until
+            .is_some_and(|gap_until| elapsed < gap_until)
+        {
+            return OnlineClientsSnapshot::Unavailable {
+                sampled_at_ms,
+                window_seconds,
+                reason: UnavailableReason::ObservationGap,
+                observed_seconds: None,
+            };
+        }
+        let items = state
+            .online
+            .iter()
+            .map(|(hash, entry)| OnlineClientSnapshotItem {
+                key: format_online_key(hash),
+                client_id: entry.client_id.clone(),
+                client_ip: entry.client_ip,
+                transports: transports_from_mask(entry.transport_mask),
+                last_seen_at_ms: entry.last_seen_at_ms,
+            })
+            .collect();
+        OnlineClientsSnapshot::Available {
+            sampled_at_ms,
+            window_seconds,
+            items,
         }
     }
 
@@ -729,7 +854,7 @@ fn avg_latency_measurement(count: u64, sum_us: u64, elapsed: u64) -> Measurement
 fn request_scalars(state: &mut RequestState, elapsed: u64) -> RequestScalars {
     state
         .online
-        .retain(|_, last_seen| elapsed.saturating_sub(*last_seen) < ONLINE_WINDOW_SECONDS);
+        .retain(|_, entry| elapsed.saturating_sub(entry.last_seen_sec) < ONLINE_WINDOW_SECONDS);
     let qps = rate_window_measurement(
         count_window(state, elapsed, QPS_WINDOW_SECONDS),
         elapsed,
@@ -913,6 +1038,37 @@ fn normalize_ip(address: IpAddr) -> IpAddr {
             .map_or(IpAddr::V6(address), IpAddr::V4),
         IpAddr::V4(_) => address,
     }
+}
+
+fn transport_mask_bit(transport: TransportClass) -> u8 {
+    match transport {
+        TransportClass::Datagram => TRANSPORT_BIT_UDP,
+        TransportClass::Stream => TRANSPORT_BIT_TCP,
+        TransportClass::Multiplexed => TRANSPORT_BIT_DOH,
+    }
+}
+
+fn transports_from_mask(mask: u8) -> Vec<Transport> {
+    let mut transports = Vec::with_capacity(3);
+    if mask & TRANSPORT_BIT_DOH != 0 {
+        transports.push(Transport::Doh);
+    }
+    if mask & TRANSPORT_BIT_UDP != 0 {
+        transports.push(Transport::Udp);
+    }
+    if mask & TRANSPORT_BIT_TCP != 0 {
+        transports.push(Transport::Tcp);
+    }
+    transports
+}
+
+fn format_online_key(hash: &[u8; 32]) -> String {
+    let mut key = String::with_capacity(24);
+    for byte in &hash[..12] {
+        use std::fmt::Write as _;
+        let _ = write!(&mut key, "{byte:02x}");
+    }
+    key
 }
 
 fn map_process_bytes(
@@ -1530,7 +1686,9 @@ mod tests {
         for second in [0, 1, 59, 60, 599, 600] {
             owner.record_request_at(
                 started + Duration::from_secs(second),
+                unix_millis(started_at + Duration::from_secs(second)),
                 &client(None, Some(address)),
+                TransportClass::Datagram,
             );
         }
 
@@ -1613,7 +1771,9 @@ mod tests {
         for second in 0..=3 {
             owner.record_request_at(
                 started + Duration::from_secs(second),
+                unix_millis(started_at + Duration::from_secs(second)),
                 &client(None, Some(address)),
+                TransportClass::Datagram,
             );
         }
 
@@ -1734,13 +1894,41 @@ mod tests {
             client(None, Some(mapped)),
             client(None, None),
         ] {
-            owner.record_request_at(started + Duration::from_secs(60), &identity);
+            owner.record_request_at(
+                started + Duration::from_secs(60),
+                unix_millis(started_at + Duration::from_secs(60)),
+                &identity,
+                TransportClass::Multiplexed,
+            );
         }
         let metrics = owner.service_metrics_at(
             started_at + Duration::from_secs(60),
             started + Duration::from_secs(60),
         );
         assert_eq!(metrics.online_clients, Measurement::Available { value: 3 });
+
+        let snapshot = owner.online_clients_snapshot_at(
+            started_at + Duration::from_secs(60),
+            started + Duration::from_secs(60),
+        );
+        match snapshot {
+            OnlineClientsSnapshot::Available {
+                window_seconds,
+                items,
+                ..
+            } => {
+                assert_eq!(window_seconds, 60);
+                assert_eq!(items.len(), 3);
+                assert!(
+                    items
+                        .iter()
+                        .any(|item| item.client_id.as_deref() == Some("alpha")
+                            && item.client_ip == Some(IpAddr::V4(Ipv4Addr::new(198, 51, 100, 4)))
+                            && item.transports == vec![Transport::Doh])
+                );
+            }
+            other => panic!("expected available snapshot, got {other:?}"),
+        }
     }
 
     #[test]
@@ -1751,7 +1939,9 @@ mod tests {
         for index in 0..=MAX_ONLINE_IDENTITIES {
             owner.record_request_at(
                 started + Duration::from_secs(60),
+                unix_millis(started_at + Duration::from_secs(60)),
                 &client(Some(&format!("client-{index}")), None),
+                TransportClass::Datagram,
             );
         }
         let overflow = owner.service_metrics_at(

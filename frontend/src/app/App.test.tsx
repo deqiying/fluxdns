@@ -449,7 +449,8 @@ describe("application routes", () => {
     expect(await screen.findByText("186.4 MB")).toBeInTheDocument();
     expect(screen.getByText("1.25%")).toBeInTheDocument();
     expect(screen.getByText("18")).toBeInTheDocument();
-    expect(screen.getByText(processMetricsFixture.version)).toBeInTheDocument();
+    expect(screen.getAllByText(`v${processMetricsFixture.version}`).length).toBeGreaterThanOrEqual(2);
+    expect(screen.getByRole("group", { name: "FluxDNS 版本" })).toHaveTextContent(`v${processMetricsFixture.version}`);
     expect(screen.getByText(/02:00:/)).toBeInTheDocument();
 
     await user.click(screen.getByRole("button", { name: "刷新" }));
@@ -694,7 +695,8 @@ describe("application routes", () => {
     setMockAuthenticated(true);
     renderApp("/dashboard");
     await screen.findByRole("heading", { name: "服务状态" });
-    await user.click(screen.getByRole("button", { name: "退出登录" }));
+    await user.click(screen.getByRole("button", { name: /账号菜单/ }));
+    await user.click(await screen.findByRole("menuitem", { name: "退出登录" }));
     expect(await screen.findByRole("heading", { name: "登录 FluxDNS" })).toBeInTheDocument();
     expect(window.location.pathname).toBe("/login");
   });

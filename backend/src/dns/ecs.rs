@@ -4,6 +4,8 @@ use std::fmt;
 use serde::{Deserialize, Serialize};
 
 pub const MAX_ECS_JSON_BYTES: usize = 4096;
+/// 异构成员组合缓存匹配明细的成员上限；超限时省略明细以免超出 JSON 预算。
+pub const MAX_ECS_CACHE_MATCH_MEMBERS: usize = 32;
 
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -124,10 +126,24 @@ ecs_enum!(EcsCacheMatchKind {
 
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
+pub struct EcsCacheMatchMember {
+    pub upstream_leaf_name: String,
+    #[serde(deserialize_with = "required_nullable")]
+    pub cidr: Option<String>,
+}
+
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct EcsCacheMatch {
     pub kind: EcsCacheMatchKind,
     #[serde(deserialize_with = "required_nullable")]
     pub cidr: Option<String>,
+    /// 统一 ECS 命中时，本次请求经策略推导后用于查缓存的网段；旧记录可省略。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lookup_cidr: Option<String>,
+    /// 异构成员组合命中时，各成员参与缓存键摘要计算的最终 ECS；旧记录或超预算时省略。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub members: Option<Vec<EcsCacheMatchMember>>,
 }
 
 // Option 的普通 derive 接受缺字段；ECS 对象要求显式 null，防止残缺快照被接受。
@@ -167,6 +183,10 @@ impl EcsValue {
         }
     }
 }
+fn valid_leaf_name(name: &str) -> bool {
+    !name.is_empty() && name.len() <= 128 && !name.chars().any(char::is_control)
+}
+
 impl EcsExchange {
     pub fn validate(&self) -> bool {
         match self {
@@ -175,15 +195,18 @@ impl EcsExchange {
                 response,
                 upstream_leaf_name,
                 ..
-            } => {
-                query.validate()
-                    && response.validate()
-                    && !upstream_leaf_name.is_empty()
-                    && upstream_leaf_name.len() <= 128
-                    && !upstream_leaf_name.chars().any(char::is_control)
-            }
+            } => query.validate() && response.validate() && valid_leaf_name(upstream_leaf_name),
             _ => true,
         }
+    }
+}
+impl EcsCacheMatchMember {
+    pub fn validate(&self) -> bool {
+        valid_leaf_name(&self.upstream_leaf_name)
+            && self
+                .cidr
+                .as_deref()
+                .is_none_or(|cidr| valid_cidr(cidr).is_some())
     }
 }
 impl EcsCacheMatch {
@@ -191,8 +214,24 @@ impl EcsCacheMatch {
         match self.kind {
             EcsCacheMatchKind::Covering | EcsCacheMatchKind::Exact => {
                 self.cidr.as_deref().and_then(valid_cidr).is_some()
+                    && self
+                        .lookup_cidr
+                        .as_deref()
+                        .is_none_or(|cidr| valid_cidr(cidr).is_some())
+                    && self.members.is_none()
             }
-            EcsCacheMatchKind::NoEcs | EcsCacheMatchKind::Members => self.cidr.is_none(),
+            EcsCacheMatchKind::NoEcs => {
+                self.cidr.is_none() && self.lookup_cidr.is_none() && self.members.is_none()
+            }
+            EcsCacheMatchKind::Members => {
+                self.cidr.is_none()
+                    && self.lookup_cidr.is_none()
+                    && self.members.as_ref().is_none_or(|members| {
+                        !members.is_empty()
+                            && members.len() <= MAX_ECS_CACHE_MATCH_MEMBERS
+                            && members.iter().all(EcsCacheMatchMember::validate)
+                    })
+            }
         }
     }
 }
@@ -207,16 +246,31 @@ impl QueryEcs {
             && self.refresh.as_ref().is_none_or(EcsExchange::validate)
     }
 
-    /// 后台编码边界：拒绝非法内容和超预算；调用方仅降级 ECS。
+    /// 后台编码边界：拒绝非法内容和超预算；异构成员明细超预算时优先裁剪该可选明细再重试。
     pub fn encode_json(&self) -> Result<String, EcsCodecError> {
         if !self.validate() {
             return Err(EcsCodecError::Invalid);
         }
         let text = serde_json::to_string(self).map_err(|_| EcsCodecError::Invalid)?;
-        if text.len() > MAX_ECS_JSON_BYTES {
-            return Err(EcsCodecError::Budget);
+        if text.len() <= MAX_ECS_JSON_BYTES {
+            return Ok(text);
         }
-        Ok(text)
+        if self
+            .cache_match
+            .as_ref()
+            .is_some_and(|matched| matched.members.is_some())
+        {
+            let mut trimmed = self.clone();
+            if let Some(matched) = &mut trimmed.cache_match {
+                matched.members = None;
+            }
+            let trimmed_text =
+                serde_json::to_string(&trimmed).map_err(|_| EcsCodecError::Invalid)?;
+            if trimmed_text.len() <= MAX_ECS_JSON_BYTES {
+                return Ok(trimmed_text);
+            }
+        }
+        Err(EcsCodecError::Budget)
     }
 
     /// 历史解码边界：先限制字节，再解析和校验，不回显输入。
@@ -240,7 +294,13 @@ macro_rules! safe_debug {
         }
     })+ };
 }
-safe_debug!(QueryEcs, EcsValue, EcsExchange, EcsCacheMatch);
+safe_debug!(
+    QueryEcs,
+    EcsValue,
+    EcsExchange,
+    EcsCacheMatch,
+    EcsCacheMatchMember
+);
 
 #[cfg(test)]
 mod tests {

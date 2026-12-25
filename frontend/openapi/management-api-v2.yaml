@@ -329,11 +329,24 @@ paths:
           description: QPS 为近 60 秒请求数/60，RPM 为近 600 秒请求数/10；缺数不能填零
           content: {application/json: {schema: {$ref: "#/components/schemas/ServiceMetrics"}}}
         default: {$ref: "#/components/responses/Error"}
+  /service/online-clients:
+    get:
+      operationId: getOnlineClients
+      description: 返回最近 60 秒滑动窗口内活跃的在线客户端列表，与 /service/metrics 的 online_clients 计数严格同源；支持关键词搜索与分页。
+      parameters:
+        - {name: q, in: query, required: false, schema: {type: string, maxLength: 128}}
+        - {name: page, in: query, required: false, schema: {type: integer, minimum: 1}}
+        - {name: page_size, in: query, required: false, schema: {type: integer, minimum: 1, maximum: 50}}
+      responses:
+        "200":
+          description: 60 秒滑动窗口在线客户端分页列表
+          content: {application/json: {schema: {$ref: "#/components/schemas/OnlineClientsResponse"}}}
+        default: {$ref: "#/components/responses/Error"}
   /service/overview:
     get:
       operationId: getServiceOverview
       parameters:
-        - {name: window, in: query, required: false, schema: {type: string, enum: [1h, 24h, 7d, 30d]}}
+        - {name: window, in: query, required: false, description: 统计时间窗口，默认 1h, schema: {type: string, enum: [1h, 24h, 7d, 30d]}}
         - {name: top, in: query, required: false, schema: {type: integer, minimum: 1, maximum: 50}}
         - {name: client_group, in: query, required: false, schema: {type: string, enum: [client, ip]}}
         - {name: domain_tab, in: query, required: false, schema: {type: string, enum: [all, slow, error]}}
@@ -1774,6 +1787,13 @@ components:
           properties:
             state: {const: unrecorded}
             reason: {type: string, enum: [not_observed, no_selected_response, deadline, budget]}
+    EcsCacheMatchMember:
+      type: object
+      additionalProperties: false
+      required: [upstream_leaf_name, cidr]
+      properties:
+        upstream_leaf_name: {$ref: "#/components/schemas/Name"}
+        cidr: {oneOf: [{$ref: "#/components/schemas/EcsIpv4Cidr"}, {$ref: "#/components/schemas/EcsIpv6Cidr"}, {type: "null"}]}
     EcsCacheMatch:
       oneOf:
         - type: object
@@ -1782,12 +1802,20 @@ components:
           properties:
             kind: {type: string, enum: [covering, exact]}
             cidr: {oneOf: [{$ref: "#/components/schemas/EcsIpv4Cidr"}, {$ref: "#/components/schemas/EcsIpv6Cidr"}]}
+            lookup_cidr: {oneOf: [{$ref: "#/components/schemas/EcsIpv4Cidr"}, {$ref: "#/components/schemas/EcsIpv6Cidr"}]}
         - type: object
           additionalProperties: false
           required: [kind, cidr]
           properties:
-            kind: {type: string, enum: [no_ecs, members]}
+            kind: {const: no_ecs}
             cidr: {type: "null"}
+        - type: object
+          additionalProperties: false
+          required: [kind, cidr]
+          properties:
+            kind: {const: members}
+            cidr: {type: "null"}
+            members: {type: array, minItems: 1, maxItems: 32, items: {$ref: "#/components/schemas/EcsCacheMatchMember"}}
     QueryEcs:
       type: object
       additionalProperties: false
@@ -1908,6 +1936,36 @@ components:
       additionalProperties: false
       required: [at_ms, value]
       properties: {at_ms: {$ref: "#/components/schemas/SafeInteger"}, value: {$ref: "#/components/schemas/NumberMeasurement"}}
+    OnlineClientItem:
+      type: object
+      additionalProperties: false
+      required: [key, display_name, configured, client_id, client_ip, transports, last_seen_at_ms]
+      properties:
+        key: {type: string, minLength: 1, maxLength: 64}
+        display_name: {type: string, minLength: 1, maxLength: 256}
+        configured: {type: boolean}
+        client_id: {oneOf: [{type: string, maxLength: 128}, {type: "null"}]}
+        client_ip: {oneOf: [{type: string, maxLength: 64}, {type: "null"}]}
+        transports: {type: array, maxItems: 3, items: {$ref: "#/components/schemas/Transport"}}
+        last_seen_at_ms: {$ref: "#/components/schemas/SafeInteger"}
+    OnlineClientsResponse:
+      type: object
+      additionalProperties: false
+      required: [sampled_at_ms, window_seconds, state, unavailable_reason, observed_seconds, total, filtered_total, page, page_size, items]
+      properties:
+        sampled_at_ms: {$ref: "#/components/schemas/SafeInteger"}
+        window_seconds: {type: integer, minimum: 1, maximum: 3600}
+        state: {type: string, enum: [available, unavailable]}
+        unavailable_reason:
+          oneOf:
+            - {type: string, enum: [warmup, no_samples, observation_gap, sampling_failed, unsupported]}
+            - {type: "null"}
+        observed_seconds: {oneOf: [{$ref: "#/components/schemas/SafeInteger"}, {type: "null"}]}
+        total: {type: integer, minimum: 0, maximum: 4294967295}
+        filtered_total: {type: integer, minimum: 0, maximum: 4294967295}
+        page: {type: integer, minimum: 1, maximum: 4294967295}
+        page_size: {type: integer, minimum: 1, maximum: 50}
+        items: {type: array, maxItems: 50, items: {$ref: "#/components/schemas/OnlineClientItem"}}
     ServiceMetrics:
       type: object
       additionalProperties: false

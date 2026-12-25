@@ -390,6 +390,8 @@ mod tests {
             cache_match: Some(EcsCacheMatch {
                 kind: EcsCacheMatchKind::Exact,
                 cidr: Some("0.0.0.0/0".into()),
+                lookup_cidr: Some("0.0.0.0/0".into()),
+                members: None,
             }),
             refresh: None,
         }

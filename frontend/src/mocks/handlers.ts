@@ -10,6 +10,7 @@ import {
   logsConfigReadFixture,
   listenersConfigReadFixture,
   outboundConfigReadFixture,
+  onlineClientsFixture,
   processMetricsFixture,
   ruleSetsConfigReadFixture,
   retentionStatusFixture,
@@ -161,11 +162,32 @@ export const handlers = [
     return HttpResponse.json(memoryAnalysis);
   }),
   http.get("/api/v2/service/metrics", readOnlyV2(serviceMetricsFixture)),
+  http.get("/api/v2/service/online-clients", ({ request }) => {
+    if (!authorized(request)) return v2Error(401, "AUTH_REQUIRED", "session required");
+    const params = new URL(request.url).searchParams;
+    const q = (params.get("q") ?? "").trim().toLowerCase();
+    const page = Math.max(1, Number(params.get("page") ?? "1") || 1);
+    const pageSize = Math.max(1, Math.min(50, Number(params.get("page_size") ?? "10") || 10));
+    const filtered = q
+      ? onlineClientsFixture.items.filter((item) =>
+          item.display_name.toLowerCase().includes(q)
+          || (item.client_ip?.toLowerCase().includes(q) ?? false)
+          || (item.client_id?.toLowerCase().includes(q) ?? false))
+      : onlineClientsFixture.items;
+    const offset = (page - 1) * pageSize;
+    return HttpResponse.json({
+      ...onlineClientsFixture,
+      filtered_total: filtered.length,
+      page,
+      page_size: pageSize,
+      items: filtered.slice(offset, offset + pageSize),
+    });
+  }),
   http.get("/api/v2/service/overview", ({ request }) => {
     if (!authorized(request)) return v2Error(401, "AUTH_REQUIRED", "session required");
     const params = new URL(request.url).searchParams;
     const rawWindow = params.get("window");
-    const window = rawWindow === "1h" || rawWindow === "7d" || rawWindow === "30d" ? rawWindow : "24h";
+    const window = rawWindow === "24h" || rawWindow === "7d" || rawWindow === "30d" ? rawWindow : "1h";
     const top = Math.max(1, Math.min(50, Number(params.get("top") ?? "10") || 10));
     const clientGroup = params.get("client_group") === "ip" ? "ip" : "client";
     const domainTab = params.get("domain_tab") === "slow" ? "slow" : params.get("domain_tab") === "error" ? "error" : "all";
