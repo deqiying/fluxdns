@@ -12,7 +12,7 @@ use super::metrics::MetricsOwner;
 use crate::resource::{RuleMemoryHolder, analyze_rule_memory};
 use crate::runtime::{ActiveRuntime, RuntimeCoordinator};
 
-const COLLECTION_TIMEOUT: Duration = Duration::from_secs(2);
+const COLLECTION_TIMEOUT: Duration = Duration::from_secs(5);
 
 #[derive(Default)]
 struct CollectedState {
@@ -424,6 +424,30 @@ fn collect_modules(
                 MemoryCounterKind::Count,
             ),
         ];
+        if let Some(glibc) = stats.glibc {
+            allocator.counters.extend([
+                counter(
+                    "glibc_allocated_bytes",
+                    glibc.allocated_bytes,
+                    MemoryCounterKind::MeasuredBytes,
+                ),
+                counter(
+                    "glibc_retained_bytes",
+                    glibc.free_retained_bytes,
+                    MemoryCounterKind::MeasuredBytes,
+                ),
+                counter(
+                    "glibc_mmap_bytes",
+                    glibc.mmap_bytes,
+                    MemoryCounterKind::MeasuredBytes,
+                ),
+                counter(
+                    "glibc_arena_bytes",
+                    glibc.arena_bytes,
+                    MemoryCounterKind::MeasuredBytes,
+                ),
+            ]);
+        }
     }
     modules.push(allocator);
 

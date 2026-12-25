@@ -239,7 +239,8 @@ impl PreparedRuntime {
                     }
                 },
             ))
-            .buffer_unordered(4)
+            // 逐个拉取并编译远程规则集，避免多份原始响应字节与临时编译树同时驻留拉高启动峰值 RSS。
+            .buffer_unordered(1)
             .collect::<Vec<_>>()
             .await;
             for item in fetched {

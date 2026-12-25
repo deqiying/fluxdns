@@ -384,7 +384,7 @@ export function MemoryAnalysisCard({ processId, startedAtMs }: { processId: numb
               </div>
               <div>
                 <h4>引擎实测</h4>
-                <p>SQLite 经 sqlite3_memory_used()，Linux glibc 经 mallinfo2() 读取活跃堆与未归还空闲空间。</p>
+                <p>SQLite 经 sqlite3_memory_used()，Linux 经 jemalloc 统计与 glibc mallinfo2() 读取活跃堆与未归还空闲空间。</p>
               </div>
               <div>
                 <h4>已知载荷</h4>

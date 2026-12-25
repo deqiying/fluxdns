@@ -5,8 +5,8 @@
 
 use std::collections::HashMap;
 use std::fmt;
-use std::sync::Arc;
-use std::time::Instant;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use thiserror::Error;
 use url::Url;
@@ -41,9 +41,13 @@ pub enum ResourceFetcherBuildError {
 }
 
 /// 使用已解析 outbound profile 的有界 remote resource fetcher。
+///
+/// 代理客户端按需惰性构造，避免未用于远程规则集的 outbound 在进程内常驻多余的 TLS 证书副本与连接池。
 pub struct ReqwestResourceFetcher {
-    direct: reqwest::Client,
-    proxies: HashMap<String, reqwest::Client>,
+    direct: Mutex<Option<reqwest::Client>>,
+    proxy_profiles: HashMap<String, OutboundProfile>,
+    proxy_clients: Mutex<HashMap<String, reqwest::Client>>,
+    root_certificate: Option<reqwest::Certificate>,
     validator_scope: String,
 }
 
@@ -51,7 +55,7 @@ impl fmt::Debug for ReqwestResourceFetcher {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter
             .debug_struct("ReqwestResourceFetcher")
-            .field("proxy_profile_count", &self.proxies.len())
+            .field("proxy_profile_count", &self.proxy_profiles.len())
             .finish()
     }
 }
@@ -80,10 +84,10 @@ impl ReqwestResourceFetcher {
         max_secret_bytes: usize,
         root_certificate: Option<reqwest::Certificate>,
     ) -> Result<Self, ResourceFetcherBuildError> {
-        let direct = build_client(None, root_certificate.clone())?;
-        let mut proxies = HashMap::new();
+        crate::ensure_rustls_crypto_provider();
+        let mut proxy_profiles = HashMap::new();
         for outbound in outbounds {
-            if proxies.contains_key(outbound.id.as_str()) {
+            if proxy_profiles.contains_key(outbound.id.as_str()) {
                 return Err(ResourceFetcherBuildError::DuplicateOutbound {
                     outbound: outbound.id.as_str().to_owned(),
                 });
@@ -95,30 +99,64 @@ impl ReqwestResourceFetcher {
                         source,
                     }
                 })?;
-            let client = build_client(Some(&profile), root_certificate.clone())?;
-            proxies.insert(outbound.id.as_str().to_owned(), client);
+            // 构造阶段先校验代理 URL 合法性，保持既有启动失败契约；实际 HTTP 客户端延迟到首次拉取时创建。
+            let proxy_url = std::str::from_utf8(profile.proxy_url().expose())
+                .map_err(|_| ResourceFetcherBuildError::Proxy)?;
+            reqwest::Proxy::all(proxy_url).map_err(|_| ResourceFetcherBuildError::Proxy)?;
+            proxy_profiles.insert(outbound.id.as_str().to_owned(), profile);
         }
         let mut scope = [0_u8; 16];
         getrandom::fill(&mut scope).map_err(|_| ResourceFetcherBuildError::ValidatorScope)?;
         let validator_scope = scope.iter().map(|byte| format!("{byte:02x}")).collect();
         Ok(Self {
-            direct,
-            proxies,
+            direct: Mutex::new(None),
+            proxy_profiles,
+            proxy_clients: Mutex::new(HashMap::new()),
+            root_certificate,
             validator_scope,
         })
     }
 
     fn client_for(&self, profile: Option<&ProxyProfileId>) -> Result<reqwest::Client, PortError> {
         match profile {
-            None => Ok(self.direct.clone()),
-            Some(profile) => self
-                .proxies
-                .get(profile.0.as_ref())
-                .cloned()
-                .ok_or_else(|| {
-                    PortError::new(PortErrorClass::InvalidInput, "resource_fetch.proxy")
-                        .with_safe_context("resource proxy profile is not registered")
-                }),
+            None => {
+                let mut direct = self
+                    .direct
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                if let Some(client) = direct.as_ref() {
+                    return Ok(client.clone());
+                }
+                let client = build_client(None, self.root_certificate.clone()).map_err(|_| {
+                    PortError::new(PortErrorClass::Internal, "resource_fetch.client")
+                        .with_safe_context("direct resource HTTP client could not be built")
+                })?;
+                *direct = Some(client.clone());
+                Ok(client)
+            }
+            Some(profile_id) => {
+                let Some(outbound) = self.proxy_profiles.get(profile_id.0.as_ref()) else {
+                    return Err(PortError::new(
+                        PortErrorClass::InvalidInput,
+                        "resource_fetch.proxy",
+                    )
+                    .with_safe_context("resource proxy profile is not registered"));
+                };
+                let mut clients = self
+                    .proxy_clients
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                if let Some(client) = clients.get(profile_id.0.as_ref()) {
+                    return Ok(client.clone());
+                }
+                let client =
+                    build_client(Some(outbound), self.root_certificate.clone()).map_err(|_| {
+                        PortError::new(PortErrorClass::Internal, "resource_fetch.proxy")
+                            .with_safe_context("proxy resource HTTP client could not be built")
+                    })?;
+                clients.insert(profile_id.0.as_ref().to_owned(), client.clone());
+                Ok(client)
+            }
         }
     }
 }
@@ -148,6 +186,8 @@ fn build_client(
     let mut builder = reqwest::Client::builder()
         .no_proxy()
         .redirect(reqwest::redirect::Policy::none())
+        .pool_max_idle_per_host(1)
+        .pool_idle_timeout(Duration::from_secs(30))
         .use_rustls_tls();
     if let Some(profile) = profile {
         let proxy_url = std::str::from_utf8(profile.proxy_url().expose())

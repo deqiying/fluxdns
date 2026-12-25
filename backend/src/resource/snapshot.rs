@@ -95,6 +95,36 @@ impl<T> ResourceSnapshot<T> {
         stale_status: ResourceStaleStatus,
         compiled: T,
     ) -> Self {
+        Self::from_compiled_arc(
+            resource_id,
+            epoch,
+            revision,
+            content_hash,
+            source_fingerprint,
+            parser_version,
+            fetched_at,
+            source_kind,
+            used_fallback,
+            stale_status,
+            Arc::new(compiled),
+        )
+    }
+
+    /// 复用已有 `Arc<T>` 构造快照，避免刷新发布路径对大型规则或 Hosts 索引做整份深拷贝。
+    #[allow(clippy::too_many_arguments)]
+    pub fn from_compiled_arc(
+        resource_id: ConfigId,
+        epoch: u64,
+        revision: u64,
+        content_hash: impl Into<Arc<str>>,
+        source_fingerprint: impl Into<Arc<str>>,
+        parser_version: impl Into<Arc<str>>,
+        fetched_at: SystemTime,
+        source_kind: ResourceSourceKind,
+        used_fallback: bool,
+        stale_status: ResourceStaleStatus,
+        compiled: Arc<T>,
+    ) -> Self {
         Self {
             resource_id,
             epoch,
@@ -107,7 +137,7 @@ impl<T> ResourceSnapshot<T> {
             used_fallback,
             stale_status,
             rule_load_summary: None,
-            compiled: Arc::new(compiled),
+            compiled,
         }
     }
 

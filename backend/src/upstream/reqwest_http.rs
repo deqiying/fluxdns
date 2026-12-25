@@ -8,7 +8,7 @@ use std::collections::{HashMap, VecDeque};
 use std::net::{IpAddr, SocketAddr};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use reqwest::header::{ACCEPT, CONTENT_TYPE};
 use thiserror::Error;
@@ -73,9 +73,8 @@ impl ReqwestDohHttpTransport {
         proxy_resolver: Option<Arc<dyn OutboundAddressResolver>>,
         root_certificate: Option<reqwest::Certificate>,
     ) -> Result<Self, ReqwestDohHttpTransportBuildError> {
-        client_builder()
-            .build()
-            .map_err(|_| ReqwestDohHttpTransportBuildError::Client)?;
+        // 仅确保进程级 TLS provider 已安装，避免启动期构造并丢弃无用 reqwest::Client 重复加载根证书。
+        crate::ensure_rustls_crypto_provider();
         if let Some(profile) = proxy.as_ref() {
             let text = std::str::from_utf8(profile.proxy_url().expose())
                 .map_err(|_| ReqwestDohHttpTransportBuildError::Proxy)?;
@@ -301,7 +300,8 @@ struct ClientPoolState {
 }
 
 impl ClientPool {
-    const MAX_CLIENTS: usize = 32;
+    /// 限制独立 DoH client 池上限，避免多上游/多解析地址组合常驻过多 TLS 根证书副本与空闲连接。
+    const MAX_CLIENTS: usize = 8;
 
     fn new() -> Self {
         Self {
@@ -403,6 +403,8 @@ fn client_builder() -> reqwest::ClientBuilder {
     reqwest::Client::builder()
         .no_proxy()
         .redirect(reqwest::redirect::Policy::none())
+        .pool_max_idle_per_host(2)
+        .pool_idle_timeout(Duration::from_secs(60))
         .use_rustls_tls()
 }
 

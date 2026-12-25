@@ -47,9 +47,13 @@ export const counterLabels: Record<string, string> = {
   cached_detail_writer: "复用当日写入连接",
   allocator_allocated_bytes: "分配器活跃堆",
   allocator_retained_bytes: "未归还空闲堆",
-  allocator_mmap_bytes: "mmap 独立映射",
+  allocator_mmap_bytes: "虚拟保留区 / mmap",
   allocator_arena_bytes: "Arena 总量",
   allocator_trim_count: "已触发归还次数",
+  glibc_allocated_bytes: "glibc 活跃堆",
+  glibc_retained_bytes: "glibc 未归还空闲堆",
+  glibc_mmap_bytes: "glibc mmap 映射",
+  glibc_arena_bytes: "glibc Arena 总量",
   active_tcp_sessions: "活跃 TCP 会话",
   active_doh_sessions: "活跃 DoH 会话",
   upstream_doh_clients: "上游 DoH 客户端池",
@@ -109,6 +113,10 @@ export function memoryDiagnosticHints(data: MemoryAnalysis): string[] {
   const retained = findCounterBytes(allocator, "allocator_retained_bytes");
   if (retained !== null && retained >= 8n * 1_048_576n) {
     hints.push(`分配器未归还空闲堆 ${formatMemoryBytes(retained)}`);
+  }
+  const glibcRetained = findCounterBytes(allocator, "glibc_retained_bytes");
+  if (glibcRetained !== null && glibcRetained >= 8n * 1_048_576n) {
+    hints.push(`glibc 未归还空闲堆 ${formatMemoryBytes(glibcRetained)}`);
   }
   const rules = snapshot.modules.find((item) => item.id === "rules");
   const retainedIndexes = findCounterBytes(rules, "retained_indexes");

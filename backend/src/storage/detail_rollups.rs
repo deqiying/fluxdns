@@ -16,7 +16,7 @@ pub(super) const DETAIL_ROLLUP_VERSION: i64 = 1;
 pub(super) const FIVE_MINUTES_MS: i64 = 300_000;
 pub(super) const ONE_HOUR_MS: i64 = 3_600_000;
 
-const BACKFILL_CHUNK_SIZE: i64 = 10_000;
+const BACKFILL_CHUNK_SIZE: i64 = 2_000;
 const BACKFILL_IDLE_POLL_INTERVAL: Duration = Duration::from_secs(60);
 const BACKFILL_INITIAL_DELAY: Duration = Duration::from_secs(2);
 const BACKFILL_CHUNK_YIELD: Duration = Duration::from_millis(50);
@@ -728,6 +728,7 @@ pub(super) async fn run_backfill_until_stopped(
             if cancellation.is_cancelled() {
                 return;
             }
+            let mut processed_any_chunk = false;
             loop {
                 if cancellation.is_cancelled() {
                     return;
@@ -739,6 +740,7 @@ pub(super) async fn run_backfill_until_stopped(
                 {
                     Ok(BackfillChunkOutcome::Done) => break,
                     Ok(BackfillChunkOutcome::More) => {
+                        processed_any_chunk = true;
                         tokio::select! {
                             _ = cancellation.cancelled() => return,
                             _ = tokio::time::sleep(BACKFILL_CHUNK_YIELD) => {}
@@ -755,6 +757,10 @@ pub(super) async fn run_backfill_until_stopped(
                         break;
                     }
                 }
+            }
+            if processed_any_chunk {
+                // 单日历史分片大块回填结束后及时归还临时 SQLite/glibc 页，避免后台回填抬高常驻 RSS。
+                crate::management::allocator::trim_allocator();
             }
         }
         tokio::select! {

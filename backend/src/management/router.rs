@@ -723,6 +723,36 @@ pub(super) fn v2_error_response(
     v2_error_response_with_fields(code, Vec::new(), request_id)
 }
 
+/// 返回指定安全文案的 v2 错误响应（用于只读分析超时等需要区分写操作提示的接口）。
+pub(super) fn v2_error_response_with_message(
+    code: super::contract::ErrorCode,
+    message: &str,
+    request_id: &RequestId,
+) -> Response {
+    let status =
+        StatusCode::from_u16(code.http_status()).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
+    let retryable = matches!(
+        code,
+        ErrorCode::ServiceUnavailable | ErrorCode::RateLimited | ErrorCode::RequestTimeout
+    );
+    with_request_id(
+        (
+            status,
+            Json(ErrorEnvelope {
+                code,
+                message: message.to_owned(),
+                request_id: request_id.0.clone(),
+                retryable,
+                field_errors: Vec::new(),
+                diagnostic: None,
+                disk: None,
+            }),
+        )
+            .into_response(),
+        request_id,
+    )
+}
+
 pub(super) fn v2_error_response_with_fields(
     code: super::contract::ErrorCode,
     field_errors: Vec<super::contract::FieldError>,

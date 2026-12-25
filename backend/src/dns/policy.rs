@@ -326,7 +326,7 @@ impl PolicyDnsCore {
     ) -> Result<(), PolicyResourcePublishError> {
         let resource = snapshot.resource_id().clone();
         let candidate = snapshot.version();
-        let index = snapshot.compiled().clone();
+        let index = snapshot.compiled_arc();
         loop {
             let current = self.policy.load_full();
             let Some(current_version) = current.host_versions.get(&resource).copied() else {
@@ -343,7 +343,7 @@ impl PolicyDnsCore {
             }
             let index = current
                 .index
-                .replace_hosts_resource(&resource, index.clone())
+                .replace_hosts_resource(&resource, Arc::clone(&index))
                 .map_err(|_| PolicyResourcePublishError::UnknownResource {
                     resource: resource.as_str().to_owned(),
                 })?;
@@ -367,7 +367,7 @@ impl PolicyDnsCore {
     ) -> Result<(), PolicyResourcePublishError> {
         let resource = snapshot.resource_id().clone();
         let candidate = snapshot.version();
-        let index = snapshot.compiled().clone();
+        let index = snapshot.compiled_arc();
         loop {
             let current = self.policy.load_full();
             let Some(current_version) = current.rule_set_versions.get(&resource).copied() else {
@@ -384,7 +384,7 @@ impl PolicyDnsCore {
             }
             let index = current
                 .index
-                .replace_rule_set_resource(&resource, index.clone())
+                .replace_rule_set_resource(&resource, Arc::clone(&index))
                 .map_err(|_| PolicyResourcePublishError::UnknownResource {
                     resource: resource.as_str().to_owned(),
                 })?;

@@ -182,7 +182,7 @@ Windows 使用 Bearer 子项当时的内嵌 binary、独立 `_fluxdns/p1-bearer-
 
 [`MetricsOwner`](../../../backend/src/management/metrics.rs) 保留原每秒 RSS/CPU/线程采样；Linux 复用该轮 `/proc/self/status`，每 30 秒再读取有 64 KiB 上限的 `smaps_rollup`。两份文件非原子，同轮不等于同一时刻。RSS/峰值、匿名/文件/共享、PSS/Private Dirty/Swap 各自独立降级；当 `smaps_rollup` 不可用（例如 `NotFound` 返回 `unsupported` 或权限受限）时，`swap_bytes` 回退读取 `/proc/self/status` 中的 `VmSwap`。[`memory_os.rs`](../../../backend/src/management/memory_os.rs) 严格校验 `kB`、重复/缺失字段和溢出，不修正不一致分项；Linux 上另提供 `/proc/self/fd` 打开文件描述符计数。在 Linux glibc 目标下，`MetricsOwner` 后台采样循环每 300 秒检查一次 [`allocator::trim_allocator_if_retained_exceeds`](../../../backend/src/management/allocator.rs)，当 `mallinfo2().fordblks` 超过 4 MiB 时调用 `malloc_trim(0)` 尝试向 OS 归还空闲堆页。非 Linux 复用既有 RSS，其余分项明确 `unsupported`。历史最多一小时/121 份，超过 75 秒未刷新显示观测缺口，不补造样本。
 
-完整分析使用 `spawn_blocking`，单槽拒绝并发排队，遍历与可取消发布锁等待共用 2 秒 deadline。超时后 worker 仍持槽至真正结束，但无发布权限；只有存活的请求在 deadline 内、复核 runtime revision 后才能一次提交。失败保留最近成功结果及安全失败原因，不用部分结果替代成功；仅保留最近两份成功快照。响应在释放槽前固定，避免下一客户端的采集状态污染本次成功回执。
+完整分析使用 `spawn_blocking`，单槽拒绝并发排队，遍历与可取消发布锁等待共用 5 秒 deadline（超时返回只读快照专属提示，不混淆配置写操作文案）。超时后 worker 仍持槽至真正结束，但无发布权限；只有存活的请求在 deadline 内、复核 runtime revision 后才能一次提交。失败保留最近成功结果及安全失败原因，不用部分结果替代成功；仅保留最近两份成功快照。响应在释放槽前固定，避免下一客户端的采集状态污染本次成功回执。
 
 | 能力 | 代码实现 | 正式入口接线 | 验证证据 | 已知限制 |
 | --- | --- | --- | --- | --- |
@@ -191,7 +191,13 @@ Windows 使用 Bearer 子项当时的内嵌 binary、独立 `_fluxdns/p1-bearer-
 | 模块计数 | [`memory_sources.rs`](../../../backend/src/management/memory_sources.rs)、Moka/EventHub/Stats/Resolution/DetailShard 只读 accessor | `app::run_command` 挂接生产 owner；EventHub 经 handler 传入，避免强引用环 | owner/锁竞争/弱队列探针用例已编写 | 竞争为 busy；禁用或已关闭队列省略，不用容量上限当占用 |
 | 采集安全与契约 | `MemoryCollector`、[`contract/memory.rs`](../../../backend/src/management/contract/memory.rs) | Bearer GET/同源 POST，不走配置操作 | 单槽/取消/超时/发布锁/成功回执、HTTP 与跨端 fixture 用例已编写 | 未完成执行的 Rust 检查不能视为通过；Linux DNS 并行负载验收待做 |
 
-`rule-payload-v1` 只累计已知对象、键、字符串和正则载荷容量；不包含 BTree 内部节点/空槽、allocator 元数据、Arc 控制块或解析工作区。行以稳定 resource/selector 归属并合并持有者；retained 只表示 initial 独占可达，不按 revision 推断副本。
+`rule-payload-v1` 在 [`RuleIndex`](../../../backend/src/resource/rules.rs) 冻结为紧凑扁平域名集合时一次性计算并缓存已知载荷字节（不含 allocator 元数据、Arc 控制块或解析工作区），快照采集按真实 `Arc` identity 去重并 O(1) 读取，避免逐条遍历触发 Swap-In 超时。行以稳定 resource/selector 归属并合并持有者；retained 只表示 initial 独占可达，不按 revision 推断副本。
+
+2026-12-25 增量更新（内存占用与采集超时治理）：
+- Linux 启动入口在初始化 Tokio 运行时前调用 `prctl(PR_SET_THP_DISABLE, 1, ...)`，并配置 jemalloc `dirty_decay_ms:1000,muzzy_decay_ms:0,narenas:2,tcache_max:4096,thp:never,metadata_thp:disabled`（`gnu` 目标另启用 `background_thread:true`；全 Linux 维持 `_rjem_` 前缀确保 OpenWrt `musl` 静态链接兼容）；
+- [`allocator.rs`](../../../backend/src/management/allocator.rs) 在 Linux `gnu` 目标下同步采集 `glibc mallinfo2()`（`glibc_allocated_bytes`/`glibc_retained_bytes`/`glibc_mmap_bytes`/`glibc_arena_bytes`）并在归还时联动 `arena.4096.purge`、`arena.4096.decay` 与 `malloc_trim(0)`；`free_retained_bytes` 剔除 jemalloc `active` 与 `metadata`，避免周期回收误触发；
+- [`RuleIndex`](../../../backend/src/resource/rules.rs) 将 `exact`/`suffix`/`keywords` 冻结为连续字节缓冲加偏移数组（零分配后缀切片匹配），[`policy/plan.rs`](../../../backend/src/policy/plan.rs)、[`dns/policy.rs`](../../../backend/src/dns/policy.rs) 与 [`orchestrator.rs`](../../../backend/src/resource/orchestrator.rs) 全程复用 `Arc` 消除刷新深拷贝，启动期远程规则集改为串行编译以削平峰值；
+- [`reqwest_http.rs`](../../../backend/src/upstream/reqwest_http.rs) 移除启动期无用校验 client 并将 DoH 客户端池收紧为 8、空闲连接上限 2/host；[`fetcher.rs`](../../../backend/src/resource/fetcher.rs) 改为按需惰性构造资源 HTTP 客户端；[`metrics.rs`](../../../backend/src/management/metrics.rs) 在线身份表改为按需扩容。
 
 2026-12-06 增量更新：内存快照扩展为 7 个模块（新增 `connections`）并新增 `MemoryCounterKind::MeasuredBytes` 区分引擎实测字节与计费/预算字节：
 

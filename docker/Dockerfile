@@ -22,8 +22,11 @@ LABEL org.opencontainers.image.title="FluxDNS" \
 # 二进制由工作流编译后暂存到构建上下文的 deploy/ 目录；该目录不进版本库。
 COPY deploy/fluxdns /usr/local/bin/fluxdns
 
-# 配置 Linux jemalloc 回收策略（与二进制内置默认 _rjem_malloc_conf 一致），限制 arena 数并加速空闲页归还内核。
-ENV _RJEM_MALLOC_CONF="dirty_decay_ms:2000,muzzy_decay_ms:2000,narenas:2,tcache_max:4096"
+# 同时约束 Linux jemalloc（Rust 堆）与 glibc ptmalloc2（libsqlite3 等 C 堆）的 arena 数量和归还策略，
+# 并禁用 jemalloc 透明大页，避免宿主机 THP=always 与多线程 glibc arena 滞留导致常驻 RSS 翻倍。
+ENV MALLOC_ARENA_MAX=2 \
+    MALLOC_TRIM_THRESHOLD_=131072 \
+    _RJEM_MALLOC_CONF="background_thread:true,dirty_decay_ms:1000,muzzy_decay_ms:0,narenas:2,tcache_max:4096,thp:never,metadata_thp:disabled"
 
 # 工作目录固定为 /etc/fluxdns：它与配置里的 work.path 一致，源配置即
 # <work.path>/config.yaml，因此启动不会生成第二份配置快照。

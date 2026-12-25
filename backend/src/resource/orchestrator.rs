@@ -375,7 +375,7 @@ impl ResourceRefreshWorker {
         };
         let cleanup = permit.clone();
         let snapshot = loaded.snapshot();
-        let candidate = ResourceSnapshot::new(
+        let candidate = ResourceSnapshot::from_compiled_arc(
             snapshot.resource_id().clone(),
             permit.epoch(),
             snapshot.revision(),
@@ -386,7 +386,7 @@ impl ResourceRefreshWorker {
             snapshot.source_kind(),
             snapshot.used_fallback(),
             snapshot.stale_status(),
-            snapshot.compiled().clone(),
+            snapshot.compiled_arc(),
         )
         .with_rule_load_summary(snapshot.rule_load_summary());
         let published = loaded.with_snapshot(candidate.clone());

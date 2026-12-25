@@ -366,26 +366,26 @@ impl PolicyIndex {
     pub(crate) fn replace_hosts_resource(
         &self,
         resource: &ConfigId,
-        index: HostsIndex,
+        index: Arc<HostsIndex>,
     ) -> Result<Self, PolicyError> {
         if !self.hosts.contains_key(resource) {
             return Err(PolicyError::HostsResourceNotFound(resource.clone()));
         }
         let mut next = self.clone();
-        next.hosts.insert(resource.clone(), Arc::new(index));
+        next.hosts.insert(resource.clone(), index);
         Ok(next)
     }
 
     pub(crate) fn replace_rule_set_resource(
         &self,
         resource: &ConfigId,
-        index: RuleIndex,
+        index: Arc<RuleIndex>,
     ) -> Result<Self, PolicyError> {
         if !self.rule_sets.contains_key(resource) {
             return Err(PolicyError::RuleSetNotFound(resource.clone()));
         }
         let mut next = self.clone();
-        next.rule_sets.insert(resource.clone(), Arc::new(index));
+        next.rule_sets.insert(resource.clone(), index);
         Ok(next)
     }
 
@@ -700,22 +700,24 @@ fn compile_resources_with_supplied(
             ResolvedHostsResource::Const { id, .. } | ResolvedHostsResource::File { id, .. } => id,
         };
         let index = if let Some(index) = supplied_hosts.get(id) {
-            index.as_ref().clone()
+            Arc::clone(index)
         } else {
-            load_hosts(resource, HostsLimits::default())
-                .map(|loaded| loaded.index().clone())
-                .map_err(|source| match source {
-                    ResourceLoadError::Parse { source, .. } => PolicyBuildError::HostsParse {
-                        resource: id.clone(),
-                        source,
-                    },
-                    source => PolicyBuildError::HostsLoad {
-                        resource: id.clone(),
-                        source,
-                    },
-                })?
+            Arc::new(
+                load_hosts(resource, HostsLimits::default())
+                    .map(|loaded| loaded.index().clone())
+                    .map_err(|source| match source {
+                        ResourceLoadError::Parse { source, .. } => PolicyBuildError::HostsParse {
+                            resource: id.clone(),
+                            source,
+                        },
+                        source => PolicyBuildError::HostsLoad {
+                            resource: id.clone(),
+                            source,
+                        },
+                    })?,
+            )
         };
-        if host_indexes.insert(id.clone(), Arc::new(index)).is_some() {
+        if host_indexes.insert(id.clone(), index).is_some() {
             return Err(PolicyBuildError::DuplicateHostsResource(id.clone()));
         }
     }

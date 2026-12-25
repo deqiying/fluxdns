@@ -434,17 +434,23 @@ async fn post_memory_snapshot(
     let Some(queries) = &services.queries else {
         return v2_error_response(ErrorCode::ServiceUnavailable, &request_id);
     };
-    v2_result(
-        queries
-            .memory
-            .collect(
-                Arc::clone(&queries.coordinator),
-                Arc::clone(&queries.metrics),
-                services.events.clone(),
-            )
-            .await,
-        &request_id,
-    )
+    match queries
+        .memory
+        .collect(
+            Arc::clone(&queries.coordinator),
+            Arc::clone(&queries.metrics),
+            services.events.clone(),
+        )
+        .await
+    {
+        Ok(body) => Json(body).into_response(),
+        Err(ErrorCode::RequestTimeout) => super::router::v2_error_response_with_message(
+            ErrorCode::RequestTimeout,
+            "内存分析快照采集超时，请稍后重试。",
+            &request_id,
+        ),
+        Err(code) => v2_error_response(code, &request_id),
+    }
 }
 
 async fn get_config_state(

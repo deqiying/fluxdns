@@ -133,7 +133,8 @@ impl Default for RequestState {
     fn default() -> Self {
         Self {
             buckets: Box::new([RequestBucket::default(); REQUEST_BUCKET_COUNT]),
-            online: HashMap::with_capacity(MAX_ONLINE_IDENTITIES),
+            // 按需增长，避免在线客户端较少时启动即预分配 4096 个哈希槽。
+            online: HashMap::new(),
             online_gap_until: None,
         }
     }

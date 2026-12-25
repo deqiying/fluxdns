@@ -1273,8 +1273,8 @@ async fn open_shard_pool(
     let ro_options = SqliteConnectOptions::new()
         .filename(path)
         .read_only(true)
-        // 只读聚合连接仅在查询期临时持有，读完即释放；适当放大到 4 MiB 以减少大表回表换页。
-        .pragma("cache_size", "-4096")
+        // 只读详情分片统一将单连接 page cache 上限收紧到 1 MiB，避免多连接/多 glibc arena 滞留。
+        .pragma("cache_size", "-1024")
         .busy_timeout(SQLITE_BUSY_TIMEOUT.min(deadline.remaining(Instant::now())));
     let first = deadline_future(
         deadline,
@@ -1294,7 +1294,7 @@ async fn open_shard_pool(
                 .filename(path)
                 .create_if_missing(false)
                 .pragma("query_only", "ON")
-                .pragma("cache_size", "-4096")
+                .pragma("cache_size", "-1024")
                 .busy_timeout(SQLITE_BUSY_TIMEOUT.min(deadline.remaining(Instant::now())));
             deadline_future(
                 deadline,

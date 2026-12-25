@@ -1,6 +1,7 @@
 //! 仅在管理面显式请求时分析不可变规则载荷，不读取文件、不进入 DNS 热路径。
 
 use std::collections::HashMap;
+#[cfg(test)]
 use std::mem::size_of;
 use std::sync::Arc;
 use std::time::Instant;
@@ -59,12 +60,24 @@ pub(crate) enum RuleMemoryError {
 pub(crate) struct MemoryBudget {
     deadline: Instant,
     remaining: u64,
+    checks: u64,
 }
 
 impl MemoryBudget {
-    fn check(&self) -> Result<(), RuleMemoryError> {
+    /// 立即核对截止时间（用于入口、节点切换与收尾检查）。
+    fn check_now(&self) -> Result<(), RuleMemoryError> {
         if Instant::now() >= self.deadline {
             return Err(RuleMemoryError::DeadlineExceeded);
+        }
+        Ok(())
+    }
+
+    /// 摊销热点循环中的时钟读取开销：每 256 步核对一次 `Instant::now()`。
+    fn check(&mut self) -> Result<(), RuleMemoryError> {
+        let count = self.checks;
+        self.checks = self.checks.wrapping_add(1);
+        if count.is_multiple_of(256) {
+            self.check_now()?;
         }
         Ok(())
     }
@@ -78,8 +91,9 @@ impl MemoryBudget {
         Ok(())
     }
 
+    #[cfg(test)]
     pub(crate) fn add_array<T>(
-        &self,
+        &mut self,
         total: &mut u64,
         count: usize,
     ) -> Result<(), RuleMemoryError> {
@@ -110,13 +124,16 @@ fn analyze_with_budget(
     let mut budget = MemoryBudget {
         deadline,
         remaining: visits,
+        checks: 0,
     };
+    budget.check_now()?;
     let mut identities: HashMap<*const RuleIndex, usize> = HashMap::new();
     let mut rows: Vec<RuleMemoryRow> = Vec::new();
     // roots 一直存活，地址只用作本次去重键，不排序、不序列化，也不暴露给调用方。
     for root in &roots {
         let mut pending: Vec<(&RuleIndex, Option<String>)> = vec![(root.index.as_ref(), None)];
         while let Some((index, selector)) = pending.pop() {
+            budget.check_now()?;
             budget.step()?;
             let identity = index as *const RuleIndex;
             let row_index = if let Some(&position) = identities.get(&identity) {
@@ -159,7 +176,7 @@ fn analyze_with_budget(
         rows,
     };
     for row in &mut report.rows {
-        budget.check()?;
+        budget.check_now()?;
         row.holders.sort();
         row.retained = row.holders == [RuleMemoryHolder::Initial];
         report.estimated_bytes = report
@@ -174,7 +191,7 @@ fn analyze_with_budget(
         }
     }
     report.rows.sort();
-    budget.check()?;
+    budget.check_now()?;
     Ok(report)
 }
 
@@ -308,9 +325,10 @@ mod tests {
                 .unwrap_err(),
             RuleMemoryError::BudgetExceeded
         );
-        let budget = MemoryBudget {
+        let mut budget = MemoryBudget {
             deadline: deadline(),
             remaining: 1,
+            checks: 0,
         };
         let mut total = u64::MAX;
         assert_eq!(

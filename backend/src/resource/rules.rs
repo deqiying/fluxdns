@@ -214,15 +214,111 @@ pub enum RuleMatch {
     Regex { ordinal: usize },
 }
 
+/// 冻结后的紧凑有序字符串集合：将去重排序后的域名/关键字连续存放于单一字节缓冲，
+/// 并以结束偏移数组支持 `O(log N)` 二分查找与零拷贝遍历，避免逐条 `String` 堆分配与 BTree 空槽。
+#[derive(Clone, Default, Eq, PartialEq)]
+struct CompactDomainSet {
+    bytes: Box<[u8]>,
+    ends: Box<[u32]>,
+}
+
+impl CompactDomainSet {
+    fn from_domains(domains: BTreeSet<CanonicalDomain>) -> Result<Self, RuleParseError> {
+        Self::from_sorted_strs(domains.iter().map(CanonicalDomain::as_str), domains.len())
+    }
+
+    fn from_strings(strings: BTreeSet<String>) -> Result<Self, RuleParseError> {
+        Self::from_sorted_strs(strings.iter().map(String::as_str), strings.len())
+    }
+
+    fn from_sorted_strs<'a>(
+        items: impl Iterator<Item = &'a str> + Clone,
+        len: usize,
+    ) -> Result<Self, RuleParseError> {
+        if len == 0 {
+            return Ok(Self::default());
+        }
+        let total_bytes: usize = items.clone().map(str::len).sum();
+        if total_bytes > u32::MAX as usize {
+            return Err(RuleParseError::InputTooLarge);
+        }
+        let mut bytes = Vec::with_capacity(total_bytes);
+        let mut ends = Vec::with_capacity(len);
+        for item in items {
+            bytes.extend_from_slice(item.as_bytes());
+            ends.push(bytes.len() as u32);
+        }
+        Ok(Self {
+            bytes: bytes.into_boxed_slice(),
+            ends: ends.into_boxed_slice(),
+        })
+    }
+
+    fn len(&self) -> usize {
+        self.ends.len()
+    }
+
+    fn slice_bytes(&self, index: usize) -> &[u8] {
+        let start = if index == 0 {
+            0
+        } else {
+            self.ends[index - 1] as usize
+        };
+        let end = self.ends[index] as usize;
+        &self.bytes[start..end]
+    }
+
+    fn contains(&self, needle: &str) -> bool {
+        let target = needle.as_bytes();
+        let mut low = 0;
+        let mut high = self.ends.len();
+        while low < high {
+            let mid = low + (high - low) / 2;
+            match self.slice_bytes(mid).cmp(target) {
+                std::cmp::Ordering::Less => low = mid + 1,
+                std::cmp::Ordering::Greater => high = mid,
+                std::cmp::Ordering::Equal => return true,
+            }
+        }
+        false
+    }
+
+    fn iter(&self) -> impl Iterator<Item = &str> {
+        (0..self.ends.len()).map(|index| {
+            std::str::from_utf8(self.slice_bytes(index))
+                .expect("compact domain set only stores valid UTF-8")
+        })
+    }
+
+    fn heap_bytes(&self) -> u64 {
+        (self.bytes.len() as u64).saturating_add(
+            (self.ends.len() as u64).saturating_mul(std::mem::size_of::<u32>() as u64),
+        )
+    }
+}
+
 #[derive(Clone, Eq, PartialEq)]
 pub struct RuleIndex {
-    exact: BTreeSet<CanonicalDomain>,
-    suffix: BTreeSet<CanonicalDomain>,
-    keywords: BTreeSet<String>,
+    exact: CompactDomainSet,
+    suffix: CompactDomainSet,
+    keywords: CompactDomainSet,
     regex: Vec<CompiledRegex>,
     selectors: BTreeMap<String, Arc<RuleIndex>>,
     /// 是否为 dat selector map；按需加载时 map 可能为空，不能用 map 是否为空推断格式。
     selector_map: bool,
+    rule_count: usize,
+    skipped_unsupported_count: usize,
+    /// 编译完成时一次性缓存的载荷估算字节数，保证管理面快照采集为 O(1) 且不触碰换出页。
+    cached_payload_bytes: u64,
+}
+
+/// 规则解析期间使用的临时构建器；完成解析后冻结为紧凑只读的 [`RuleIndex`]。
+#[derive(Default)]
+struct RuleIndexBuilder {
+    exact: BTreeSet<CanonicalDomain>,
+    suffix: BTreeSet<CanonicalDomain>,
+    keywords: BTreeSet<String>,
+    regex: Vec<CompiledRegex>,
     rule_count: usize,
     skipped_unsupported_count: usize,
 }
@@ -242,35 +338,40 @@ impl fmt::Debug for RuleIndex {
 }
 
 impl RuleIndex {
-    /// rule-payload-v1 只计可证明的载荷；子索引由调用方按 Arc identity 单独计数。
-    /// 不估计 BTree 节点布局、空槽、Arc 控制块或 allocator 元数据，也不代表 RSS。
+    /// rule-payload-v1 返回编译期已冻结缓存的载荷估算；子索引由调用方按 Arc identity 单独计数。
+    /// O(1) 读取避免快照采集逐条扫描几十万条规则引发 Swap-In 超时。
     pub(crate) fn memory_payload(
         &self,
         budget: &mut super::rule_memory::MemoryBudget,
     ) -> Result<u64, super::rule_memory::RuleMemoryError> {
-        let mut bytes = 0;
-        budget.add_array::<Self>(&mut bytes, 1)?;
-        for domain in self.exact.iter().chain(&self.suffix) {
-            budget.step()?;
-            budget.add_array::<CanonicalDomain>(&mut bytes, 1)?;
-            budget.add_array::<u8>(&mut bytes, domain.string_capacity())?;
+        budget.step()?;
+        Ok(self.cached_payload_bytes)
+    }
+
+    fn compute_payload_bytes(
+        exact: &CompactDomainSet,
+        suffix: &CompactDomainSet,
+        keywords: &CompactDomainSet,
+        regex: &[CompiledRegex],
+        selectors: &BTreeMap<String, Arc<RuleIndex>>,
+    ) -> u64 {
+        let mut bytes = std::mem::size_of::<Self>() as u64;
+        bytes = bytes
+            .saturating_add(exact.heap_bytes())
+            .saturating_add(suffix.heap_bytes())
+            .saturating_add(keywords.heap_bytes())
+            .saturating_add(
+                (regex.len() as u64).saturating_mul(std::mem::size_of::<CompiledRegex>() as u64),
+            );
+        for item in regex {
+            bytes = bytes.saturating_add(regex_branches_heap_bytes(&item.branches));
         }
-        for keyword in &self.keywords {
-            budget.step()?;
-            budget.add_array::<String>(&mut bytes, 1)?;
-            budget.add_array::<u8>(&mut bytes, keyword.capacity())?;
+        for selector in selectors.keys() {
+            bytes = bytes
+                .saturating_add(std::mem::size_of::<(String, Arc<RuleIndex>)>() as u64)
+                .saturating_add(selector.capacity() as u64);
         }
-        budget.add_array::<CompiledRegex>(&mut bytes, self.regex.capacity())?;
-        for regex in &self.regex {
-            budget.step()?;
-            regex_branches_memory_payload(&regex.branches, &mut bytes, budget)?;
-        }
-        for selector in self.selectors.keys() {
-            budget.step()?;
-            budget.add_array::<(String, Arc<RuleIndex>)>(&mut bytes, 1)?;
-            budget.add_array::<u8>(&mut bytes, selector.capacity())?;
-        }
-        Ok(bytes)
+        bytes
     }
 
     pub(crate) fn memory_children(&self) -> impl Iterator<Item = (&String, &Arc<RuleIndex>)> {
@@ -400,15 +501,22 @@ impl RuleIndex {
                 "unsupported DAT regex entries were skipped"
             );
         }
+        let exact = CompactDomainSet::default();
+        let suffix = CompactDomainSet::default();
+        let keywords = CompactDomainSet::default();
+        let regex = Vec::new();
+        let cached_payload_bytes =
+            Self::compute_payload_bytes(&exact, &suffix, &keywords, &regex, &selectors);
         Ok(Self {
-            exact: BTreeSet::new(),
-            suffix: BTreeSet::new(),
-            keywords: BTreeSet::new(),
-            regex: Vec::new(),
+            exact,
+            suffix,
+            keywords,
+            regex,
             selectors,
             selector_map: true,
             rule_count,
             skipped_unsupported_count,
+            cached_payload_bytes,
         })
     }
 
@@ -420,11 +528,11 @@ impl RuleIndex {
         if input.len() > limits.max_input_bytes {
             return Err(RuleParseError::InputTooLarge);
         }
-        let mut index = Self::empty();
+        let mut builder = RuleIndexBuilder::default();
         let mut limit_error = None;
         let mut deserializer = serde_json::Deserializer::from_str(input);
         let result = JsonRuleDocumentSeed {
-            index: &mut index,
+            index: &mut builder,
             limits,
             limit_error: &mut limit_error,
         }
@@ -435,15 +543,15 @@ impl RuleIndex {
         if result.is_err() || deserializer.end().is_err() {
             return Err(RuleParseError::InvalidJson);
         }
-        if index.skipped_unsupported_count > 0 {
+        if builder.skipped_unsupported_count > 0 {
             tracing::warn!(
                 event = "rule_set_unsupported_entries_skipped",
                 format = "json",
-                skipped_count = index.skipped_unsupported_count,
+                skipped_count = builder.skipped_unsupported_count,
                 "unsupported JSON rule entries were skipped"
             );
         }
-        Ok(index)
+        builder.finish()
     }
 
     pub fn parse_clash(input: &str) -> Result<Self, RuleParseError> {
@@ -457,7 +565,7 @@ impl RuleIndex {
         if input.len() > limits.max_input_bytes {
             return Err(RuleParseError::InputTooLarge);
         }
-        let mut index = Self::empty();
+        let mut builder = RuleIndexBuilder::default();
         for (line_index, raw_line) in input.lines().enumerate() {
             let line = line_index + 1;
             if raw_line.len() > limits.max_rule_bytes {
@@ -475,13 +583,13 @@ impl RuleIndex {
                 return Err(RuleParseError::InvalidFieldCount { line });
             }
             match fields[0].to_ascii_uppercase().as_str() {
-                "DOMAIN" => index.add_domain(RuleKind::Exact, fields[1], line, limits)?,
-                "DOMAIN-SUFFIX" => index.add_domain(RuleKind::Suffix, fields[1], line, limits)?,
-                "DOMAIN-REGEX" => index.add_regex(fields[1], line, limits)?,
+                "DOMAIN" => builder.add_domain(RuleKind::Exact, fields[1], line, limits)?,
+                "DOMAIN-SUFFIX" => builder.add_domain(RuleKind::Suffix, fields[1], line, limits)?,
+                "DOMAIN-REGEX" => builder.add_regex(fields[1], line, limits)?,
                 _ => return Err(RuleParseError::UnknownRuleType { line }),
             }
         }
-        Ok(index)
+        builder.finish()
     }
 
     pub fn is_empty(&self) -> bool {
@@ -534,20 +642,26 @@ impl RuleIndex {
     }
 
     pub fn matches(&self, name: &CanonicalDomain) -> Option<RuleMatch> {
-        if self.exact.contains(name) {
+        let domain = name.as_str();
+        if self.exact.contains(domain) {
             return Some(RuleMatch::Exact);
         }
 
-        let labels = name.as_str().split('.').collect::<Vec<_>>();
-        for start in 0..labels.len() {
-            let suffix = labels[start..].join(".");
-            let Ok(candidate) = CanonicalDomain::parse(&suffix) else {
-                continue;
+        // 零分配逐级切片后缀匹配：直接按 `.` 边界定位规范化域名的各后缀并二分查找。
+        let mut label_count = domain.bytes().filter(|&byte| byte == b'.').count() + 1;
+        let mut start = 0;
+        loop {
+            let candidate = &domain[start..];
+            if !candidate.is_empty() && self.suffix.contains(candidate) {
+                return Some(RuleMatch::Suffix { label_count });
+            }
+            let Some(rel_dot) = candidate.find('.') else {
+                break;
             };
-            if self.suffix.contains(&candidate) {
-                return Some(RuleMatch::Suffix {
-                    label_count: labels.len() - start,
-                });
+            start += rel_dot + 1;
+            label_count = label_count.saturating_sub(1);
+            if start >= domain.len() {
+                break;
             }
         }
 
@@ -555,29 +669,42 @@ impl RuleIndex {
             .keywords
             .iter()
             .enumerate()
-            .find(|(_, keyword)| name.as_str().contains(keyword.as_str()))
+            .find(|(_, keyword)| domain.contains(keyword))
         {
             return Some(RuleMatch::Keyword { ordinal });
         }
 
         self.regex.iter().enumerate().find_map(|(ordinal, regex)| {
             regex
-                .is_match(name.as_str())
+                .is_match(domain)
                 .then_some(RuleMatch::Regex { ordinal })
         })
     }
+}
 
-    fn empty() -> Self {
-        Self {
-            exact: BTreeSet::new(),
-            suffix: BTreeSet::new(),
-            keywords: BTreeSet::new(),
-            regex: Vec::new(),
-            selectors: BTreeMap::new(),
-            selector_map: false,
-            rule_count: 0,
-            skipped_unsupported_count: 0,
+impl RuleIndexBuilder {
+    fn finish(mut self) -> Result<RuleIndex, RuleParseError> {
+        for regex in &mut self.regex {
+            regex.shrink_to_fit();
         }
+        self.regex.shrink_to_fit();
+        let exact = CompactDomainSet::from_domains(self.exact)?;
+        let suffix = CompactDomainSet::from_domains(self.suffix)?;
+        let keywords = CompactDomainSet::from_strings(self.keywords)?;
+        let selectors = BTreeMap::new();
+        let cached_payload_bytes =
+            RuleIndex::compute_payload_bytes(&exact, &suffix, &keywords, &self.regex, &selectors);
+        Ok(RuleIndex {
+            exact,
+            suffix,
+            keywords,
+            regex: self.regex,
+            selectors,
+            selector_map: false,
+            rule_count: self.rule_count,
+            skipped_unsupported_count: self.skipped_unsupported_count,
+            cached_payload_bytes,
+        })
     }
 
     fn add_domain(
@@ -690,7 +817,7 @@ impl JsonFieldKind {
 
 /// 流式宽松 JSON 规则集反序列化器：仅校验合法 JSON 语法，直接加载支持的域名规则并计数忽略项。
 struct JsonRuleDocumentSeed<'a> {
-    index: &'a mut RuleIndex,
+    index: &'a mut RuleIndexBuilder,
     limits: RuleLimits,
     limit_error: &'a mut Option<RuleParseError>,
 }
@@ -790,7 +917,7 @@ impl<'de> Visitor<'de> for JsonRuleDocumentSeed<'_> {
 }
 
 struct SingBoxRulesFieldSeed<'a> {
-    index: &'a mut RuleIndex,
+    index: &'a mut RuleIndexBuilder,
     limits: RuleLimits,
     limit_error: &'a mut Option<RuleParseError>,
 }
@@ -876,7 +1003,7 @@ impl<'de> Visitor<'de> for SingBoxRulesFieldSeed<'_> {
 }
 
 struct SingBoxRuleItemSeed<'a> {
-    index: &'a mut RuleIndex,
+    index: &'a mut RuleIndexBuilder,
     limits: RuleLimits,
     limit_error: &'a mut Option<RuleParseError>,
 }
@@ -968,7 +1095,7 @@ impl<'de> Visitor<'de> for SingBoxRuleItemSeed<'_> {
 }
 
 struct RuleValuesSeed<'a> {
-    index: &'a mut RuleIndex,
+    index: &'a mut RuleIndexBuilder,
     field: JsonFieldKind,
     limits: RuleLimits,
     limit_error: &'a mut Option<RuleParseError>,
@@ -1061,7 +1188,7 @@ impl<'de> Visitor<'de> for RuleValuesSeed<'_> {
 }
 
 struct SingleRuleValueSeed<'a> {
-    index: &'a mut RuleIndex,
+    index: &'a mut RuleIndexBuilder,
     field: JsonFieldKind,
     limits: RuleLimits,
     limit_error: &'a mut Option<RuleParseError>,
@@ -1227,6 +1354,10 @@ impl CompiledRegex {
             anchored_end,
             branches,
         })
+    }
+
+    fn shrink_to_fit(&mut self) {
+        shrink_regex_branches(&mut self.branches);
     }
 
     fn is_match(&self, text: &str) -> bool {
@@ -1596,29 +1727,43 @@ fn collect_seq_ends(
     }
 }
 
-fn regex_branches_memory_payload(
-    branches: &[Vec<RegexToken>],
-    bytes: &mut u64,
-    budget: &mut super::rule_memory::MemoryBudget,
-) -> Result<(), super::rule_memory::RuleMemoryError> {
-    budget.add_array::<Vec<RegexToken>>(bytes, branches.len())?;
+fn shrink_regex_branches(branches: &mut Vec<Vec<RegexToken>>) {
+    for branch in branches.iter_mut() {
+        for token in branch.iter_mut() {
+            match &mut token.atom {
+                RegexAtom::Class { ranges, .. } => ranges.shrink_to_fit(),
+                RegexAtom::Group(nested) => shrink_regex_branches(nested),
+                RegexAtom::Literal(_) | RegexAtom::Any => {}
+            }
+        }
+        branch.shrink_to_fit();
+    }
+    branches.shrink_to_fit();
+}
+
+fn regex_branches_heap_bytes(branches: &[Vec<RegexToken>]) -> u64 {
+    let mut bytes =
+        (branches.len() as u64).saturating_mul(std::mem::size_of::<Vec<RegexToken>>() as u64);
     for branch in branches {
-        budget.step()?;
-        budget.add_array::<RegexToken>(bytes, branch.capacity())?;
+        bytes = bytes.saturating_add(
+            (branch.capacity() as u64).saturating_mul(std::mem::size_of::<RegexToken>() as u64),
+        );
         for token in branch {
-            budget.step()?;
             match &token.atom {
                 RegexAtom::Class { ranges, .. } => {
-                    budget.add_array::<(char, char)>(bytes, ranges.capacity())?;
+                    bytes = bytes.saturating_add(
+                        (ranges.capacity() as u64)
+                            .saturating_mul(std::mem::size_of::<(char, char)>() as u64),
+                    );
                 }
                 RegexAtom::Group(nested) => {
-                    regex_branches_memory_payload(nested, bytes, budget)?;
+                    bytes = bytes.saturating_add(regex_branches_heap_bytes(nested));
                 }
                 RegexAtom::Literal(_) | RegexAtom::Any => {}
             }
         }
     }
-    Ok(())
+    bytes
 }
 
 fn atom_matches(atom: &RegexAtom, character: char) -> bool {
@@ -1765,7 +1910,7 @@ fn read_dat_site_selector(payload: &[u8]) -> Result<String, RuleParseError> {
 /// 不额外缓存中间 domain 列表。
 fn compile_dat_site(payload: &[u8], limits: RuleLimits) -> Result<RuleIndex, RuleParseError> {
     let mut reader = DatReader::new(payload);
-    let mut index = RuleIndex::empty();
+    let mut builder = RuleIndexBuilder::default();
     while let Some((field, wire)) = reader.read_key()? {
         if (field, wire) != (2, WIRE_LEN_DELIM) {
             reader.skip_field(wire)?;
@@ -1773,20 +1918,20 @@ fn compile_dat_site(payload: &[u8], limits: RuleLimits) -> Result<RuleIndex, Rul
         }
         let domain = parse_dat_domain(reader.read_length_delimited()?)?;
         match domain.kind {
-            0 => index.add_keyword(domain.value, limits)?,
-            1 => match index.add_regex(domain.value, 0, limits) {
+            0 => builder.add_keyword(domain.value, limits)?,
+            1 => match builder.add_regex(domain.value, 0, limits) {
                 Ok(()) => {}
                 Err(RuleParseError::UnsupportedRegex { .. }) => {
-                    index.skipped_unsupported_count += 1;
+                    builder.skipped_unsupported_count += 1;
                 }
                 Err(error) => return Err(error),
             },
-            2 => index.add_domain(RuleKind::Suffix, domain.value, 0, limits)?,
-            3 => index.add_domain(RuleKind::Exact, domain.value, 0, limits)?,
+            2 => builder.add_domain(RuleKind::Suffix, domain.value, 0, limits)?,
+            3 => builder.add_domain(RuleKind::Exact, domain.value, 0, limits)?,
             _ => return Err(RuleParseError::UnsupportedDatDomainType),
         }
     }
-    Ok(index)
+    builder.finish()
 }
 
 fn parse_dat_domain(payload: &[u8]) -> Result<DatDomain<'_>, RuleParseError> {
