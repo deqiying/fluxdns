@@ -116,6 +116,18 @@ impl RequestTrace {
         Self(Some(sender), Some(received_at), false)
     }
 
+    /// 返回 transport 收到完整请求的时间点（不含连接空闲与 TLS 握手时间）。
+    pub fn received_at(&self) -> Option<Instant> {
+        self.1
+    }
+
+    /// 返回响应写出完成时冻结的端到端耗时（微秒）；仅在已成功写出后有值。
+    pub fn response_duration_us(&self) -> Option<u64> {
+        self.0
+            .as_ref()
+            .and_then(|sender| sender.borrow().execution.response_duration_us)
+    }
+
     /// 只在原始 query 边界开启，不用配置或客户端地址补算原始输入。
     pub(crate) fn observe_request(&self, query: &super::CanonicalQuery) {
         if let Some(sender) = &self.0 {

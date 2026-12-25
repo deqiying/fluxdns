@@ -2841,7 +2841,8 @@ async fn run_tcp_connection(
             &inbound.request().context.client,
             inbound.request().context.transport.class,
         );
-        let received_at = inbound.request().context.meta.received_at;
+        let completion = inbound.request().context.meta.completion.clone();
+        let request_received_at = completion.received_at().unwrap_or_else(Instant::now);
         let response_handle = inbound.response().clone();
         let deadline = inbound.request().context.meta.deadline;
         let request_cancellation = inbound.request().context.meta.cancellation.clone();
@@ -2864,8 +2865,10 @@ async fn run_tcp_connection(
         };
         drop(guard);
         if matches!(result, Ok(crate::dns::DispatchOutcome::Responded)) {
-            let elapsed_us = received_at.elapsed().as_micros().min(u128::from(u64::MAX)) as u64;
-            metrics.record_client_response(elapsed_us);
+            metrics.record_client_response(client_response_duration_us(
+                &completion,
+                request_received_at,
+            ));
         }
 
         if let Err(error) = result {
@@ -2971,7 +2974,8 @@ async fn run_doh_connection(
                     &inbound.request().context.client,
                     inbound.request().context.transport.class,
                 );
-                let received_at = inbound.request().context.meta.received_at;
+                let completion = inbound.request().context.meta.completion.clone();
+                let request_received_at = completion.received_at().unwrap_or_else(Instant::now);
                 let response_handle = inbound.response().clone();
                 let deadline = inbound.request().context.meta.deadline;
                 let request_cancellation = inbound.request().context.meta.cancellation.clone();
@@ -2994,9 +2998,10 @@ async fn run_doh_connection(
                 };
                 drop(guard);
                 if matches!(result, Ok(crate::dns::DispatchOutcome::Responded)) {
-                    let elapsed_us =
-                        received_at.elapsed().as_micros().min(u128::from(u64::MAX)) as u64;
-                    metrics.record_client_response(elapsed_us);
+                    metrics.record_client_response(client_response_duration_us(
+                        &completion,
+                        request_received_at,
+                    ));
                 }
 
                 if let Err(error) = result {
@@ -3078,7 +3083,8 @@ where
             &inbound.request().context.client,
             inbound.request().context.transport.class,
         );
-        let received_at = inbound.request().context.meta.received_at;
+        let completion = inbound.request().context.meta.completion.clone();
+        let request_received_at = completion.received_at().unwrap_or_else(Instant::now);
         let response_handle = inbound.response().clone();
         let deadline = inbound.request().context.meta.deadline;
         let request_cancellation = inbound.request().context.meta.cancellation.clone();
@@ -3098,14 +3104,30 @@ where
         };
         drop(guard);
         if matches!(result, Ok(crate::dns::DispatchOutcome::Responded)) {
-            let elapsed_us = received_at.elapsed().as_micros().min(u128::from(u64::MAX)) as u64;
-            metrics.record_client_response(elapsed_us);
+            metrics.record_client_response(client_response_duration_us(
+                &completion,
+                request_received_at,
+            ));
         }
 
         if let Err(error) = result {
             handle_dispatch_error(error);
         }
     }
+}
+
+/// 实时客户端响应耗时优先采用 `RequestTrace` 在写出完成时冻结的微秒数，
+/// 起点为 transport 收到完整请求时刻，避免把 Keep-Alive 空闲等待和 TLS 握手计入响应延迟。
+fn client_response_duration_us(
+    completion: &crate::dns::RequestTrace,
+    fallback_received_at: Instant,
+) -> u64 {
+    completion.response_duration_us().unwrap_or_else(|| {
+        fallback_received_at
+            .elapsed()
+            .as_micros()
+            .min(u128::from(u64::MAX)) as u64
+    })
 }
 
 fn handle_dispatch_error(error: DispatchError) {
@@ -3260,6 +3282,21 @@ mod tests {
             super::frozen_resolution_durations(received_at, dns_core_started_at, completed_at,),
             (12, 345)
         );
+    }
+
+    #[test]
+    fn client_response_duration_excludes_keepalive_idle_wait() {
+        let idle_started = Instant::now() - Duration::from_secs(2);
+        let request_received_at = Instant::now();
+        let completion = crate::dns::RequestTrace::new(request_received_at);
+        completion.finish_response(crate::dns::ResponseDelivery::Sent, idle_started);
+
+        let duration_us = super::client_response_duration_us(&completion, idle_started);
+        assert!(
+            duration_us < 500_000,
+            "expected response duration without 2s keep-alive idle wait, got {duration_us}us"
+        );
+        assert_eq!(Some(duration_us), completion.response_duration_us());
     }
 
     #[test]
