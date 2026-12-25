@@ -225,12 +225,53 @@ export const handlers = [
       ],
     });
   }),
+  http.post("/api/v2/diagnostics/outbound-test", async ({ request }) => {
+    if (!authorized(request)) return v2Error(401, "AUTH_REQUIRED", "session required");
+    const body = (await request.json()) as { outbound_names?: string[]; target?: "cloudflare_204" | "gstatic_204" | "cloudflare_doh" };
+    const names = body.outbound_names && body.outbound_names.length > 0
+      ? body.outbound_names
+      : outboundConfigReadFixture.values.flatMap((v) => (v.module === "outbound" ? [v.value.name] : []));
+    return HttpResponse.json({
+      target: body.target ?? "cloudflare_204",
+      tested_at_ms: Date.now(),
+      items: names.map((name, idx) => ({
+        name,
+        status: "ok",
+        rtt_ms: 42 + idx * 35,
+        http_status: 204,
+      })),
+    });
+  }),
   http.post("/api/v2/resources/refresh", async ({ request }) => {
     if (!authorized(request)) return v2Error(401, "AUTH_REQUIRED", "session required");
     const body = (await request.json()) as { module: "hosts" | "rule_set"; name?: string };
     return HttpResponse.json({
       module: body.module,
       items: [{ name: body.name ?? (body.module === "hosts" ? "office" : "domains"), condition: "ready", refreshed: true, busy: false, duration_ms: 120 }],
+    });
+  }),
+  http.get("/api/v2/resources/refresh-logs", ({ request }) => {
+    if (!authorized(request)) return v2Error(401, "AUTH_REQUIRED", "session required");
+    const url = new URL(request.url);
+    const mod = url.searchParams.get("module") === "hosts" ? "hosts" : "rule_set";
+    const statusFilter = url.searchParams.get("status");
+    const nameFilter = url.searchParams.get("name");
+    const allItems = mod === "rule_set"
+      ? [
+          { id: "2", name: "domains", source_type: "remote", trigger: "scheduled", status: "succeeded", occurred_at_ms: Date.now() - 60_000, duration_ms: 340, condition_after: "ready", item_count: 1200 },
+          { id: "1", name: "ads", source_type: "remote", trigger: "scheduled", status: "failed", occurred_at_ms: Date.now() - 180_000, duration_ms: 5002, condition_after: "stale", item_count: null, diagnostic: { stage: "resource_fetch", code: "RESOURCE_TIMEOUT", message: "远程拉取超时。" } },
+        ]
+      : [];
+    const filtered = allItems.filter((item) => {
+      if (nameFilter && item.name !== nameFilter) return false;
+      if (statusFilter === "failed" && item.status !== "failed" && item.status !== "fallback") return false;
+      return true;
+    });
+    return HttpResponse.json({
+      module: mod,
+      total_succeeded: allItems.filter((i) => i.status === "succeeded" || i.status === "not_modified").length,
+      total_failed: allItems.filter((i) => i.status === "failed" || i.status === "fallback").length,
+      items: filtered,
     });
   }),
   http.post("/api/v2/events/ticket", ({ request }) => authorized(request)

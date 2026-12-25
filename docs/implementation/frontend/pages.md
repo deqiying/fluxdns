@@ -37,6 +37,8 @@
 > 2026-12-24 全站 UI 重构增量核对：12 个受保护页面及登录/初始化页全部去除装饰性副标题与内联长段说明，配置模块统一迁移至右侧 `ConfigFormDrawer`、`SafeDeleteModal` 与真实入站引用计数，并接入 `service/overview`、`config/summary`、`route-simulate`、`upstream-test`、`resources/refresh` 与 `change-password`；验证边界见下方证据表。
 >
 > 2026-12-25 服务状态报表与折叠侧栏增量核对：修复折叠侧边栏分组标题被 `!important` 样式裁切的问题并统一全站 6px 细圆角滚动条；`/dashboard` 升级为 4+3 顶区（新增响应客户端平均响应时间与上游平均响应时间/请求数）、双模式趋势图（请求速率 / 响应延迟）及同页完整统计报表（`1h/24h/7d/30d`、客户端请求数排行、域名查询排行、时段分布与 QTYPE/RCODE/协议分布），显式区分详情库/内存实时回退/接口错误；`/queries` 支持接收 URL 查询参数（`qname`、`client_name`、`client_ip` 等）实现报表下钻。
+>
+> 2026-12-25 低噪音系统页、规则集刷新报表、代理一键测速与结构化 Hosts 编辑增量核对：`/system-runtime` 按「避免不必要的辅助标签和说明文字，让布局本身传达信息」原则重构为 4 卡精简 KPI + 去重单行 OS 构成带 + 可点击展开详情的内存模块表 + 对称 5 行「运行环境 / 数据面摘要」；`/rule-sets` 缩窄「位置」列仅展示末尾文件名（悬停看完整路径/URL）、中文化状态胶囊、新增「最近刷新」结果列及下方「刷新记录」日志报表（消费 `GET /api/v2/resources/refresh-logs`）；`/proxies` 新增测速目标预设、「全部测试」及单行一键测试（消费 `POST /api/v2/diagnostics/outbound-test`）；`/hosts` 与 `/upstreams`（Hosts 类型）统一接入 740px 宽抽屉的 [`StructuredHostsEditor`](../../../frontend/src/shared/components/StructuredHostsEditor.tsx) 可视化/原始文本双向编辑器。
 
 ## 路由与数据源
 

@@ -20,20 +20,23 @@ use serde::Deserialize;
 use tokio::sync::Semaphore;
 
 use super::contract::{
-    DecimalU64, DnsAnswer, EcsPolicyMode, EcsPolicySource, ErrorCode, OverviewClientRank,
+    DecimalU64, DnsAnswer, EcsPolicyMode, EcsPolicySource, ErrorCode, OutboundProbeItem,
+    OutboundProbeTarget, OutboundTestRequest, OutboundTestResult, OverviewClientRank,
     OverviewDomainRank, OverviewQtypeCount, OverviewRcodeCount, OverviewSourceBreakdown,
     OverviewTimelineBucket, OverviewTransportBreakdown, OverviewUpstreamStat, ProbeStatus,
-    RefreshModule, ResourceCondition, ResourceRefreshItem, ResourceRefreshRequest,
-    ResourceRefreshResult, RouteSimulateRequest, RouteSimulateResult, ServiceOverview,
-    SimulatedCache, SimulatedClient, SimulatedEcs, SimulatedRule, SimulatedTtl, UpstreamProbeItem,
-    UpstreamTestRequest, UpstreamTestResult, ValueOrigin,
+    RefreshModule, ResourceCondition, ResourceLogSourceType, ResourceRefreshItem,
+    ResourceRefreshLogEntry, ResourceRefreshLogStatus, ResourceRefreshLogsResult,
+    ResourceRefreshRequest, ResourceRefreshResult, ResourceRefreshTrigger, RouteSimulateRequest,
+    RouteSimulateResult, ServiceOverview, SimulatedCache, SimulatedClient, SimulatedEcs,
+    SimulatedRule, SimulatedTtl, UpstreamProbeItem, UpstreamTestRequest, UpstreamTestResult,
+    ValueOrigin,
 };
 use super::router::{AuthServices, RequestId, v2_error_response, validate_v2_mutating_request};
 use super::session::SessionView;
 use crate::config::model::{EcsMode, format_duration};
 use crate::config::resolve::{
-    ConfigId, ResolvedHostsResource, ResolvedListener, ResolvedRuleSet, ResolvedUpstream,
-    ValueSource,
+    ConfigId, ResolvedHostsResource, ResolvedListener, ResolvedOutbound, ResolvedRuleSet,
+    ResolvedUpstream, ValueSource,
 };
 use crate::diagnostics::Diagnostic;
 use crate::dns::{
@@ -43,12 +46,19 @@ use crate::dns::{
 };
 use crate::policy::{ClientMatch, ClientMatchKind, MatchedRuleKind, PolicyRequest};
 use crate::ports::exchange::{TransportFailureClass, UpstreamOutcome};
-use crate::resource::{CanonicalDomain, ResourceStaleStatus};
+use crate::resource::{CanonicalDomain, ResourceSourceKind, ResourceStaleStatus};
+use crate::runtime::{
+    RefreshConditionSnapshot, RefreshHistoryModule, RefreshHistoryStatus, RefreshHistoryTrigger,
+    RefreshedResourceSnapshot,
+};
+use crate::upstream::{OutboundProfile, OutboundProfileError};
 
 const PROBE_TIMEOUT: Duration = Duration::from_secs(5);
 const RESOURCE_REFRESH_TIMEOUT: Duration = Duration::from_secs(12);
 const MAX_CONCURRENT_PROBES: usize = 4;
 const MAX_PROBE_LEAVES: usize = 8;
+const MAX_OUTBOUND_PROBES: usize = 16;
+const OUTBOUND_SECRET_MAX_BYTES: usize = 64 * 1024;
 const PROBE_RATE_WINDOW: Duration = Duration::from_secs(60);
 const MAX_PROBES_PER_USER_WINDOW: usize = 12;
 
@@ -94,6 +104,14 @@ struct OverviewQueryParams {
     domain_tab: Option<String>,
 }
 
+#[derive(Deserialize)]
+struct RefreshLogsQueryParams {
+    module: String,
+    name: Option<String>,
+    status: Option<String>,
+    limit: Option<usize>,
+}
+
 pub(super) fn routes() -> Router<Arc<AuthServices>> {
     Router::new()
         .route("/api/v2/service/overview", get(get_service_overview))
@@ -105,7 +123,15 @@ pub(super) fn routes() -> Router<Arc<AuthServices>> {
             "/api/v2/diagnostics/upstream-test",
             post(post_upstream_test),
         )
+        .route(
+            "/api/v2/diagnostics/outbound-test",
+            post(post_outbound_test),
+        )
         .route("/api/v2/resources/refresh", post(post_resources_refresh))
+        .route(
+            "/api/v2/resources/refresh-logs",
+            get(get_resources_refresh_logs),
+        )
 }
 
 async fn get_service_overview(
@@ -845,33 +871,93 @@ async fn post_resources_refresh(
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs())
         .unwrap_or(0);
+    let coordinator = queries.coordinator();
+    let history = coordinator.refresh_history();
+    let history_module = match req.module {
+        RefreshModule::Hosts => RefreshHistoryModule::Hosts,
+        RefreshModule::RuleSet => RefreshHistoryModule::RuleSet,
+    };
     let mut items = Vec::with_capacity(targets.len());
     for id in targets {
+        let prev_hash = runtime
+            .snapshot()
+            .resources()
+            .lookup(&id)
+            .map(|snap| snap.content_hash().to_owned());
+        let source_type = resource_source_kind(config, req.module, &id);
         let started = Instant::now();
         let deadline = Deadline::new(Instant::now() + RESOURCE_REFRESH_TIMEOUT);
         let result = runtime
             .refresh_resource(&id, now_secs, deadline, Cancellation::new())
             .await;
         let duration_ms = started.elapsed().as_millis().min(u128::from(u64::MAX)) as u64;
-        let current_cond = runtime.snapshot().resources().lookup(&id).map_or(
-            ResourceCondition::Unavailable,
+        let (current_cond, cond_snapshot) = runtime.snapshot().resources().lookup(&id).map_or(
+            (
+                ResourceCondition::Unavailable,
+                RefreshConditionSnapshot::Unavailable,
+            ),
             |snap| match snap.stale_status() {
-                ResourceStaleStatus::Fresh => ResourceCondition::Ready,
-                ResourceStaleStatus::Stale => ResourceCondition::Stale,
+                ResourceStaleStatus::Fresh => {
+                    (ResourceCondition::Ready, RefreshConditionSnapshot::Ready)
+                }
+                ResourceStaleStatus::Stale => {
+                    (ResourceCondition::Stale, RefreshConditionSnapshot::Stale)
+                }
             },
         );
         match result {
-            Ok(_) => items.push(ResourceRefreshItem {
-                name: id.as_str().to_owned(),
-                condition: ResourceCondition::Ready,
-                refreshed: true,
-                busy: false,
-                duration_ms,
-                diagnostic: None,
-            }),
+            Ok(refreshed) => {
+                let (new_hash, item_count) = match &refreshed {
+                    RefreshedResourceSnapshot::Hosts(snap) => (
+                        snap.content_hash(),
+                        Some(snap.compiled().record_count() as u64),
+                    ),
+                    RefreshedResourceSnapshot::RuleSet(snap) => (
+                        snap.content_hash(),
+                        Some(snap.compiled().rule_count() as u64),
+                    ),
+                };
+                let status = if prev_hash.as_deref() == Some(new_hash) {
+                    RefreshHistoryStatus::NotModified
+                } else {
+                    RefreshHistoryStatus::Succeeded
+                };
+                history.record_attempt(
+                    history_module,
+                    id.as_str().to_owned(),
+                    source_type,
+                    RefreshHistoryTrigger::Manual,
+                    status,
+                    duration_ms,
+                    RefreshConditionSnapshot::Ready,
+                    item_count,
+                    None,
+                );
+                items.push(ResourceRefreshItem {
+                    name: id.as_str().to_owned(),
+                    condition: ResourceCondition::Ready,
+                    refreshed: true,
+                    busy: false,
+                    duration_ms,
+                    diagnostic: None,
+                });
+            }
             Err(error) => {
                 let diag = error.diagnostic();
                 let busy = diag.code == "RESOURCE_REFRESH_BUSY" || diag.code == "OPERATION_BUSY";
+                if !busy {
+                    history.record_attempt(
+                        history_module,
+                        id.as_str().to_owned(),
+                        source_type,
+                        RefreshHistoryTrigger::Manual,
+                        RefreshHistoryStatus::Failed,
+                        duration_ms,
+                        cond_snapshot,
+                        None,
+                        Some(diag.clone()),
+                    );
+                }
                 items.push(ResourceRefreshItem {
                     name: id.as_str().to_owned(),
                     condition: current_cond,
@@ -889,6 +975,415 @@ async fn post_resources_refresh(
         items,
     })
     .into_response()
+}
+
+/// 查询进程内有界资源刷新记录报表（最多 200 条，跨热重载保留）。
+async fn get_resources_refresh_logs(
+    State(services): State<Arc<AuthServices>>,
+    Extension(request_id): Extension<RequestId>,
+    Query(params): Query<RefreshLogsQueryParams>,
+) -> Response {
+    let Some(queries) = &services.queries else {
+        return v2_error_response(ErrorCode::ServiceUnavailable, &request_id);
+    };
+    let (module, history_module) = match params.module.as_str() {
+        "hosts" => (RefreshModule::Hosts, RefreshHistoryModule::Hosts),
+        "rule_set" => (RefreshModule::RuleSet, RefreshHistoryModule::RuleSet),
+        _ => return v2_error_response(ErrorCode::InvalidArgument, &request_id),
+    };
+    let failed_only = match params.status.as_deref().unwrap_or("all") {
+        "all" => false,
+        "failed" => true,
+        _ => return v2_error_response(ErrorCode::InvalidArgument, &request_id),
+    };
+    let limit = params.limit.unwrap_or(50).clamp(1, 200);
+    let name_filter = params
+        .name
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+
+    let result = queries.coordinator().refresh_history().query(
+        history_module,
+        name_filter,
+        failed_only,
+        limit,
+    );
+
+    let items = result
+        .items
+        .into_iter()
+        .map(|entry| ResourceRefreshLogEntry {
+            id: DecimalU64::from(entry.id),
+            name: entry.name,
+            source_type: match entry.source_type {
+                ResourceSourceKind::Const => ResourceLogSourceType::Const,
+                ResourceSourceKind::File => ResourceLogSourceType::File,
+                ResourceSourceKind::Remote => ResourceLogSourceType::Remote,
+            },
+            trigger: match entry.trigger {
+                RefreshHistoryTrigger::Scheduled => ResourceRefreshTrigger::Scheduled,
+                RefreshHistoryTrigger::Manual => ResourceRefreshTrigger::Manual,
+                RefreshHistoryTrigger::Startup => ResourceRefreshTrigger::Startup,
+            },
+            status: match entry.status {
+                RefreshHistoryStatus::Succeeded => ResourceRefreshLogStatus::Succeeded,
+                RefreshHistoryStatus::NotModified => ResourceRefreshLogStatus::NotModified,
+                RefreshHistoryStatus::Failed => ResourceRefreshLogStatus::Failed,
+                RefreshHistoryStatus::Fallback => ResourceRefreshLogStatus::Fallback,
+            },
+            occurred_at_ms: entry.occurred_at_ms,
+            duration_ms: entry.duration_ms,
+            condition_after: match entry.condition_after {
+                RefreshConditionSnapshot::Ready => ResourceCondition::Ready,
+                RefreshConditionSnapshot::Stale => ResourceCondition::Stale,
+                RefreshConditionSnapshot::Failed => ResourceCondition::Failed,
+                RefreshConditionSnapshot::Unavailable => ResourceCondition::Unavailable,
+            },
+            item_count: entry.item_count,
+            diagnostic: entry.diagnostic,
+        })
+        .collect();
+
+    Json(ResourceRefreshLogsResult {
+        module,
+        total_succeeded: result.total_succeeded,
+        total_failed: result.total_failed,
+        items,
+    })
+    .into_response()
+}
+
+/// 主动探测已配置的 SOCKS5 代理出口连通性与延迟；仅允许服务端白名单目标，不接受任意 URL。
+async fn post_outbound_test(
+    State(services): State<Arc<AuthServices>>,
+    Extension(request_id): Extension<RequestId>,
+    Extension(session): Extension<SessionView>,
+    headers: HeaderMap,
+    payload: Result<Json<OutboundTestRequest>, axum::extract::rejection::JsonRejection>,
+) -> Response {
+    if let Some(response) =
+        validate_v2_mutating_request(&headers, &services.public_origin, &request_id)
+    {
+        return response;
+    }
+    let Ok(Json(req)) = payload else {
+        return v2_error_response(ErrorCode::InvalidArgument, &request_id);
+    };
+    let Some(queries) = &services.queries else {
+        return v2_error_response(ErrorCode::ServiceUnavailable, &request_id);
+    };
+    if !services.diagnostics.allow_probe(&session.user.name) {
+        return v2_error_response(ErrorCode::RateLimited, &request_id);
+    }
+    let Ok(_permit) = Arc::clone(&services.diagnostics.probe_slots).try_acquire_owned() else {
+        return v2_error_response(ErrorCode::RateLimited, &request_id);
+    };
+
+    let target = req.target.unwrap_or_default();
+    let probe_url = outbound_probe_target_url(target);
+    let runtime = queries.coordinator().load();
+    let config = runtime.snapshot().config();
+
+    let selected: Vec<ResolvedOutbound> = match req.outbound_names {
+        Some(names) if !names.is_empty() => {
+            if names.len() > MAX_OUTBOUND_PROBES {
+                return v2_error_response(ErrorCode::InvalidArgument, &request_id);
+            }
+            let mut seen = BTreeSet::new();
+            let mut list = Vec::with_capacity(names.len());
+            for raw in names {
+                let name = raw.trim();
+                if name.is_empty() || name.len() > 128 {
+                    return v2_error_response(ErrorCode::InvalidArgument, &request_id);
+                }
+                if !seen.insert(name.to_owned()) {
+                    continue;
+                }
+                let Some(found) = config.outbounds.iter().find(|o| o.id.as_str() == name) else {
+                    return v2_error_response(ErrorCode::NotFound, &request_id);
+                };
+                list.push(found.clone());
+            }
+            list
+        }
+        _ => config
+            .outbounds
+            .iter()
+            .take(MAX_OUTBOUND_PROBES)
+            .cloned()
+            .collect(),
+    };
+
+    let mut handles = Vec::with_capacity(selected.len());
+    for outbound in selected {
+        let url = probe_url.to_owned();
+        handles.push(tokio::spawn(async move {
+            probe_resolved_outbound(&outbound, &url, PROBE_TIMEOUT).await
+        }));
+    }
+
+    let mut items = Vec::with_capacity(handles.len());
+    for handle in handles {
+        if let Ok(item) = handle.await {
+            items.push(item);
+        }
+    }
+
+    Json(OutboundTestResult {
+        target,
+        tested_at_ms: unix_millis_now(),
+        items,
+    })
+    .into_response()
+}
+
+fn outbound_probe_target_url(target: OutboundProbeTarget) -> &'static str {
+    match target {
+        OutboundProbeTarget::Cloudflare204 => "https://cp.cloudflare.com/generate_204",
+        OutboundProbeTarget::Gstatic204 => "https://www.gstatic.com/generate_204",
+        OutboundProbeTarget::CloudflareDoh => "https://1.1.1.1/cdn-cgi/trace",
+    }
+}
+
+async fn probe_resolved_outbound(
+    outbound: &ResolvedOutbound,
+    probe_url: &str,
+    timeout: Duration,
+) -> OutboundProbeItem {
+    let name = outbound.id.as_str().to_owned();
+    let profile = match OutboundProfile::from_resolved(outbound, OUTBOUND_SECRET_MAX_BYTES) {
+        Ok(profile) => profile,
+        Err(error) => {
+            let (code, message) = match error {
+                OutboundProfileError::Secret { .. } => {
+                    ("PROXY_SECRET_ERROR", "代理凭据来源无法读取或为空。")
+                }
+                OutboundProfileError::InvalidProxyUrl { .. }
+                | OutboundProfileError::InvalidCredentials { .. } => {
+                    ("PROXY_CONFIG_INVALID", "代理地址或认证信息格式无效。")
+                }
+            };
+            return OutboundProbeItem {
+                name: name.clone(),
+                status: ProbeStatus::Error,
+                rtt_ms: None,
+                http_status: None,
+                diagnostic: Some(
+                    Diagnostic::new("outbound_probe", code, message).with_resource(&name),
+                ),
+            };
+        }
+    };
+
+    let proxy_url = match std::str::from_utf8(profile.proxy_url().expose()) {
+        Ok(url) => url,
+        Err(_) => {
+            return OutboundProbeItem {
+                name: name.clone(),
+                status: ProbeStatus::Error,
+                rtt_ms: None,
+                http_status: None,
+                diagnostic: Some(
+                    Diagnostic::new(
+                        "outbound_probe",
+                        "PROXY_CONFIG_INVALID",
+                        "代理地址编码无效。",
+                    )
+                    .with_resource(&name),
+                ),
+            };
+        }
+    };
+
+    crate::ensure_rustls_crypto_provider();
+    let proxy = match reqwest::Proxy::all(proxy_url) {
+        Ok(proxy) => proxy,
+        Err(_) => {
+            return OutboundProbeItem {
+                name: name.clone(),
+                status: ProbeStatus::Error,
+                rtt_ms: None,
+                http_status: None,
+                diagnostic: Some(
+                    Diagnostic::new(
+                        "outbound_probe",
+                        "PROXY_CONFIG_INVALID",
+                        "代理协议或地址不被支持。",
+                    )
+                    .with_resource(&name),
+                ),
+            };
+        }
+    };
+
+    let client = match reqwest::Client::builder()
+        .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
+        .use_rustls_tls()
+        .proxy(proxy)
+        .timeout(timeout)
+        .build()
+    {
+        Ok(client) => client,
+        Err(_) => {
+            return OutboundProbeItem {
+                name: name.clone(),
+                status: ProbeStatus::Error,
+                rtt_ms: None,
+                http_status: None,
+                diagnostic: Some(
+                    Diagnostic::new(
+                        "outbound_probe",
+                        "PROXY_CLIENT_BUILD",
+                        "无法初始化代理探测客户端。",
+                    )
+                    .with_resource(&name),
+                ),
+            };
+        }
+    };
+
+    let started = Instant::now();
+    let result = tokio::time::timeout(timeout, client.get(probe_url).send()).await;
+    let rtt_ms = started.elapsed().as_millis().min(u128::from(u64::MAX)) as u64;
+
+    match result {
+        Ok(Ok(response)) => {
+            let status_code = response.status().as_u16();
+            if response.status().is_success() || response.status().is_redirection() {
+                OutboundProbeItem {
+                    name,
+                    status: ProbeStatus::Ok,
+                    rtt_ms: Some(rtt_ms),
+                    http_status: Some(status_code),
+                    diagnostic: None,
+                }
+            } else {
+                OutboundProbeItem {
+                    name: name.clone(),
+                    status: ProbeStatus::Error,
+                    rtt_ms: Some(rtt_ms),
+                    http_status: Some(status_code),
+                    diagnostic: Some(
+                        Diagnostic::new(
+                            "outbound_probe",
+                            "PROXY_EGRESS_HTTP_STATUS",
+                            format!("代理已连通，但探测目标返回 HTTP {status_code}。"),
+                        )
+                        .with_resource(&name),
+                    ),
+                }
+            }
+        }
+        Ok(Err(error)) => {
+            let (status, code, message) = classify_outbound_probe_error(&error);
+            OutboundProbeItem {
+                name: name.clone(),
+                status,
+                rtt_ms: None,
+                http_status: None,
+                diagnostic: Some(
+                    Diagnostic::new("outbound_probe", code, message).with_resource(&name),
+                ),
+            }
+        }
+        Err(_) => OutboundProbeItem {
+            name: name.clone(),
+            status: ProbeStatus::Timeout,
+            rtt_ms: None,
+            http_status: None,
+            diagnostic: Some(
+                Diagnostic::new(
+                    "outbound_probe",
+                    "PROXY_EGRESS_TIMEOUT",
+                    "代理出口探测超过 5 秒未响应。",
+                )
+                .with_resource(&name),
+            ),
+        },
+    }
+}
+
+/// 将底层 reqwest/SOCKS5 错误归类为固定中文安全诊断，绝不回显原始 URL、凭据或 OS 错误文本。
+fn classify_outbound_probe_error(
+    error: &reqwest::Error,
+) -> (ProbeStatus, &'static str, &'static str) {
+    if error.is_timeout() {
+        return (
+            ProbeStatus::Timeout,
+            "PROXY_EGRESS_TIMEOUT",
+            "代理出口探测超时。",
+        );
+    }
+    let detail = format!("{error:?}").to_ascii_lowercase();
+    if detail.contains("auth")
+        || detail.contains("username")
+        || detail.contains("acceptable method")
+    {
+        return (
+            ProbeStatus::Error,
+            "PROXY_AUTH_FAILED",
+            "SOCKS5 代理认证失败，请检查用户名与密码。",
+        );
+    }
+    if detail.contains("tls") || detail.contains("certificate") || detail.contains("handshake") {
+        return (
+            ProbeStatus::Error,
+            "PROXY_TLS_ERROR",
+            "经代理连接探测目标时 TLS 握手失败。",
+        );
+    }
+    if error.is_connect() {
+        return (
+            ProbeStatus::Error,
+            "PROXY_CONNECT_FAILED",
+            "无法连接 SOCKS5 代理服务器或代理出口不可达。",
+        );
+    }
+    (
+        ProbeStatus::Error,
+        "PROXY_EGRESS_ERROR",
+        "代理出口探测失败。",
+    )
+}
+
+fn resource_source_kind(
+    config: &crate::config::resolve::ResolvedConfig,
+    module: RefreshModule,
+    id: &ConfigId,
+) -> ResourceSourceKind {
+    match module {
+        RefreshModule::Hosts => config
+            .hosts
+            .iter()
+            .find_map(|item| match item {
+                ResolvedHostsResource::Const { id: item_id, .. } if item_id == id => {
+                    Some(ResourceSourceKind::Const)
+                }
+                ResolvedHostsResource::File { id: item_id, .. } if item_id == id => {
+                    Some(ResourceSourceKind::File)
+                }
+                _ => None,
+            })
+            .unwrap_or(ResourceSourceKind::File),
+        RefreshModule::RuleSet => config
+            .rule_sets
+            .iter()
+            .find_map(|item| match item {
+                ResolvedRuleSet::Const { id: item_id, .. } if item_id == id => {
+                    Some(ResourceSourceKind::Const)
+                }
+                ResolvedRuleSet::File { id: item_id, .. } if item_id == id => {
+                    Some(ResourceSourceKind::File)
+                }
+                ResolvedRuleSet::Remote { id: item_id, .. } if item_id == id => {
+                    Some(ResourceSourceKind::Remote)
+                }
+                _ => None,
+            })
+            .unwrap_or(ResourceSourceKind::Remote),
+    }
 }
 
 fn describe_upstream(
@@ -1070,4 +1565,129 @@ fn unix_millis_now() -> u64 {
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_millis().min(u128::from(u64::MAX)) as u64)
         .unwrap_or(0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::model::OutboundType;
+    use crate::config::resolve::{ResolvedOutbound, ResolvedSecretRef};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    fn inline_outbound(name: &str, url: &str) -> ResolvedOutbound {
+        ResolvedOutbound {
+            id: ConfigId::new(name).unwrap(),
+            kind: OutboundType::Socks5,
+            proxy_url: ResolvedSecretRef {
+                env: None,
+                file: None,
+                url: Some(url.to_owned()),
+            },
+        }
+    }
+
+    #[tokio::test]
+    async fn probes_loopback_socks5_proxy_and_reports_latency_and_status() {
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut greeting = [0u8; 3];
+            stream.read_exact(&mut greeting).await.unwrap();
+            assert_eq!(greeting, [5, 1, 0]);
+            stream.write_all(&[5, 0]).await.unwrap();
+
+            let mut head = [0u8; 5];
+            stream.read_exact(&mut head).await.unwrap();
+            assert_eq!(&head[..4], &[5, 1, 0, 3]);
+            let mut domain = vec![0u8; usize::from(head[4])];
+            stream.read_exact(&mut domain).await.unwrap();
+            let mut port = [0u8; 2];
+            stream.read_exact(&mut port).await.unwrap();
+            stream
+                .write_all(&[5, 0, 0, 1, 127, 0, 0, 1, 0, 80])
+                .await
+                .unwrap();
+
+            let mut req_buf = [0u8; 512];
+            let _ = stream.read(&mut req_buf).await.unwrap();
+            stream
+                .write_all(
+                    b"HTTP/1.1 204 No Content\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                )
+                .await
+                .unwrap();
+        });
+
+        let outbound = inline_outbound("hk-socks5", &format!("socks5h://{addr}"));
+        let item = probe_resolved_outbound(
+            &outbound,
+            "http://probe.example.test/generate_204",
+            Duration::from_secs(3),
+        )
+        .await;
+        assert_eq!(item.status, ProbeStatus::Ok);
+        assert_eq!(item.http_status, Some(204));
+        assert!(item.rtt_ms.is_some());
+        assert!(item.diagnostic.is_none());
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn outbound_probe_redacts_credentials_on_auth_failure() {
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut header = [0u8; 2];
+            stream.read_exact(&mut header).await.unwrap();
+            let mut methods = vec![0u8; usize::from(header[1])];
+            stream.read_exact(&mut methods).await.unwrap();
+            // 通知客户端无可用认证方式（0xFF）以触发认证失败
+            stream.write_all(&[5, 0xFF]).await.unwrap();
+        });
+
+        let outbound = inline_outbound(
+            "secret-proxy",
+            &format!("socks5h://alice:super-secret-pwd@{addr}"),
+        );
+        let item = probe_resolved_outbound(
+            &outbound,
+            "http://probe.example.test/generate_204",
+            Duration::from_secs(3),
+        )
+        .await;
+        assert_eq!(item.status, ProbeStatus::Error);
+        assert!(item.rtt_ms.is_none());
+        let encoded = serde_json::to_string(&item).unwrap();
+        assert!(!encoded.contains("super-secret-pwd"));
+        assert!(!encoded.contains("alice"));
+        assert!(item.diagnostic.is_some());
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn outbound_probe_handles_missing_secret_file_safely() {
+        let outbound = ResolvedOutbound {
+            id: ConfigId::new("missing-secret").unwrap(),
+            kind: OutboundType::Socks5,
+            proxy_url: ResolvedSecretRef {
+                env: None,
+                file: Some(std::path::PathBuf::from("./non-existent-secret-file.txt")),
+                url: None,
+            },
+        };
+        let item = probe_resolved_outbound(
+            &outbound,
+            "http://probe.example.test/generate_204",
+            Duration::from_secs(2),
+        )
+        .await;
+        assert_eq!(item.status, ProbeStatus::Error);
+        assert_eq!(
+            item.diagnostic.as_ref().map(|d| d.code.as_str()),
+            Some("PROXY_SECRET_ERROR")
+        );
+    }
 }

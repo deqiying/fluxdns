@@ -416,6 +416,17 @@ pub enum ResourceCondition {
     Unavailable,
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ResourceRefreshStatus {
+    Succeeded,
+    NotModified,
+    Failed,
+    Fallback,
+    Never,
+    NotApplicable,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(tag = "module", rename_all = "snake_case", deny_unknown_fields)]
 pub enum ModuleRuntime {
@@ -429,6 +440,14 @@ pub enum ModuleRuntime {
         last_updated_at_ms: Option<u64>,
         next_update_at_ms: Option<u64>,
         error: Option<ErrorCode>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        last_refresh_status: Option<ResourceRefreshStatus>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        last_refresh_at_ms: Option<u64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        consecutive_failures: Option<u32>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        last_refresh_diagnostic: Option<crate::diagnostics::Diagnostic>,
     },
     RuleSet {
         name: String,
@@ -436,6 +455,14 @@ pub enum ModuleRuntime {
         last_updated_at_ms: Option<u64>,
         next_update_at_ms: Option<u64>,
         error: Option<ErrorCode>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        last_refresh_status: Option<ResourceRefreshStatus>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        last_refresh_at_ms: Option<u64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        consecutive_failures: Option<u32>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        last_refresh_diagnostic: Option<crate::diagnostics::Diagnostic>,
     },
     Dns {
         snapshot: CacheSnapshotStatus,
@@ -1343,6 +1370,93 @@ pub struct ResourceRefreshItem {
 pub struct ResourceRefreshResult {
     pub module: RefreshModule,
     pub items: Vec<ResourceRefreshItem>,
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OutboundProbeTarget {
+    #[default]
+    Cloudflare204,
+    Gstatic204,
+    CloudflareDoh,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct OutboundTestRequest {
+    #[serde(default)]
+    pub outbound_names: Option<Vec<String>>,
+    #[serde(default)]
+    pub target: Option<OutboundProbeTarget>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct OutboundProbeItem {
+    pub name: String,
+    pub status: ProbeStatus,
+    pub rtt_ms: Option<u64>,
+    pub http_status: Option<u16>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub diagnostic: Option<crate::diagnostics::Diagnostic>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct OutboundTestResult {
+    pub target: OutboundProbeTarget,
+    pub tested_at_ms: u64,
+    pub items: Vec<OutboundProbeItem>,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ResourceRefreshTrigger {
+    Scheduled,
+    Manual,
+    Startup,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ResourceRefreshLogStatus {
+    Succeeded,
+    NotModified,
+    Failed,
+    Fallback,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ResourceLogSourceType {
+    Const,
+    File,
+    Remote,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ResourceRefreshLogEntry {
+    pub id: DecimalU64,
+    pub name: String,
+    pub source_type: ResourceLogSourceType,
+    pub trigger: ResourceRefreshTrigger,
+    pub status: ResourceRefreshLogStatus,
+    pub occurred_at_ms: u64,
+    pub duration_ms: u64,
+    pub condition_after: ResourceCondition,
+    pub item_count: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub diagnostic: Option<crate::diagnostics::Diagnostic>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ResourceRefreshLogsResult {
+    pub module: RefreshModule,
+    pub total_succeeded: u32,
+    pub total_failed: u32,
+    pub items: Vec<ResourceRefreshLogEntry>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]

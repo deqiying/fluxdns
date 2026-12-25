@@ -5,8 +5,8 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use super::contract::{
     CacheSnapshotStatus, ConfigModule, ConfigRead, ConfigState, ConfigSummary, DecimalU64,
     DiskState, DiskStatus, EffectiveField, ErrorCode, ListenerBinding, ModuleRuntime, ModuleSource,
-    ModuleSummary, ResourceCondition, ResourceReference, RestartComponent, Revision, ScalarValue,
-    SnapshotCondition, SystemConfigRead, Transport, ValueOrigin,
+    ModuleSummary, ResourceCondition, ResourceReference, ResourceRefreshStatus, RestartComponent,
+    Revision, ScalarValue, SnapshotCondition, SystemConfigRead, Transport, ValueOrigin,
 };
 use crate::cache::{CacheSnapshotCondition, CacheSnapshotFailure};
 use crate::config::contract::ConfigV2;
@@ -748,21 +748,27 @@ fn module_runtime(
         }
         ConfigModule::Hosts => {
             for resource in &source.hosts {
+                let is_const = matches!(resource, HostsResourceDto::Const { .. });
                 values.push(resource_runtime(
                     runtime,
+                    coordinator,
                     resource.name(),
                     resource_update_interval(resource),
                     true,
+                    is_const,
                 )?);
             }
         }
         ConfigModule::RuleSet => {
             for resource in &source.rule_set {
+                let is_const = matches!(resource, RuleSetDto::Const { .. });
                 values.push(resource_runtime(
                     runtime,
+                    coordinator,
                     resource.name(),
                     rule_set_update_interval(resource),
                     false,
+                    is_const,
                 )?);
             }
         }
@@ -781,9 +787,11 @@ fn module_runtime(
 
 fn resource_runtime(
     runtime: &crate::runtime::ActiveRuntime,
+    coordinator: &RuntimeCoordinator,
     name: &str,
     update_interval: Option<Duration>,
     hosts: bool,
+    is_const: bool,
 ) -> Result<ModuleRuntime, ErrorCode> {
     let id =
         crate::config::resolve::ConfigId::new(name).map_err(|_| ErrorCode::ServiceUnavailable)?;
@@ -810,6 +818,39 @@ fn resource_runtime(
             (condition, last, next, None)
         },
     );
+
+    let history_module = if hosts {
+        crate::runtime::RefreshHistoryModule::Hosts
+    } else {
+        crate::runtime::RefreshHistoryModule::RuleSet
+    };
+    let (last_refresh_status, last_refresh_at_ms, consecutive_failures, last_refresh_diagnostic) =
+        if is_const {
+            (
+                Some(ResourceRefreshStatus::NotApplicable),
+                None,
+                Some(0),
+                None,
+            )
+        } else if let Some(latest) = coordinator.refresh_history().latest(history_module, name) {
+            let status = match latest.status {
+                crate::runtime::RefreshHistoryStatus::Succeeded => ResourceRefreshStatus::Succeeded,
+                crate::runtime::RefreshHistoryStatus::NotModified => {
+                    ResourceRefreshStatus::NotModified
+                }
+                crate::runtime::RefreshHistoryStatus::Failed => ResourceRefreshStatus::Failed,
+                crate::runtime::RefreshHistoryStatus::Fallback => ResourceRefreshStatus::Fallback,
+            };
+            (
+                Some(status),
+                Some(latest.attempted_at_ms),
+                Some(latest.consecutive_failures),
+                latest.diagnostic,
+            )
+        } else {
+            (Some(ResourceRefreshStatus::Never), None, Some(0), None)
+        };
+
     Ok(if hosts {
         ModuleRuntime::Hosts {
             name: name.to_owned(),
@@ -817,6 +858,10 @@ fn resource_runtime(
             last_updated_at_ms,
             next_update_at_ms,
             error,
+            last_refresh_status,
+            last_refresh_at_ms,
+            consecutive_failures,
+            last_refresh_diagnostic,
         }
     } else {
         ModuleRuntime::RuleSet {
@@ -825,6 +870,10 @@ fn resource_runtime(
             last_updated_at_ms,
             next_update_at_ms,
             error,
+            last_refresh_status,
+            last_refresh_at_ms,
+            consecutive_failures,
+            last_refresh_diagnostic,
         }
     })
 }

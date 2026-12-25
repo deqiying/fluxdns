@@ -82,8 +82,12 @@ export function moduleBasisBadge(
     }
     return { label: "已知载荷 · 非完整内存", kind: "estimated" };
   }
-  if (module?.state === "available") return { label: "仅运行时计数", kind: "count" };
-  if (module?.state === "busy") return { label: "采集忙碌", kind: "muted" };
+  if (module?.state === "available") {
+    return { label: "仅运行时计数", kind: "count" };
+  }
+  if (module?.state === "busy") {
+    return { label: "采集忙碌", kind: "muted" };
+  }
   return { label: "未接入字节探针", kind: "muted" };
 }
 
@@ -92,33 +96,24 @@ function findCounterBytes(module: MemoryModule | undefined, key: string): bigint
   return counter ? parseMemoryBytes(counter.value) : null;
 }
 
-/** 仅基于当前快照的真实读数生成诊断提示，绝不推算或拼凑未归因差额。 */
+/** 仅针对真实异常或需关注状态生成精简诊断提示，正常状态不输出提示条。 */
 export function memoryDiagnosticHints(data: MemoryAnalysis): string[] {
   const hints: string[] = [];
   const swap = measuredBytes(data.os.swap_bytes);
   if (swap !== null && swap > 0n) {
-    hints.push(`当前有 ${formatMemoryBytes(swap)} 匿名页位于 Swap，建议关注容器内存配额或负载峰值。`);
+    hints.push(`Swap 占用 ${formatMemoryBytes(swap)}`);
   }
   const snapshot = data.snapshot;
   if (!snapshot) return hints;
   const allocator = snapshot.modules.find((item) => item.id === "allocator");
   const retained = findCounterBytes(allocator, "allocator_retained_bytes");
   if (retained !== null && retained >= 8n * 1_048_576n) {
-    hints.push(`分配器未归还空闲堆 ${formatMemoryBytes(retained)}，多为 glibc arena 复用缓存而非泄漏；后台会按周期尝试归还 OS。`);
+    hints.push(`分配器未归还空闲堆 ${formatMemoryBytes(retained)}`);
   }
   const rules = snapshot.modules.find((item) => item.id === "rules");
   const retainedIndexes = findCounterBytes(rules, "retained_indexes");
   if (retainedIndexes !== null && retainedIndexes > 0n) {
-    hints.push(`规则索引存在 ${retainedIndexes.toLocaleString("zh-CN")} 个保留旧索引，待旧引用释放后回收。`);
-  }
-  const cache = snapshot.modules.find((item) => item.id === "dns_cache");
-  const fresh = findCounterBytes(cache, "fresh_entries");
-  const stale = findCounterBytes(cache, "stale_entries");
-  const expired = findCounterBytes(cache, "expired_retained_entries");
-  if (fresh !== null && stale !== null && expired !== null && (stale > 0n || expired > 0n)) {
-    hints.push(
-      `DNS 缓存分布：有效 ${fresh.toLocaleString("zh-CN")} / 乐观可用 ${stale.toLocaleString("zh-CN")} / 待清理过期 ${expired.toLocaleString("zh-CN")}。`,
-    );
+    hints.push(`规则索引含 ${retainedIndexes.toLocaleString("zh-CN")} 个保留旧索引`);
   }
   return hints;
 }

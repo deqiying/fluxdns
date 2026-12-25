@@ -204,24 +204,66 @@ describe("application routes", () => {
     });
   });
 
-  it("Hosts 页面加载类型化来源和 Runtime 状态", async () => {
+  it("代理页支持一键测试代理出口并展示延迟", async () => {
+    const user = userEvent.setup();
     setMockAuthenticated(true);
+    renderApp("/proxies");
+    expect(await screen.findByText("proxy-primary")).toBeInTheDocument();
+    await user.click(screen.getByLabelText("测试代理 proxy-primary"));
+    expect(await screen.findByText("可用")).toBeInTheDocument();
+    expect(screen.getByText("42 ms")).toBeInTheDocument();
+  });
+
+  it("Hosts 页面加载类型化来源、Runtime 状态并支持结构化增删主机", async () => {
+    const user = userEvent.setup();
+    const requests: unknown[] = [];
+    setMockAuthenticated(true);
+    server.use(captureConfigSave(requests));
     renderApp("/hosts");
     expect(await screen.findByRole("heading", { name: "Hosts 配置", level: 2 })).toBeInTheDocument();
     expect(await screen.findByText("office")).toBeInTheDocument();
-    expect(screen.getByText("stale")).toBeInTheDocument();
+    expect(screen.getByText("陈旧")).toBeInTheDocument();
+
+    await user.click(screen.getByRole("button", { name: "添加 Hosts" }));
+    const dialog = await screen.findByRole("dialog", { name: "添加 Hosts" });
+    await user.type(within(dialog).getByLabelText("名称"), "home-lan");
+    await user.type(within(dialog).getByLabelText("主机域名"), "nas.home.lan");
+    await user.type(within(dialog).getByLabelText("IP 地址"), "192.168.10.20");
+    await user.click(within(dialog).getByRole("button", { name: "添加" }));
+    expect(within(dialog).getByText("nas.home.lan")).toBeInTheDocument();
+    expect(within(dialog).getByText("192.168.10.20")).toBeInTheDocument();
+    await user.click(within(dialog).getByRole("button", { name: "保存" }));
+    await waitFor(() => expect(requests).toHaveLength(1));
+    expect(requests[0]).toMatchObject({
+      changes: [{
+        module: "hosts",
+        change: {
+          action: "create",
+          value: {
+            name: "home-lan",
+            type: "const",
+            format: "json",
+            hosts: expect.stringContaining('"nas.home.lan"'),
+          },
+        },
+      }],
+    });
   });
 
-  it("规则集页面区分远程来源和陈旧快照", async () => {
+  it("规则集页面区分远程来源、末尾文件名、陈旧快照与刷新记录报表", async () => {
     const user = userEvent.setup();
     setMockAuthenticated(true);
     renderApp("/rule-sets");
     expect(await screen.findByRole("heading", { name: "规则集", level: 2 })).toBeInTheDocument();
     expect(await screen.findByText("domains")).toBeInTheDocument();
-    expect(screen.getByText("stale")).toBeInTheDocument();
+    expect(screen.getByText("domains.json")).toBeInTheDocument();
+    expect(screen.getByText("陈旧")).toBeInTheDocument();
     // 刷新列显示可感知单位，不再直接暴露后端的纳秒串。
     expect(screen.getByText("1 天")).toBeInTheDocument();
     expect(screen.queryByText("86400000000000ns")).toBeNull();
+    // 下方渲染刷新记录日志报表
+    expect(await screen.findByRole("heading", { name: "刷新记录", level: 3 })).toBeInTheDocument();
+    expect(await screen.findByText("远程拉取超时。")).toBeInTheDocument();
 
     await user.click(screen.getByLabelText("编辑规则集 domains"));
     const dialog = await screen.findByRole("dialog", { name: "编辑规则集" });
@@ -437,22 +479,20 @@ describe("application routes", () => {
     expect(screen.getByRole("heading", { name: "系统运行状态", level: 2 })).toBe(heading);
   });
 
-  it("系统运行状态把指标与运行信息放进同一条四列栅格", async () => {
+  it("系统运行状态以精简四卡呈现核心进程指标与服务端时区", async () => {
     setMockAuthenticated(true);
     renderApp("/system-runtime");
     expect(await screen.findByRole("heading", { name: "系统运行状态", level: 2 })).toBeInTheDocument();
 
     const metricList = await screen.findByRole("list", { name: "进程指标" });
-    // 四个同构格子：多出来的「采样时间」不再以 16px 双行日期混进 30px 数值格。
     expect(within(metricList).getAllByRole("listitem")).toHaveLength(4);
     expect(metricList).toHaveTextContent("运行时长");
-    expect(metricList).toHaveTextContent("自启动累计 2 小时 0 分钟");
-    expect(metricList).toHaveTextContent("进程 RSS，含映射页");
-    expect(metricList).toHaveTextContent("相对单核，1 秒采样窗口");
+    expect(metricList).toHaveTextContent("186.4 MB");
+    expect(metricList).toHaveTextContent("1.25%");
+    expect(metricList).toHaveTextContent("16 核");
 
     expect(screen.getByRole("group", { name: "启动时间" })).toHaveTextContent("2026/09/08 20:40:00 UTC");
     expect(screen.getByRole("group", { name: "采样时间" })).toHaveTextContent("2026/09/03 08:00:00 UTC");
-    expect(screen.getByRole("group", { name: "采样来源" })).toHaveTextContent("主实例进程");
   });
 
   it("系统运行状态呈现主机环境与数据面摘要", async () => {
@@ -467,15 +507,19 @@ describe("application routes", () => {
     expect(screen.getByRole("group", { name: "进程 ID" })).toHaveTextContent("4,242");
     expect(screen.getByRole("group", { name: "数据目录" })).toHaveTextContent("D:/Projects/Rust/fluxdns/_fluxdns");
 
-    expect(await screen.findByRole("group", { name: "监听入口" }))
-      .toHaveTextContent("2 个绑定 · UDP 127.0.0.1:15353 · DoH 127.0.0.1:18443");
+    const listenerRow = await screen.findByRole("group", { name: "监听入口" });
+    expect(listenerRow).toHaveTextContent("UDP 127.0.0.1:15353");
+    expect(listenerRow).toHaveTextContent("DoH 127.0.0.1:18443");
     expect(screen.getByRole("group", { name: "在线客户端" })).toHaveTextContent("2 个");
-    expect(screen.getByRole("group", { name: "DNS 缓存快照" })).toHaveTextContent("空闲 · 第 3 代 · 32 KB");
+    expect(screen.getByRole("group", { name: "DNS 缓存快照" })).toHaveTextContent("空闲");
+    expect(screen.getByRole("group", { name: "DNS 缓存快照" })).toHaveTextContent("第 3 代 · 32 KB");
     const revisionRow = screen.getByRole("group", { name: "配置版本" });
     expect(revisionRow).toHaveTextContent(configStateFixture.config_digest.slice(0, 12));
     expect(revisionRow).toHaveTextContent("已同步");
     expect(screen.queryByText(/需重启 FluxDNS 后生效/)).not.toBeInTheDocument();
-    expect(screen.getByRole("group", { name: "资源状态" })).toHaveTextContent("Hosts 1/2 就绪 · 规则集 1/2 就绪");
+    const resourceRow = screen.getByRole("group", { name: "资源状态" });
+    expect(resourceRow).toHaveTextContent("Hosts 1/2");
+    expect(resourceRow).toHaveTextContent("规则集 1/2");
   });
 
   it.each(["/system-runtime", "/system-settings"])("启动级变更只在运行状态页提示：%s", async (path) => {

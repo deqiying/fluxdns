@@ -1,5 +1,6 @@
 import type { ReactNode } from "react";
-import { Alert, Badge, Button, Flex, Typography } from "antd";
+import { useInRouterContext, useNavigate } from "react-router-dom";
+import { Alert, Button, Flex, Tooltip, Typography } from "antd";
 import { RefreshCw } from "lucide-react";
 import type { components } from "@/shared/api/generated-v2";
 import { ApiError, getSafeErrorMessage } from "@/shared/api/errors";
@@ -12,19 +13,19 @@ import {
   formatCount,
   formatEpochMillis,
   formatPercent,
-  formatUptime,
   formatUptimeClock,
 } from "@/shared/formatters";
-import { useDisplayedUptime, useProcessMetrics, useServiceMetrics, useSystemConfig } from "./hooks";
 import { useServerTimeZone } from "@/shared/time/TimeZoneContext";
+import { useDisplayedUptime, useProcessMetrics, useServiceMetrics, useSystemConfig } from "./hooks";
 import { MemoryAnalysisCard } from "./MemoryAnalysisCard";
+import { useMemoryAnalysis } from "./memory-hooks";
+import { formatMemoryBytes, measuredBytes, parseMemoryBytes } from "./memory-model";
 
 type Schemas = components["schemas"];
 type Unavailable = Schemas["Unavailable"];
 type ModuleRuntime = Schemas["ModuleRuntime"];
 type ListenerBinding = Extract<ModuleRuntime, { module: "listener" }>["bindings"][number];
 
-/** 传输类型按协议习惯写法呈现，不直接把枚举小写值渲染到页面。 */
 const transportLabels: Record<Schemas["Transport"], string> = { udp: "UDP", tcp: "TCP", doh: "DoH" };
 
 const restartLabels: Record<Schemas["SystemConfigRead"]["restart_required"][number], string> = {
@@ -41,32 +42,37 @@ const cacheStateLabels: Record<Schemas["CacheSnapshotStatus"]["state"], string> 
   failed: "失败",
 };
 
-/** 进程指标的 4 个同构格子：标签、数值、口径说明固定三段，跨列基线对齐。 */
-function MetricCell({ label, value, note }: { label: string; value: ReactNode; note: string }) {
+function KpiCard({
+  label,
+  value,
+  sub,
+  tone,
+  subLabel,
+}: {
+  label: string;
+  value: ReactNode;
+  sub?: ReactNode;
+  tone: "blue" | "teal" | "indigo" | "amber";
+  subLabel?: string;
+}) {
   return (
-    <div className="system-metric-cell" role="listitem">
-      <span className="system-metric-label">{label}</span>
-      <div className="system-metric-value">{value}</div>
-      <span className="system-metric-note">{note}</span>
+    <div className={`fx-sys-kpi fx-sys-kpi-${tone}`} role="listitem">
+      <span className="fx-sys-kpi-label">{label}</span>
+      <div className="fx-sys-kpi-val fx-mono">{value}</div>
+      {sub ? (
+        <span className="fx-sys-kpi-sub" role={subLabel ? "group" : undefined} aria-label={subLabel}>
+          {sub}
+        </span>
+      ) : null}
     </div>
   );
 }
 
-/** 运行信息行与上方指标格共用同一条列分界，时间与版本不再另起一行表头。 */
-function InfoCell({ label, value }: { label: string; value: ReactNode }) {
+function KvRow({ label, children }: { label: string; children: ReactNode }) {
   return (
-    <div className="system-info-cell" role="group" aria-label={label}>
-      <span className="system-info-label">{label}</span>
-      <span className="system-info-value">{value}</span>
-    </div>
-  );
-}
-
-function DetailRow({ label, children }: { label: string; children: ReactNode }) {
-  return (
-    <div className="system-detail-row" role="group" aria-label={label}>
-      <span className="system-detail-label">{label}</span>
-      <span className="system-detail-value">{children}</span>
+    <div className="fx-kv-row" role="group" aria-label={label}>
+      <span className="fx-kv-k">{label}</span>
+      <span className="fx-kv-v">{children}</span>
     </div>
   );
 }
@@ -81,37 +87,42 @@ function measurementValue<T extends number | string>(
   return format(measurement.value);
 }
 
-/**
- * 次级卡片读取失败时保留契约错误码、安全诊断和请求 ID；加载中返回 null，
- * 不把「还没返回」渲染成「不可用」。
- */
 function failureValue(isError: boolean, error: unknown): ReactNode {
-  return isError ? <InlineUnavailable reasonCode={`${error instanceof ApiError ? `${error.code}；` : ""}${getSafeErrorMessage(error)}`} /> : null;
+  return isError
+    ? <InlineUnavailable reasonCode={`${error instanceof ApiError ? `${error.code}；` : ""}${getSafeErrorMessage(error)}`} />
+    : null;
 }
 
 function hostText(value: string | null | undefined): ReactNode {
   return value ? value : <InlineUnavailable />;
 }
 
-function bindingLabel(binding: ListenerBinding): string {
-  const transports = transportLabels[binding.transport];
-  const accepting = binding.accepting ? "" : "（暂停接受）";
-  return `${transports} ${binding.address}:${binding.port}${accepting}`;
-}
-
-/** 资源就绪概览：没有配置该模块时返回 null，避免用 0/0 冒充正常状态。 */
-function readySummary(runtime: ModuleRuntime[] | undefined): string | null {
+function readyFraction(runtime: ModuleRuntime[] | undefined): { ready: number; total: number } | null {
   const conditions = (runtime ?? []).flatMap((item) => ("condition" in item ? [item.condition] : []));
   if (conditions.length === 0) return null;
-  const ready = conditions.filter((condition) => condition === "ready").length;
-  return `${ready}/${conditions.length} 就绪`;
+  return {
+    ready: conditions.filter((condition) => condition === "ready").length,
+    total: conditions.length,
+  };
 }
 
 export function SystemPage() {
+  const inRouter = useInRouterContext();
+  if (inRouter) return <SystemPageInRouter />;
+  return <SystemPageContent navigate={() => {}} />;
+}
+
+function SystemPageInRouter() {
+  const navigate = useNavigate();
+  return <SystemPageContent navigate={(path) => void navigate(path)} />;
+}
+
+function SystemPageContent({ navigate }: { navigate: (path: string) => void }) {
   const { timeZone } = useServerTimeZone();
   const metricsQuery = useProcessMetrics();
   const metrics = metricsQuery.data;
   const displayedUptime = useDisplayedUptime(metrics?.uptime_seconds, metricsQuery.dataUpdatedAt);
+  const memory = useMemoryAnalysis();
   const systemQuery = useSystemConfig();
   const stateQuery = useConfigState();
   const serviceQuery = useServiceMetrics();
@@ -120,7 +131,7 @@ export function SystemPage() {
   const hostsQuery = useConfigModule("hosts");
   const ruleSetsQuery = useConfigModule("rule_set");
 
-  const queries = [metricsQuery, systemQuery, stateQuery, serviceQuery, listenerQuery, dnsQuery, hostsQuery, ruleSetsQuery];
+  const queries = [metricsQuery, memory.query, systemQuery, stateQuery, serviceQuery, listenerQuery, dnsQuery, hostsQuery, ruleSetsQuery];
   const refreshing = queries.some((query) => query.isFetching);
   const refresh = () => {
     void Promise.all(queries.map((query) => query.refetch()));
@@ -135,55 +146,133 @@ export function SystemPage() {
   )[0];
   const state = stateQuery.data;
   const restartRequired = systemQuery.data?.restart_required ?? [];
-  const hostsSummary = readySummary(hostsQuery.data?.runtime);
-  const ruleSetSummary = readySummary(ruleSetsQuery.data?.runtime);
+  const hostsReady = readyFraction(hostsQuery.data?.runtime);
+  const rulesReady = readyFraction(ruleSetsQuery.data?.runtime);
 
-  const listenerValue = failureValue(listenerQuery.isError, listenerQuery.error) ?? (listenerQuery.data === undefined
-    ? "—"
-    : bindings.length === 0
-      ? "无监听绑定"
-      : `${bindings.length} 个绑定 · ${bindings.slice(0, 3).map(bindingLabel).join(" · ")}${
-          bindings.length > 3 ? ` · 另 ${bindings.length - 3} 个` : ""
-        }`);
+  // 从同进程内存快照补充峰值 RSS 与 Linux FD，避免跨卡片重复展示
+  const memoryData = memory.query.data
+    && metrics
+    && memory.query.data.process_id === metrics.host.process_id
+    && memory.query.data.started_at_ms === metrics.started_at_ms
+    ? memory.query.data
+    : undefined;
+  const peakRss = memoryData ? measuredBytes(memoryData.os.peak_rss_bytes) : null;
+  const openFdsRaw = memoryData?.snapshot?.modules
+    .find((m) => m.id === "connections")
+    ?.counters.find((c) => c.key === "open_fds")?.value;
+  const openFds = parseMemoryBytes(openFdsRaw);
 
-  const cacheValue = failureValue(dnsQuery.isError, dnsQuery.error) ?? (cacheSnapshot === undefined
-    ? "—"
-    : `${cacheStateLabels[cacheSnapshot.state]} · 第 ${cacheSnapshot.generation} 代${
-        cacheSnapshot.file_bytes === null ? "" : ` · ${formatBytes(cacheSnapshot.file_bytes)}`
-      }`);
+  const listenerValue = failureValue(listenerQuery.isError, listenerQuery.error) ?? (
+    listenerQuery.data === undefined
+      ? "—"
+      : bindings.length === 0
+        ? "无监听绑定"
+        : (
+          <span className="fx-sys-pill-group">
+            {bindings.slice(0, 4).map((b) => (
+              <span
+                key={`${b.transport}-${b.address}-${b.port}-${b.endpoint_name ?? ""}`}
+                className={`fx-pill fx-mono ${b.accepting ? "fx-pill-green" : "fx-pill-amber"}`}
+              >
+                {transportLabels[b.transport]} {b.address}:{b.port}
+              </span>
+            ))}
+            {bindings.length > 4 ? <span className="fx-pill fx-mono">+{bindings.length - 4}</span> : null}
+          </span>
+        )
+  );
 
-  const revisionValue = failureValue(stateQuery.isError, stateQuery.error) ?? (state === undefined ? "—" : (
-    <Flex align="center" gap={8} wrap>
-      <Typography.Text code>{state.config_digest.slice(0, 12)}</Typography.Text>
-      <ConfigSyncBadge state={state} />
-    </Flex>
-  ));
+  const cacheValue = failureValue(dnsQuery.isError, dnsQuery.error) ?? (
+    cacheSnapshot === undefined
+      ? "—"
+      : (
+        <span className="fx-sys-inline-val">
+          <span className={`fx-pill ${cacheSnapshot.state === "failed" ? "fx-pill-rose" : "fx-pill-muted"}`}>
+            {cacheStateLabels[cacheSnapshot.state]}
+          </span>
+          <span className="fx-mono">
+            第 {cacheSnapshot.generation} 代
+            {cacheSnapshot.file_bytes === null ? "" : ` · ${formatBytes(cacheSnapshot.file_bytes)}`}
+          </span>
+        </span>
+      )
+  );
 
-  const resourceValue = failureValue(hostsQuery.isError || ruleSetsQuery.isError, hostsQuery.error ?? ruleSetsQuery.error)
-    ?? ([hostsSummary ? `Hosts ${hostsSummary}` : null, ruleSetSummary ? `规则集 ${ruleSetSummary}` : null]
-      .filter((item): item is string => item !== null)
-      .join(" · ") || "—");
+  const revisionValue = failureValue(stateQuery.isError, stateQuery.error) ?? (
+    state === undefined ? "—" : (
+      <span className="fx-sys-inline-val">
+        <Typography.Text code>{state.config_digest.slice(0, 12)}</Typography.Text>
+        <ConfigSyncBadge state={state} />
+      </span>
+    )
+  );
 
-  const onlineClientsValue = failureValue(serviceQuery.isError, serviceQuery.error) ?? (serviceQuery.data === undefined
-    ? "—"
-    : measurementValue(serviceQuery.data.online_clients, (value) => `${formatCount(value)} 个`));
+  const resourceValue = failureValue(hostsQuery.isError || ruleSetsQuery.isError, hostsQuery.error ?? ruleSetsQuery.error) ?? (
+    hostsReady === null && rulesReady === null ? "—" : (
+      <span className="fx-sys-pill-group">
+        {hostsReady ? (
+          <Button
+            size="small"
+            className={hostsReady.ready < hostsReady.total ? "fx-sys-res-warn" : undefined}
+            onClick={() => navigate("/hosts")}
+          >
+            Hosts {hostsReady.ready}/{hostsReady.total}
+          </Button>
+        ) : null}
+        {rulesReady ? (
+          <Button
+            size="small"
+            className={rulesReady.ready < rulesReady.total ? "fx-sys-res-warn" : undefined}
+            onClick={() => navigate("/rule-sets")}
+          >
+            规则集 {rulesReady.ready}/{rulesReady.total}
+          </Button>
+        ) : null}
+      </span>
+    )
+  );
 
-  const workPathValue = failureValue(systemQuery.isError, systemQuery.error)
-    ?? (systemQuery.data === undefined ? "—" : <Typography.Text code>{systemQuery.data.work_path}</Typography.Text>);
+  const onlineClientsValue = failureValue(serviceQuery.isError, serviceQuery.error) ?? (
+    serviceQuery.data === undefined
+      ? "—"
+      : measurementValue(serviceQuery.data.online_clients, (value) => `${formatCount(value)} 个`)
+  );
+
+  const workPathValue = failureValue(systemQuery.isError, systemQuery.error) ?? (
+    systemQuery.data === undefined ? "—" : <Typography.Text code>{systemQuery.data.work_path}</Typography.Text>
+  );
+
+  const acceptingCount = bindings.filter((b) => b.accepting).length;
 
   return (
     <PageFrame
       title="系统运行状态"
       actions={(
-        <Flex align="center" gap={12}>
-          <Button icon={<RefreshCw size={15} />} loading={refreshing} onClick={refresh}>
+        <Flex align="center" gap={10} wrap>
+          {metrics ? (
+            <>
+              <Tooltip title={`采样时间：${formatEpochMillis(metrics.sampled_at_ms, timeZone)}`}>
+                <span className="fx-pill fx-pill-green fx-sys-status-dot">运行中</span>
+              </Tooltip>
+              <span className="fx-sys-version fx-mono">{metrics.version}</span>
+              <span className="fx-sys-sample-time fx-mono" role="group" aria-label="采样时间">
+                {formatEpochMillis(metrics.sampled_at_ms, timeZone)}
+              </span>
+            </>
+          ) : null}
+          <Button icon={<RefreshCw size={14} />} loading={refreshing} onClick={refresh}>
             刷新
           </Button>
         </Flex>
       )}
     >
       {restartRequired.length > 0 ? (
-        <Alert type="warning" showIcon title={`以下配置已修改，需重启 FluxDNS 后生效：${restartRequired.map((component) => restartLabels[component]).join("、")}`} />
+        <Alert
+          className="fx-sys-restart-alert"
+          type="warning"
+          showIcon
+          title={`以下配置已修改，需重启 FluxDNS 后生效：${restartRequired.map((component) => restartLabels[component]).join("、")}`}
+        />
       ) : null}
       <PageState
         loading={metricsQuery.isLoading}
@@ -192,76 +281,74 @@ export function SystemPage() {
         onRetry={() => void refresh()}
       />
       {metrics ? (
-        <div className="system-runtime-sections">
-          <section className="system-runtime-card" aria-labelledby="system-runtime-metrics-title">
-            <div className="system-runtime-card-head">
-              <Flex justify="space-between" align="center" gap={16} wrap>
-                <Typography.Title id="system-runtime-metrics-title" level={4}>进程指标</Typography.Title>
-                <Badge status="success" text="运行中" />
-              </Flex>
-            </div>
-            <div className="system-metric-grid" role="list" aria-label="进程指标">
-              <MetricCell
-                label="运行时长"
-                value={displayedUptime === undefined
-                  ? <InlineUnavailable reasonCode="invalid_sample" />
-                  : formatUptimeClock(displayedUptime)}
-                note={displayedUptime === undefined ? "自启动累计时间暂不可用" : `自启动累计 ${formatUptime(displayedUptime)}`}
-              />
-              <MetricCell
-                label="常驻内存"
-                value={measurementValue(metrics.rss_bytes, formatBytes)}
-                note="进程 RSS，含映射页"
-              />
-              <MetricCell
-                label="CPU"
-                value={measurementValue(metrics.cpu_percent, formatPercent)}
-                note="相对单核，1 秒采样窗口"
-              />
-              <MetricCell
-                label="线程数"
-                value={measurementValue(metrics.threads, formatCount)}
-                note="含运行时工作线程"
-              />
-            </div>
-            <div className="system-info-row">
-              <InfoCell label="版本" value={metrics.version} />
-              <InfoCell label="启动时间" value={formatEpochMillis(metrics.started_at_ms, timeZone)} />
-              <InfoCell label="采样时间" value={formatEpochMillis(metrics.sampled_at_ms, timeZone)} />
-              <InfoCell label="采样来源" value="主实例进程" />
-            </div>
-          </section>
+        <div className="fx-sys-stack">
+          <div className="fx-sys-kpi-grid" role="list" aria-label="进程指标">
+            <KpiCard
+              tone="blue"
+              label="运行时长"
+              value={displayedUptime === undefined
+                ? <InlineUnavailable reasonCode="invalid_sample" />
+                : formatUptimeClock(displayedUptime)}
+              sub={formatEpochMillis(metrics.started_at_ms, timeZone)}
+              subLabel="启动时间"
+            />
+            <KpiCard
+              tone="teal"
+              label="常驻内存"
+              value={measurementValue(metrics.rss_bytes, formatBytes)}
+              sub={peakRss !== null ? `峰值 ${formatMemoryBytes(peakRss)}` : undefined}
+            />
+            <KpiCard
+              tone="indigo"
+              label="CPU"
+              value={measurementValue(metrics.cpu_percent, formatPercent)}
+              sub={host ? `${formatCount(host.logical_cores)} 核` : undefined}
+            />
+            <KpiCard
+              tone="amber"
+              label="线程数"
+              value={measurementValue(metrics.threads, formatCount)}
+              sub={openFds !== null ? `${openFds.toLocaleString("zh-CN")} FD` : undefined}
+            />
+          </div>
 
           <MemoryAnalysisCard processId={metrics.host.process_id} startedAtMs={metrics.started_at_ms} />
 
-          <div className="system-detail-grid">
-            <section className="system-detail-card" aria-labelledby="system-runtime-host-title">
-              <div className="system-detail-card-head">
-                <Typography.Title id="system-runtime-host-title" level={4}>运行环境</Typography.Title>
+          <div className="fx-card-grid">
+            <section className="fx-card" aria-labelledby="system-runtime-host-title">
+              <div className="fx-card-head">
+                <h3 id="system-runtime-host-title">运行环境</h3>
               </div>
-              <div className="system-detail-rows">
-                <DetailRow label="操作系统">{hostText(host?.os)}</DetailRow>
-                <DetailRow label="内核 / 构建版本">{hostText(host?.kernel)}</DetailRow>
-                <DetailRow label="CPU 架构">
+              <KvRow label="操作系统">{hostText(host?.os)}</KvRow>
+              <KvRow label="内核 / 构建版本"><span className="fx-mono">{hostText(host?.kernel)}</span></KvRow>
+              <KvRow label="CPU 架构">
+                <span className="fx-mono">
                   {host ? `${host.arch} · ${formatCount(host.logical_cores)} 逻辑核心` : "—"}
-                </DetailRow>
-                <DetailRow label="主机名">{hostText(host?.hostname)}</DetailRow>
-                <DetailRow label="进程 ID">{host ? formatCount(host.process_id) : "—"}</DetailRow>
-                <DetailRow label="数据目录">{workPathValue}</DetailRow>
-              </div>
+                </span>
+              </KvRow>
+              <KvRow label="主机名">
+                <span className="fx-sys-inline-val fx-mono">
+                  {hostText(host?.hostname)}
+                  {host ? <span className="fx-sys-pid" role="group" aria-label="进程 ID">PID {formatCount(host.process_id)}</span> : null}
+                </span>
+              </KvRow>
+              <KvRow label="数据目录">{workPathValue}</KvRow>
             </section>
 
-            <section className="system-detail-card" aria-labelledby="system-runtime-dataplane-title">
-              <div className="system-detail-card-head">
-                <Typography.Title id="system-runtime-dataplane-title" level={4}>数据面摘要</Typography.Title>
+            <section className="fx-card" aria-labelledby="system-runtime-dataplane-title">
+              <div className="fx-card-head">
+                <h3 id="system-runtime-dataplane-title">数据面摘要</h3>
+                {bindings.length > 0 ? (
+                  <span className={`fx-pill ${acceptingCount === bindings.length ? "fx-pill-green" : "fx-pill-amber"}`}>
+                    {acceptingCount}/{bindings.length} 就绪
+                  </span>
+                ) : null}
               </div>
-              <div className="system-detail-rows">
-                <DetailRow label="监听入口">{listenerValue}</DetailRow>
-                <DetailRow label="在线客户端">{onlineClientsValue}</DetailRow>
-                <DetailRow label="DNS 缓存快照">{cacheValue}</DetailRow>
-                <DetailRow label="配置版本">{revisionValue}</DetailRow>
-                <DetailRow label="资源状态">{resourceValue}</DetailRow>
-              </div>
+              <KvRow label="监听入口">{listenerValue}</KvRow>
+              <KvRow label="在线客户端"><span className="fx-mono">{onlineClientsValue}</span></KvRow>
+              <KvRow label="DNS 缓存快照">{cacheValue}</KvRow>
+              <KvRow label="配置版本">{revisionValue}</KvRow>
+              <KvRow label="资源状态">{resourceValue}</KvRow>
             </section>
           </div>
         </div>

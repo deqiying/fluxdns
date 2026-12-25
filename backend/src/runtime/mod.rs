@@ -3,6 +3,7 @@
 mod bind;
 mod coordinator;
 mod prepared;
+mod refresh_history;
 mod snapshot;
 mod supervisor;
 mod system_clock;
@@ -17,6 +18,11 @@ pub use coordinator::{
 pub(crate) use coordinator::{CacheFinalizerShutdownSummary, ServiceActivationConflict};
 pub use prepared::{
     PreflightReport, PrepareError, PreparedRuntime, RefreshedResourceSnapshot, ResourceRefreshError,
+};
+pub use refresh_history::{
+    LastResourceRefresh, MAX_REFRESH_HISTORY_ENTRIES, RefreshConditionSnapshot,
+    RefreshHistoryModule, RefreshHistoryQueryResult, RefreshHistoryStatus, RefreshHistoryTrigger,
+    ResourceRefreshHistory, ResourceRefreshRecord,
 };
 pub use snapshot::{RuntimeSnapshot, RuntimeSnapshotSummary};
 pub use supervisor::{

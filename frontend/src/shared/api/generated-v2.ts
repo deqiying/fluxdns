@@ -351,6 +351,23 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/diagnostics/outbound-test": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** @description 有界主动探测已配置的 SOCKS5 代理出口连通性与端到端延迟（5s 超时、预设白名单目标、并发与频次限流），不泄露代理凭据。 */
+        post: operations["testOutbound"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/resources/refresh": {
         parameters: {
             query?: never;
@@ -362,6 +379,23 @@ export interface paths {
         put?: never;
         /** @description 手动触发指定或全部 Hosts / 规则集资源刷新，复用后台防重入锁。 */
         post: operations["refreshResources"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/resources/refresh-logs": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** @description 查询进程内有界资源刷新记录报表（最多保留 200 条，跨热重载保留）。 */
+        get: operations["listResourceRefreshLogs"];
+        put?: never;
+        post?: never;
         delete?: never;
         options?: never;
         head?: never;
@@ -1257,6 +1291,51 @@ export interface components {
             tested_at_ms: components["schemas"]["SafeInteger"];
             items: components["schemas"]["UpstreamProbeItem"][];
         };
+        /** @enum {string} */
+        OutboundProbeTarget: "cloudflare_204" | "gstatic_204" | "cloudflare_doh";
+        OutboundTestRequest: {
+            outbound_names?: components["schemas"]["Name"][];
+            target?: components["schemas"]["OutboundProbeTarget"];
+        };
+        OutboundProbeItem: {
+            name: components["schemas"]["Name"];
+            /** @enum {string} */
+            status: "ok" | "timeout" | "error";
+            rtt_ms: components["schemas"]["SafeInteger"] | null;
+            http_status: number | null;
+            diagnostic?: components["schemas"]["Diagnostic"];
+        };
+        OutboundTestResult: {
+            target: components["schemas"]["OutboundProbeTarget"];
+            tested_at_ms: components["schemas"]["SafeInteger"];
+            items: components["schemas"]["OutboundProbeItem"][];
+        };
+        /** @enum {string} */
+        ResourceRefreshStatus: "succeeded" | "not_modified" | "failed" | "fallback" | "never" | "not_applicable";
+        /** @enum {string} */
+        ResourceRefreshTrigger: "scheduled" | "manual" | "startup";
+        ResourceRefreshLogEntry: {
+            id: components["schemas"]["DecimalU64"];
+            name: components["schemas"]["Name"];
+            /** @enum {string} */
+            source_type: "const" | "file" | "remote";
+            trigger: components["schemas"]["ResourceRefreshTrigger"];
+            /** @enum {string} */
+            status: "succeeded" | "not_modified" | "failed" | "fallback";
+            occurred_at_ms: components["schemas"]["SafeInteger"];
+            duration_ms: components["schemas"]["SafeInteger"];
+            /** @enum {string} */
+            condition_after: "ready" | "stale" | "failed" | "unavailable";
+            item_count: components["schemas"]["SafeInteger"] | null;
+            diagnostic?: components["schemas"]["Diagnostic"];
+        };
+        ResourceRefreshLogsResult: {
+            /** @enum {string} */
+            module: "hosts" | "rule_set";
+            total_succeeded: number;
+            total_failed: number;
+            items: components["schemas"]["ResourceRefreshLogEntry"][];
+        };
         ResourceRefreshRequest: {
             /** @enum {string} */
             module: "hosts" | "rule_set";
@@ -1296,6 +1375,10 @@ export interface components {
             last_updated_at_ms: components["schemas"]["SafeInteger"] | null;
             next_update_at_ms: components["schemas"]["SafeInteger"] | null;
             error: components["schemas"]["ErrorCode"] | null;
+            last_refresh_status?: components["schemas"]["ResourceRefreshStatus"];
+            last_refresh_at_ms?: components["schemas"]["SafeInteger"] | null;
+            consecutive_failures?: number;
+            last_refresh_diagnostic?: components["schemas"]["Diagnostic"] | null;
         } | {
             /** @constant */
             module: "dns";
@@ -2277,6 +2360,31 @@ export interface operations {
             default: components["responses"]["Error"];
         };
     };
+    testOutbound: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["OutboundTestRequest"];
+            };
+        };
+        responses: {
+            /** @description 逐代理出口的连通性、延迟与脱敏诊断 */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["OutboundTestResult"];
+                };
+            };
+            default: components["responses"]["Error"];
+        };
+    };
     refreshResources: {
         parameters: {
             query?: never;
@@ -2297,6 +2405,32 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["ResourceRefreshResult"];
+                };
+            };
+            default: components["responses"]["Error"];
+        };
+    };
+    listResourceRefreshLogs: {
+        parameters: {
+            query: {
+                module: "hosts" | "rule_set";
+                name?: components["schemas"]["Name"];
+                status?: "all" | "failed";
+                limit?: number;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description 资源刷新历史日志与计数摘要 */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ResourceRefreshLogsResult"];
                 };
             };
             default: components["responses"]["Error"];

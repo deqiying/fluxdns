@@ -2349,6 +2349,12 @@ async fn run_resource_refresh_loop(
             };
         };
         if decision.is_due() {
+            let started = Instant::now();
+            let prev_hash = runtime
+                .snapshot()
+                .resources()
+                .lookup(&resource)
+                .map(|snap| snap.content_hash().to_owned());
             let deadline = Deadline::new(Instant::now() + RESOURCE_REFRESH_TIMEOUT);
             match coordinator
                 .refresh_resource_if_current(
@@ -2361,6 +2367,38 @@ async fn run_resource_refresh_loop(
                 .await
             {
                 Ok(snapshot) => {
+                    let duration_ms =
+                        started.elapsed().as_millis().min(u128::from(u64::MAX)) as u64;
+                    let (module, source_type, new_hash, item_count) = match &snapshot {
+                        RefreshedResourceSnapshot::Hosts(snap) => (
+                            crate::runtime::RefreshHistoryModule::Hosts,
+                            snap.source_kind(),
+                            snap.content_hash(),
+                            Some(snap.compiled().record_count() as u64),
+                        ),
+                        RefreshedResourceSnapshot::RuleSet(snap) => (
+                            crate::runtime::RefreshHistoryModule::RuleSet,
+                            snap.source_kind(),
+                            snap.content_hash(),
+                            Some(snap.compiled().rule_count() as u64),
+                        ),
+                    };
+                    let status = if prev_hash.as_deref() == Some(new_hash) {
+                        crate::runtime::RefreshHistoryStatus::NotModified
+                    } else {
+                        crate::runtime::RefreshHistoryStatus::Succeeded
+                    };
+                    coordinator.refresh_history().record_attempt(
+                        module,
+                        resource.as_str().to_owned(),
+                        source_type,
+                        crate::runtime::RefreshHistoryTrigger::Scheduled,
+                        status,
+                        duration_ms,
+                        crate::runtime::RefreshConditionSnapshot::Ready,
+                        item_count,
+                        None,
+                    );
                     if let Some(telemetry) = &telemetry {
                         publish_component_health(
                             telemetry,
@@ -2388,7 +2426,58 @@ async fn run_resource_refresh_loop(
                     return Err(TaskError::Cancelled);
                 }
                 Err(ResourceRefreshCoordinatorError::Resource(error)) => {
+                    let duration_ms =
+                        started.elapsed().as_millis().min(u128::from(u64::MAX)) as u64;
                     let diagnostic = error.diagnostic();
+                    let cfg = runtime.snapshot().config();
+                    let (module, source_type) = cfg
+                        .rule_sets
+                        .iter()
+                        .find_map(|rs| match rs {
+                            crate::config::resolve::ResolvedRuleSet::File { id, .. }
+                                if id == &resource =>
+                            {
+                                Some((
+                                    crate::runtime::RefreshHistoryModule::RuleSet,
+                                    crate::resource::ResourceSourceKind::File,
+                                ))
+                            }
+                            crate::config::resolve::ResolvedRuleSet::Remote { id, .. }
+                                if id == &resource =>
+                            {
+                                Some((
+                                    crate::runtime::RefreshHistoryModule::RuleSet,
+                                    crate::resource::ResourceSourceKind::Remote,
+                                ))
+                            }
+                            _ => None,
+                        })
+                        .unwrap_or((
+                            crate::runtime::RefreshHistoryModule::Hosts,
+                            crate::resource::ResourceSourceKind::File,
+                        ));
+                    let condition_after = runtime.snapshot().resources().lookup(&resource).map_or(
+                        crate::runtime::RefreshConditionSnapshot::Unavailable,
+                        |snap| match snap.stale_status() {
+                            crate::resource::ResourceStaleStatus::Fresh => {
+                                crate::runtime::RefreshConditionSnapshot::Ready
+                            }
+                            crate::resource::ResourceStaleStatus::Stale => {
+                                crate::runtime::RefreshConditionSnapshot::Stale
+                            }
+                        },
+                    );
+                    coordinator.refresh_history().record_attempt(
+                        module,
+                        resource.as_str().to_owned(),
+                        source_type,
+                        crate::runtime::RefreshHistoryTrigger::Scheduled,
+                        crate::runtime::RefreshHistoryStatus::Failed,
+                        duration_ms,
+                        condition_after,
+                        None,
+                        Some(diagnostic.clone()),
+                    );
                     if let Some(telemetry) = &telemetry {
                         publish_component_health(
                             telemetry,

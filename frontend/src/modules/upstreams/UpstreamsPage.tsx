@@ -11,8 +11,10 @@ import { InfoTip } from "@/shared/components/InfoTip";
 import { PageFrame } from "@/shared/components/PageFrame";
 import { PageState } from "@/shared/components/PageState";
 import { SafeDeleteModal } from "@/shared/components/SafeDeleteModal";
+import { StructuredHostsEditor } from "@/shared/components/StructuredHostsEditor";
 import { normalizeDuration } from "@/shared/config/form-values";
 import { useConfigSave, useConfigModule, useConfigState } from "@/shared/config/hooks";
+import { summarizeHostsContent } from "@/shared/config/hosts-editor-model";
 import { hostsJsonError } from "./hosts-json";
 
 type Schemas = components["schemas"];
@@ -206,6 +208,7 @@ export function UpstreamsPage() {
       ) : null}
       <ConfigFormDrawer
         open={editing !== null}
+        layout={formType === "hosts" || formType === "group" ? "wide" : "default"}
         title={editing === "create-group" ? "添加上游组" : editing === "create-upstream" ? "添加上游" : "编辑上游"}
         onDelete={editing && typeof editing !== "string" ? () => setDeleting(editing.name) : undefined}
         dirty={dirty}
@@ -294,7 +297,7 @@ function WeightBar({ members }: { members: Member[] }) {
 }
 
 function HostsFields() {
-  const format = Form.useWatch("format");
+  const format = (Form.useWatch("format") as "hosts" | "json" | undefined) ?? "hosts";
   return (
     <>
       <Form.Item name="format" label="Hosts 格式" rules={[{ required: true }]}><Select options={[{ label: "Hosts 行格式", value: "hosts" }, { label: "JSON", value: "json" }]} /></Form.Item>
@@ -326,13 +329,7 @@ function HostsFields() {
           }),
         ]}
       >
-        <Input.TextArea
-          autoSize={{ minRows: 7, maxRows: 16 }}
-          spellCheck={false}
-          placeholder={format === "json"
-            ? '{\n  "first.example": { "A": ["192.0.2.1"] },\n  "second.example": { "AAAA": ["2001:db8::1"] }\n}'
-            : "192.0.2.1 example.test"}
-        />
+        <StructuredHostsEditor format={format} />
       </Form.Item>
     </>
   );
@@ -362,7 +359,7 @@ function MemberList({ name, label, options, form }: { name: "upstreams" | "fallb
 }
 
 function upstreamSummary(value: Upstream): string {
-  if (value.type === "hosts") return `${value.format.toUpperCase()} · ${value.hosts.split(/\r?\n/).filter(Boolean).length} 行`;
+  if (value.type === "hosts") return `${value.format.toUpperCase()} · ${summarizeHostsContent(value.hosts, value.format)}`;
   if (value.type === "doh") return value.address;
   return `${value.upstreams.length} 个成员 · ${value.upstream_mode}`;
 }

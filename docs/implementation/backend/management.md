@@ -31,6 +31,8 @@
 > 2026-12-24 WebUI 配套 API 增量核对：新增列表项安全删除（`config::change` `Delete` + `writer::items` 空列表写回）、模块入站引用反查 `ConfigRead.inbound_references`、`GET /api/v2/config/summary`、`GET /api/v2/service/overview`、`POST /api/v2/diagnostics/route-simulate`、`POST /api/v2/diagnostics/upstream-test`、`POST /api/v2/resources/refresh` 与 `POST /api/v2/auth/change-password`；本轮完成 Rust 全量测试、Clippy、OpenAPI 契约测试与 `webui-embed` 构建，未做独立 live 进程/浏览器联合验收。
 >
 > 2026-12-25 实时延迟、同页报表与 Docker 详情库无数据修复增量核对：`ServiceMetrics` 与 WS `metrics_delta` 新增客户端/上游平均响应时间、上游 60s/10m 请求数与成功率及逐秒延迟趋势；新增进程内有界 [`RealtimeAnalytics`](../../../backend/src/management/analytics.rs) 支撑 `GET /api/v2/service/overview` 在 `resolve_log` 关闭、无落盘或存储降级时的自动回退；`GET /api/v2/service/overview` 扩展支持 `window=1h|24h|7d|30d`、`top`、`client_group`、`domain_tab`，返回客户端/域名排行、时段分布与 QTYPE/RCODE 分布并修正上游聚合仅计入真实 `source = 'upstream'` 记录；[`detail_shards.rs`](../../../backend/src/storage/detail_shards.rs) 升级日分片锁为 `RwLock`、修复 Docker/NAS 挂载下误判父级符号链接与 `nlink != 1` 以及 WAL 只读打开失败问题，并增加启动可写探针与失败节流告警。
+>
+> 2026-12-25 资源刷新日志与代理出口测速增量核对：在 [`RuntimeCoordinator`](../../../backend/src/runtime/coordinator.rs) 挂接进程级有界 [`ResourceRefreshHistory`](../../../backend/src/runtime/refresh_history.rs)（上限 200 条，跨热重载保留、不改动统计 SQLite schema），统一记录定时/手动/启动回退结果并同步投影至 `ModuleRuntime`（`last_refresh_status`/`last_refresh_at_ms`/`consecutive_failures`/`last_refresh_diagnostic`）与新增 `GET /api/v2/resources/refresh-logs`；新增 `POST /api/v2/diagnostics/outbound-test`（受 Bearer、Origin 与 `DiagnosticsGuard` 保护，仅接受已配置代理名称与服务端白名单探测目标预设，5s 超时、返回脱敏诊断与端到端延迟）。
 
 ## 入口与生命周期
 

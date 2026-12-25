@@ -34,30 +34,33 @@ describe("MemoryAnalysisCard", () => {
     expect(await screen.findByRole("rowheader", { name: /规则索引/ })).toBeInTheDocument();
     expect(posts).toBe(1);
     expect(client.getQueryData<MemoryAnalysis>(memoryAnalysisKey)?.snapshot?.snapshot_id).toBe("1");
-    const cache = screen.getByRole("rowheader", { name: "DNS 响应缓存" }).closest("tr")!;
+    const cache = screen.getByRole("rowheader", { name: /DNS 响应缓存/ }).closest("tr")!;
     expect(within(cache).getByText("0.3 MiB")).toBeInTheDocument();
-    expect(cache).toHaveTextContent("已知载荷 · 非完整内存");
-    expect(cache).toHaveTextContent("有效条目：980（计数）");
-    expect(cache).toHaveTextContent("乐观缓存（过期可用）：390（计数）");
-    expect(cache).toHaveTextContent("淘汰权重");
-    expect(cache).toHaveTextContent("计费字节，非内存");
-    expect(cache).toHaveTextContent("预算，非实占");
-    const sqlite = screen.getByRole("rowheader", { name: "SQLite 工作内存" }).closest("tr")!;
+    expect(cache).toHaveTextContent("载荷");
+    await user.click(screen.getByRole("button", { name: "展开 DNS 响应缓存 详情" }));
+    expect(screen.getByRole("table")).toHaveTextContent("有效条目：980（计数）");
+    expect(screen.getByRole("table")).toHaveTextContent("乐观缓存（过期可用）：390（计数）");
+    expect(screen.getByRole("table")).toHaveTextContent("淘汰权重");
+    expect(screen.getByRole("table")).toHaveTextContent("计费字节，非内存");
+    expect(screen.getByRole("table")).toHaveTextContent("预算，非实占");
+
+    const sqlite = screen.getByRole("rowheader", { name: /SQLite 工作内存/ }).closest("tr")!;
     expect(within(sqlite).getByText("2.0 MiB", { selector: ".memory-module-value" })).toBeInTheDocument();
-    expect(sqlite).toHaveTextContent("实测字节 · 引擎探针");
-    expect(sqlite).toHaveTextContent("SQLite 当前实占：2.0 MiB（实测字节）");
-    expect(sqlite).toHaveTextContent("明细租约预算：8（计数）");
-    const allocator = screen.getByRole("rowheader", { name: "分配器保留空间" }).closest("tr")!;
+    expect(sqlite).toHaveTextContent("实测");
+    await user.click(screen.getByRole("button", { name: "展开 SQLite 工作内存 详情" }));
+    expect(screen.getByRole("table")).toHaveTextContent("SQLite 当前实占：2.0 MiB（实测字节）");
+    expect(screen.getByRole("table")).toHaveTextContent("明细租约预算：8（计数）");
+
+    const allocator = screen.getByRole("rowheader", { name: /分配器保留空间/ }).closest("tr")!;
     expect(within(allocator).getByText("12.0 MiB", { selector: ".memory-module-value" })).toBeInTheDocument();
-    expect(allocator).toHaveTextContent("未归还空闲堆：6.0 MiB（实测字节）");
-    const connections = screen.getByRole("rowheader", { name: "连接与运行时句柄" }).closest("tr")!;
-    expect(connections).toHaveTextContent("活跃 TCP 会话：2（计数）");
-    expect(connections).toHaveTextContent("打开文件描述符：42（计数）");
-    const summary = screen.getByText("展开 2 个唯一索引");
-    // jsdom 不模拟 summary 的 Enter 默认动作；验证原生 details 点击展开，不另加自定义键盘行为。
-    await user.click(summary);
-    expect(summary.closest("details")).toHaveAttribute("open");
-    expect(within(summary.closest("details")!).getByText(/保留旧索引/)).toBeVisible();
+    expect(allocator).toHaveTextContent("未归还空闲堆 6.0 MiB");
+
+    const connections = screen.getByRole("rowheader", { name: /连接与运行时句柄/ }).closest("tr")!;
+    expect(connections).toHaveTextContent("活跃 TCP 会话 2");
+    expect(connections).toHaveTextContent("打开文件描述符 42");
+
+    await user.click(screen.getByRole("button", { name: "展开 规则索引 详情" }));
+    expect(screen.getByRole("table")).toHaveTextContent(/保留旧索引/);
   });
 
   it("非原子读数不一致时保留原值，降级而不画构成", async () => {
@@ -116,6 +119,7 @@ describe("MemoryAnalysisCard", () => {
   });
 
   it("部分不支持与全部不支持保持原因，未知 counter 安全显示原 key", async () => {
+    const user = userEvent.setup();
     const unavailable = { state: "unavailable", reason: "unsupported", observed_seconds: null } as const;
     const os = Object.fromEntries(Object.keys(memoryOsFixture).map((key) => [key, key === "sampled_at_ms" ? memoryOsFixture.sampled_at_ms : unavailable])) as unknown as MemoryAnalysis["os"];
     const snapshot = structuredClone(memorySnapshotFixture);
@@ -123,6 +127,7 @@ describe("MemoryAnalysisCard", () => {
     renderCard({ ...memoryAnalysisFixture, os, snapshot });
     expect(await screen.findByText("不支持", { selector: ".memory-status" })).toBeInTheDocument();
     expect(screen.queryByRole("img", { name: /^RSS 构成：/ })).not.toBeInTheDocument();
+    await user.click(screen.getByRole("button", { name: "展开 规则索引 详情" }));
     expect(screen.getByRole("table")).toHaveTextContent("future_counter：9,007,199,254,740,993");
     expect(screen.getAllByText(/不支持（unsupported）/).length).toBeGreaterThan(0);
   });

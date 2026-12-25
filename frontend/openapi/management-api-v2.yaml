@@ -32,7 +32,9 @@ x-implemented-operations:
   - getQueryDetail
   - simulateRoute
   - testUpstream
+  - testOutbound
   - refreshResources
+  - listResourceRefreshLogs
   - changePassword
   - issueWebSocketTicket
   - subscribeEvents
@@ -335,6 +337,18 @@ paths:
           description: 逐叶节点探测延迟与应答摘要
           content: {application/json: {schema: {$ref: "#/components/schemas/UpstreamTestResult"}}}
         default: {$ref: "#/components/responses/Error"}
+  /diagnostics/outbound-test:
+    post:
+      operationId: testOutbound
+      description: 有界主动探测已配置的 SOCKS5 代理出口连通性与端到端延迟（5s 超时、预设白名单目标、并发与频次限流），不泄露代理凭据。
+      requestBody:
+        required: true
+        content: {application/json: {schema: {$ref: "#/components/schemas/OutboundTestRequest"}}}
+      responses:
+        "200":
+          description: 逐代理出口的连通性、延迟与脱敏诊断
+          content: {application/json: {schema: {$ref: "#/components/schemas/OutboundTestResult"}}}
+        default: {$ref: "#/components/responses/Error"}
   /resources/refresh:
     post:
       operationId: refreshResources
@@ -346,6 +360,20 @@ paths:
         "200":
           description: 各目标资源的刷新状态与诊断
           content: {application/json: {schema: {$ref: "#/components/schemas/ResourceRefreshResult"}}}
+        default: {$ref: "#/components/responses/Error"}
+  /resources/refresh-logs:
+    get:
+      operationId: listResourceRefreshLogs
+      description: 查询进程内有界资源刷新记录报表（最多保留 200 条，跨热重载保留）。
+      parameters:
+        - {name: module, in: query, required: true, schema: {type: string, enum: [hosts, rule_set]}}
+        - {name: name, in: query, required: false, schema: {$ref: "#/components/schemas/Name"}}
+        - {name: status, in: query, required: false, schema: {type: string, enum: [all, failed]}}
+        - {name: limit, in: query, required: false, schema: {type: integer, minimum: 1, maximum: 200}}
+      responses:
+        "200":
+          description: 资源刷新历史日志与计数摘要
+          content: {application/json: {schema: {$ref: "#/components/schemas/ResourceRefreshLogsResult"}}}
         default: {$ref: "#/components/responses/Error"}
   /system/runtime:
     get:
@@ -1397,6 +1425,66 @@ components:
         qtype: {type: string, maxLength: 16}
         tested_at_ms: {$ref: "#/components/schemas/SafeInteger"}
         items: {type: array, maxItems: 8, items: {$ref: "#/components/schemas/UpstreamProbeItem"}}
+    OutboundProbeTarget:
+      type: string
+      enum: [cloudflare_204, gstatic_204, cloudflare_doh]
+    OutboundTestRequest:
+      type: object
+      additionalProperties: false
+      properties:
+        outbound_names:
+          type: array
+          maxItems: 16
+          items: {$ref: "#/components/schemas/Name"}
+        target: {$ref: "#/components/schemas/OutboundProbeTarget"}
+    OutboundProbeItem:
+      type: object
+      additionalProperties: false
+      required: [name, status, rtt_ms, http_status]
+      properties:
+        name: {$ref: "#/components/schemas/Name"}
+        status: {type: string, enum: [ok, timeout, error]}
+        rtt_ms: {oneOf: [{$ref: "#/components/schemas/SafeInteger"}, {type: "null"}]}
+        http_status: {oneOf: [{type: integer, minimum: 100, maximum: 599}, {type: "null"}]}
+        diagnostic: {$ref: "#/components/schemas/Diagnostic"}
+    OutboundTestResult:
+      type: object
+      additionalProperties: false
+      required: [target, tested_at_ms, items]
+      properties:
+        target: {$ref: "#/components/schemas/OutboundProbeTarget"}
+        tested_at_ms: {$ref: "#/components/schemas/SafeInteger"}
+        items: {type: array, maxItems: 16, items: {$ref: "#/components/schemas/OutboundProbeItem"}}
+    ResourceRefreshStatus:
+      type: string
+      enum: [succeeded, not_modified, failed, fallback, never, not_applicable]
+    ResourceRefreshTrigger:
+      type: string
+      enum: [scheduled, manual, startup]
+    ResourceRefreshLogEntry:
+      type: object
+      additionalProperties: false
+      required: [id, name, source_type, trigger, status, occurred_at_ms, duration_ms, condition_after, item_count]
+      properties:
+        id: {$ref: "#/components/schemas/DecimalU64"}
+        name: {$ref: "#/components/schemas/Name"}
+        source_type: {type: string, enum: [const, file, remote]}
+        trigger: {$ref: "#/components/schemas/ResourceRefreshTrigger"}
+        status: {type: string, enum: [succeeded, not_modified, failed, fallback]}
+        occurred_at_ms: {$ref: "#/components/schemas/SafeInteger"}
+        duration_ms: {$ref: "#/components/schemas/SafeInteger"}
+        condition_after: {type: string, enum: [ready, stale, failed, unavailable]}
+        item_count: {oneOf: [{$ref: "#/components/schemas/SafeInteger"}, {type: "null"}]}
+        diagnostic: {$ref: "#/components/schemas/Diagnostic"}
+    ResourceRefreshLogsResult:
+      type: object
+      additionalProperties: false
+      required: [module, total_succeeded, total_failed, items]
+      properties:
+        module: {type: string, enum: [hosts, rule_set]}
+        total_succeeded: {type: integer, minimum: 0}
+        total_failed: {type: integer, minimum: 0}
+        items: {type: array, maxItems: 200, items: {$ref: "#/components/schemas/ResourceRefreshLogEntry"}}
     ResourceRefreshRequest:
       type: object
       additionalProperties: false
@@ -1452,6 +1540,10 @@ components:
             last_updated_at_ms: {oneOf: [{$ref: "#/components/schemas/SafeInteger"}, {type: "null"}]}
             next_update_at_ms: {oneOf: [{$ref: "#/components/schemas/SafeInteger"}, {type: "null"}]}
             error: {oneOf: [{$ref: "#/components/schemas/ErrorCode"}, {type: "null"}]}
+            last_refresh_status: {$ref: "#/components/schemas/ResourceRefreshStatus"}
+            last_refresh_at_ms: {oneOf: [{$ref: "#/components/schemas/SafeInteger"}, {type: "null"}]}
+            consecutive_failures: {type: integer, minimum: 0}
+            last_refresh_diagnostic: {oneOf: [{$ref: "#/components/schemas/Diagnostic"}, {type: "null"}]}
         - type: object
           additionalProperties: false
           required: [module, snapshot]

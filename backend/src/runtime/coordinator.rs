@@ -18,6 +18,7 @@ use crate::resource::{ResourceScheduleDecision, ResourceSnapshot, RuleIndex};
 
 use super::bind::{BindError, BoundCandidate, BoundListenerSet, bind_prepared};
 use super::prepared::{PreparedRuntime, RefreshedResourceSnapshot, ResourceRefreshError};
+use super::refresh_history::ResourceRefreshHistory;
 use super::snapshot::RuntimeSnapshot;
 
 /// 已发布、可接收请求的运行时实例。
@@ -258,6 +259,9 @@ impl ServiceActivation<'_> {
         self.coordinator.register_runtime_core(&self.next);
         self.coordinator.register_runtime_owner(&self.next);
         self.coordinator.register_runtime_owner(&self.current);
+        self.coordinator
+            .refresh_history
+            .seed_missing_from_runtime(&self.next);
         self.current.begin_drain();
         self.coordinator.prune_finalizer_owners();
         Ok(Arc::clone(&self.next))
@@ -370,6 +374,7 @@ pub struct RuntimeCoordinator {
     runtime_owners: std::sync::Mutex<Vec<Arc<ActiveRuntime>>>,
     runtime_core_cell: Arc<RuntimeCoreCell>,
     cache_snapshot_owner: std::sync::Mutex<Option<Arc<CacheSnapshotOwner>>>,
+    refresh_history: ResourceRefreshHistory,
 }
 
 /// coordinator 汇总所有新旧 Runtime cache finalizer 的停机结果。
@@ -391,8 +396,12 @@ impl RuntimeCoordinator {
             runtime_owners: std::sync::Mutex::new(vec![Arc::clone(&active)]),
             runtime_core_cell: Arc::new(RuntimeCoreCell::default()),
             cache_snapshot_owner: std::sync::Mutex::new(None),
+            refresh_history: ResourceRefreshHistory::new(),
         };
         coordinator.register_runtime_core(&active);
+        coordinator
+            .refresh_history
+            .seed_missing_from_runtime(&active);
         coordinator
     }
 
@@ -406,9 +415,18 @@ impl RuntimeCoordinator {
             runtime_owners: std::sync::Mutex::new(vec![Arc::clone(&initial)]),
             runtime_core_cell: Arc::new(RuntimeCoreCell::default()),
             cache_snapshot_owner: std::sync::Mutex::new(None),
+            refresh_history: ResourceRefreshHistory::new(),
         };
         coordinator.register_runtime_core(&initial);
         coordinator
+            .refresh_history
+            .seed_missing_from_runtime(&initial);
+        coordinator
+    }
+
+    /// 进程级有界资源刷新记录，跨热重载保留。
+    pub fn refresh_history(&self) -> &ResourceRefreshHistory {
+        &self.refresh_history
     }
 
     fn register_runtime_core(&self, runtime: &Arc<ActiveRuntime>) {
@@ -784,6 +802,7 @@ impl RuntimeCoordinator {
             self.register_runtime_core(&next);
             self.register_runtime_owner(&next);
             self.register_runtime_owner(&current);
+            self.refresh_history.seed_missing_from_runtime(&next);
             current.begin_drain();
             self.prune_finalizer_owners();
             return Ok(next);
@@ -832,6 +851,7 @@ impl RuntimeCoordinator {
             self.register_runtime_core(&next);
             self.register_runtime_owner(&next);
             self.register_runtime_owner(&current);
+            self.refresh_history.seed_missing_from_runtime(&next);
             current.begin_drain();
             self.prune_finalizer_owners();
             return Ok(current);

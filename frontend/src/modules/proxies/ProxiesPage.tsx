@@ -1,9 +1,12 @@
 import { useEffect, useMemo, useState } from "react";
+import { useMutation } from "@tanstack/react-query";
 import {
+  App,
   Button,
   Form,
   Input,
   Segmented,
+  Select,
   Space,
   Table,
   Tag,
@@ -11,18 +14,25 @@ import {
   Typography,
   type TableColumnsType,
 } from "antd";
-import { Lock, Pencil, Plus, Search, Trash2 } from "lucide-react";
+import { Lock, Pencil, Plus, Search, Trash2, Zap } from "lucide-react";
 import type { components } from "@/shared/api/generated-v2";
+import {
+  testOutbound,
+  type OutboundProbeItem,
+  type OutboundProbeTarget,
+} from "@/shared/api/diagnostics";
+import { getSafeErrorMessage } from "@/shared/api/errors";
 import { ConfigFormDrawer } from "@/shared/components/ConfigFormDrawer";
 import { InfoTip } from "@/shared/components/InfoTip";
 import { PageFrame } from "@/shared/components/PageFrame";
 import { PageState } from "@/shared/components/PageState";
 import { SafeDeleteModal } from "@/shared/components/SafeDeleteModal";
 import { useConfigSave, useConfigModule, useConfigState } from "@/shared/config/hooks";
+import { formatEpochMillis } from "@/shared/formatters";
+import { useServerTimeZone } from "@/shared/time/TimeZoneContext";
 
 type Schemas = components["schemas"];
 type Outbound = Schemas["Outbound"];
-
 type SecretKind = "env" | "file" | "url";
 
 interface ProxyFormValues {
@@ -31,10 +41,26 @@ interface ProxyFormValues {
   secretValue: string;
 }
 
-/// 内联地址经服务端脱敏，密码位为占位符；用户不改动时后端会恢复原密码。
+interface StoredProbeResult {
+  item: OutboundProbeItem;
+  target: OutboundProbeTarget;
+  testedAtMs: number;
+}
+
 const REDACTED_PASSWORD = "FLUXDNS_REDACTED_SECRET";
 
-/// 把秘密来源引用规整成表单可编辑的 kind/值；脱敏内联值原样回填。
+const TARGET_OPTIONS: { label: string; value: OutboundProbeTarget }[] = [
+  { label: "Cloudflare 204", value: "cloudflare_204" },
+  { label: "Google 204", value: "gstatic_204" },
+  { label: "Cloudflare DoH", value: "cloudflare_doh" },
+];
+
+const targetLabels: Record<OutboundProbeTarget, string> = {
+  cloudflare_204: "Cloudflare 204",
+  gstatic_204: "Google 204",
+  cloudflare_doh: "Cloudflare DoH",
+};
+
 function secretRefOf(proxyUrl: Outbound["proxy_url"]): { kind: SecretKind; value: string } {
   if (typeof proxyUrl === "string") return { kind: "url", value: proxyUrl };
   if ("env" in proxyUrl) return { kind: "env", value: proxyUrl.env };
@@ -42,9 +68,22 @@ function secretRefOf(proxyUrl: Outbound["proxy_url"]): { kind: SecretKind; value
   return { kind: "url", value: proxyUrl.url };
 }
 
-const proxyFieldAliases = { proxy_url: "secretValue", "proxy_url.env": "secretValue", "proxy_url.file": "secretValue", "proxy_url.url": "secretValue" };
+function latencyColor(rttMs: number): string {
+  if (rttMs < 150) return "success";
+  if (rttMs < 450) return "warning";
+  return "error";
+}
+
+const proxyFieldAliases = {
+  proxy_url: "secretValue",
+  "proxy_url.env": "secretValue",
+  "proxy_url.file": "secretValue",
+  "proxy_url.url": "secretValue",
+};
 
 export function ProxiesPage() {
+  const { message } = App.useApp();
+  const { timeZone } = useServerTimeZone();
   const query = useConfigModule("outbound");
   const mutation = useConfigSave();
   const state = useConfigState();
@@ -53,13 +92,56 @@ export function ProxiesPage() {
   const [deleting, setDeleting] = useState<string | null>(null);
   const [dirty, setDirty] = useState(false);
   const [search, setSearch] = useState("");
-  const proxies = useMemo(() => query.data?.values.flatMap((item) =>
-    item.module === "outbound" ? [item.value] : []) ?? [], [query.data]);
+  const [probeTarget, setProbeTarget] = useState<OutboundProbeTarget>("cloudflare_204");
+  const [testingNames, setTestingNames] = useState<Set<string>>(() => new Set());
+  const [probeResults, setProbeResults] = useState<Record<string, StoredProbeResult>>({});
+
+  const proxies = useMemo(
+    () => query.data?.values.flatMap((item) => (item.module === "outbound" ? [item.value] : [])) ?? [],
+    [query.data],
+  );
   const inboundRefs = query.data?.inbound_references ?? [];
   const visible = proxies.filter((item) =>
     `${item.name} ${secretRefOf(item.proxy_url).value}`
       .toLocaleLowerCase()
-      .includes(search.trim().toLocaleLowerCase()));
+      .includes(search.trim().toLocaleLowerCase()),
+  );
+
+  const probeMutation = useMutation({
+    mutationFn: (names?: string[]) =>
+      testOutbound({
+        target: probeTarget,
+        ...(names && names.length > 0 ? { outbound_names: names } : {}),
+      }),
+    onMutate: (names) => {
+      const targets = names && names.length > 0 ? names : proxies.map((p) => p.name);
+      setTestingNames((prev) => {
+        const next = new Set(prev);
+        targets.forEach((name) => next.add(name));
+        return next;
+      });
+    },
+    onSuccess: (result) => {
+      setProbeResults((prev) => {
+        const next = { ...prev };
+        for (const item of result.items) {
+          next[item.name] = { item, target: result.target, testedAtMs: result.tested_at_ms };
+        }
+        return next;
+      });
+    },
+    onError: (error) => {
+      void message.error(getSafeErrorMessage(error));
+    },
+    onSettled: (_data, _error, names) => {
+      const targets = names && names.length > 0 ? names : proxies.map((p) => p.name);
+      setTestingNames((prev) => {
+        const next = new Set(prev);
+        targets.forEach((name) => next.delete(name));
+        return next;
+      });
+    },
+  });
 
   useEffect(() => {
     if (!editing) return;
@@ -78,8 +160,8 @@ export function ProxiesPage() {
   }, [editing, form]);
 
   const columns: TableColumnsType<Outbound> = [
-    { title: "名称", dataIndex: "name", width: 220, render: (value: string) => <Typography.Text strong>{value}</Typography.Text> },
-    { title: "类型", width: 100, render: () => <Tag>SOCKS5</Tag> },
+    { title: "名称", dataIndex: "name", width: 170, render: (value: string) => <Typography.Text strong>{value}</Typography.Text> },
+    { title: "类型", width: 88, render: () => <Tag className="fx-mono">SOCKS5</Tag> },
     {
       title: "SecretRef",
       render: (_, item) => {
@@ -101,8 +183,45 @@ export function ProxiesPage() {
       },
     },
     {
+      title: "出口状态 / 延迟",
+      width: 224,
+      render: (_, item) => {
+        if (testingNames.has(item.name)) {
+          return <Tag color="processing">测试中</Tag>;
+        }
+        const entry = probeResults[item.name];
+        if (!entry) return <Typography.Text type="secondary">—</Typography.Text>;
+        const { item: probe, target, testedAtMs } = entry;
+        const testedTime = formatEpochMillis(testedAtMs, timeZone);
+
+        if (probe.status === "ok" && probe.rtt_ms !== null) {
+          const tip = `${targetLabels[target]} · HTTP ${probe.http_status ?? "200"}\n${testedTime}`;
+          return (
+            <Tooltip title={<span style={{ whiteSpace: "pre-line" }}>{tip}</span>}>
+              <span className="fx-refresh-inline">
+                <Tag color="success">可用</Tag>
+                <Tag color={latencyColor(probe.rtt_ms)} className="fx-mono">{probe.rtt_ms} ms</Tag>
+              </span>
+            </Tooltip>
+          );
+        }
+
+        const label = probe.status === "timeout" ? "超时" : "不可用";
+        const color = probe.status === "timeout" ? "warning" : "error";
+        const tip = [
+          probe.diagnostic ? `${probe.diagnostic.message}（${probe.diagnostic.code}）` : "代理出口探测失败。",
+          `${targetLabels[target]} · ${testedTime}`,
+        ].join("\n");
+        return (
+          <Tooltip title={<span style={{ whiteSpace: "pre-line" }}>{tip}</span>}>
+            <Tag color={color}>{label}</Tag>
+          </Tooltip>
+        );
+      },
+    },
+    {
       title: "引用",
-      width: 82,
+      width: 68,
       render: (_, item) => {
         const count = inboundRefs.filter((ref) => ref.to_name === item.name).length;
         return <Tag color={count > 0 ? "blue" : undefined}>{count}</Tag>;
@@ -110,10 +229,19 @@ export function ProxiesPage() {
     },
     {
       title: "操作",
-      width: 112,
+      width: 148,
       align: "center",
       render: (_, item) => (
         <span className="fx-table-actions">
+          <Tooltip title="测试代理出口">
+            <Button
+              type="text"
+              aria-label={`测试代理 ${item.name}`}
+              loading={testingNames.has(item.name)}
+              icon={<Zap size={15} />}
+              onClick={() => probeMutation.mutate([item.name])}
+            />
+          </Tooltip>
           <Tooltip title="编辑代理">
             <Button type="text" aria-label={`编辑代理 ${item.name}`} icon={<Pencil size={16} />} onClick={() => setEditing(item)} />
           </Tooltip>
@@ -136,24 +264,52 @@ export function ProxiesPage() {
           ? { file: values.secretValue }
           : values.secretValue,
     };
+    const prevName = editing === "create" ? null : editing.name;
     const change: Schemas["ConfigChange"] = editing === "create"
       ? { module: "outbound", change: { action: "create", value } }
       : { module: "outbound", change: { action: "update", original_name: editing.name, value } };
-    mutation.save(change, () => setEditing(null));
+    mutation.save(change, () => {
+      setProbeResults((prev) => {
+        const next = { ...prev };
+        if (prevName) delete next[prevName];
+        delete next[values.name];
+        return next;
+      });
+      setEditing(null);
+    });
   };
 
   return (
     <PageFrame
       title="代理配置"
       actions={
-        <Button
-          type="primary"
-          icon={<Plus size={16} />}
-          disabled={!query.data}
-          onClick={() => setEditing("create")}
-        >
-          添加代理
-        </Button>
+        <Space size={8} wrap>
+          <Select
+            id="proxy-probe-target"
+            size="small"
+            aria-label="代理测速目标"
+            style={{ width: 146 }}
+            value={probeTarget}
+            options={TARGET_OPTIONS}
+            onChange={(value) => setProbeTarget(value)}
+          />
+          <Button
+            icon={<Zap size={14} />}
+            loading={probeMutation.isPending}
+            disabled={!query.data || proxies.length === 0}
+            onClick={() => probeMutation.mutate(undefined)}
+          >
+            全部测试
+          </Button>
+          <Button
+            type="primary"
+            icon={<Plus size={16} />}
+            disabled={!query.data}
+            onClick={() => setEditing("create")}
+          >
+            添加代理
+          </Button>
+        </Space>
       }
     >
       <PageState loading={query.isLoading} error={query.error} hasData={!!query.data} onRetry={() => void query.refetch()} />
@@ -173,7 +329,7 @@ export function ProxiesPage() {
             columns={columns}
             dataSource={visible}
             pagination={{ pageSize: 20, hideOnSinglePage: true }}
-            scroll={{ x: 760 }}
+            scroll={{ x: 860 }}
             locale={{ emptyText: search ? "没有匹配的代理" : "尚未配置代理" }}
           />
         </div>
@@ -182,6 +338,21 @@ export function ProxiesPage() {
         open={editing !== null}
         title={editing === "create" ? "添加代理" : "编辑代理"}
         onDelete={editing && editing !== "create" ? () => setDeleting(editing.name) : undefined}
+        footerExtra={
+          editing && editing !== "create" ? (
+            <Tooltip title={dirty ? "请先保存修改后再测速" : "测试当前已保存的代理出口"}>
+              <Button
+                size="small"
+                icon={<Zap size={13} />}
+                disabled={dirty}
+                loading={testingNames.has(editing.name)}
+                onClick={() => probeMutation.mutate([editing.name])}
+              >
+                测试此代理
+              </Button>
+            </Tooltip>
+          ) : undefined
+        }
         dirty={dirty}
         busy={mutation.isPending}
         error={mutation.error}
