@@ -1148,7 +1148,7 @@ select {
 .filter-field label {
   display: block;
   margin-bottom: 6px;
-  color: #64748b;
+  color: var(--fx-text-3, #64748b);
   font-size: 12px;
   font-weight: 600;
 }
@@ -1161,9 +1161,9 @@ select {
 .query-filter-panel {
   margin-bottom: 18px;
   padding: 20px 24px;
-  border: 1px solid #e9e9ed;
+  border: 1px solid var(--fx-border, #e9e9ed);
   border-radius: 16px;
-  background: #fff;
+  background: var(--fx-surface, #fff);
 }
 
 .query-filter-primary,
@@ -1176,7 +1176,7 @@ select {
 .query-filter-advanced {
   margin-top: 16px;
   padding-top: 16px;
-  border-top: 1px solid #eceef1;
+  border-top: 1px solid var(--fx-border, #eceef1);
 }
 
 .query-date-row {
@@ -1190,7 +1190,7 @@ select {
 .query-date-field {
   display: grid;
   gap: 4px;
-  color: #64748b;
+  color: var(--fx-text-3, #64748b);
   font-size: 12px;
   font-weight: 600;
 }
@@ -1198,9 +1198,10 @@ select {
 .query-date-field input {
   height: 32px;
   padding: 4px 10px;
-  border: 1px solid #d9d9d9;
+  border: 1px solid var(--fx-border-strong, #d9d9d9);
   border-radius: 6px;
-  color: #202124;
+  background: var(--fx-surface, #fff);
+  color: var(--fx-text, #202124);
   font: inherit;
   font-weight: 400;
 }
@@ -1238,9 +1239,9 @@ select {
 
 .query-records {
   overflow: hidden;
-  border: 1px solid #e0e2e6;
+  border: 1px solid var(--fx-border, #e0e2e6);
   border-radius: 16px;
-  background: #fff;
+  background: var(--fx-surface, #fff);
 }
 
 .query-cell {
@@ -1269,13 +1270,13 @@ select {
   gap: 6px;
   white-space: nowrap;
   text-overflow: ellipsis;
-  color: #73737d;
+  color: var(--fx-text-3, #73737d);
   font-size: 12px;
 }
 
 .query-cell-secondary .ant-tag { margin-inline-end: 0; flex-shrink: 0; }
 .query-cell-secondary > svg { flex-shrink: 0; }
-.query-cell-muted { color: #73737d; }
+.query-cell-muted { color: var(--fx-text-3, #73737d); }
 
 .query-records .ant-table-tbody > tr > td {
   height: 76px;
@@ -1284,16 +1285,18 @@ select {
   vertical-align: middle;
 }
 
-.query-records .ant-table-tbody > .query-row-active > td { background: #f5f9ff; }
-.query-row-active .query-result-trigger { background: #eaf3ff; }
-.query-records .ant-table-thead > tr > th { color: #73737d; background: #fafafb; }
+.query-records .ant-table-tbody > .query-row-active > td,
+.query-records .ant-table-tbody > .query-row-active:hover > td { background: var(--fx-active, #f5f9ff); }
+.query-row-active .query-result-trigger,
+.query-row-active .query-result-trigger:hover { background: var(--fx-accent-soft, #eaf3ff); }
+.query-records .ant-table-thead > tr > th { color: var(--fx-text-3, #73737d); background: var(--fx-subtle, #fafafb); }
 .query-records .ant-table-tbody > tr > td.query-result-cell { padding: 0; }
 
 .query-route-chain { display: flex; position: relative; width: 100%; min-width: 0; gap: 6px; }
 .query-route-measure { position: absolute; visibility: hidden; width: max-content; pointer-events: none; }
 .query-route-full, .query-route-endpoint { min-width: 0; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
 .query-route-endpoint { flex: 0 1 auto; }
-.query-route-gap { flex-shrink: 0; color: #92929c; }
+.query-route-gap { flex-shrink: 0; color: var(--fx-text-3, #92929c); }
 
 .query-mono {
   font-family: "Cascadia Code", Consolas, monospace;
@@ -1317,11 +1320,11 @@ select {
 }
 
 .query-result-trigger:hover {
-  background: #f3f6fa;
+  background: var(--fx-hover, #f3f6fa);
 }
 
 .query-result-trigger:focus-visible {
-  outline: 2px solid #1769aa;
+  outline: 2px solid var(--fx-accent, #1769aa);
   outline-offset: -2px;
 }
 
@@ -1386,7 +1389,7 @@ select {
   justify-content: space-between;
   gap: 16px;
   padding: 12px 16px;
-  border-top: 1px solid #e8e9ec;
+  border-top: 1px solid var(--fx-border, #e8e9ec);
 }
 
 /* 登录与初始化共用同一套浅色版式：左说明、右表单，颜色与字号对齐登录后的页面层级。 */

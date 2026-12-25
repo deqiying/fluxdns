@@ -469,7 +469,7 @@ export const v2QueryRecordsFixture = [
     listener_name: 'doh-in',
     response_duration_us: 180,
     response_status: 'sent',
-    cache_activity: { kind: 'write', outcome: 'inserted', upstream_target_name: null, upstream_used_name: null, response_class: 'positive', ttl_secs: 30 },
+    cache_activity: { kind: 'write', outcome: 'inserted', upstream_target_name: null, upstream_used_name: null, response_class: 'positive', ttl_secs: 30, duration_us: null },
     answers: {
       state: "available",
       total_count: 1,
@@ -502,7 +502,7 @@ export const v2QueryRecordsFixture = [
     listener_name: 'udp-in',
     response_duration_us: 60,
     response_status: 'sent',
-    cache_activity: { kind: 'refresh', outcome: 'updated', upstream_target_name: 'public', upstream_used_name: 'public-2', response_class: 'nodata', ttl_secs: 300 },
+    cache_activity: { kind: 'refresh', outcome: 'updated', upstream_target_name: 'public', upstream_used_name: 'public-2', response_class: 'nodata', ttl_secs: 300, duration_us: 12_400 },
     answers: { state: "truncated", total_count: 20, records: [] },
   },
 ] satisfies V2Schemas["QueryRecord"][];

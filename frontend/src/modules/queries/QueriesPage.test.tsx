@@ -10,7 +10,7 @@ import { setMockAuthenticated } from "@/mocks/handlers";
 import { acceptAuthSession } from "@/shared/api/client";
 import { managementEvents, type QueryBatch } from "@/shared/api/events";
 import type { QueryRecord, QueryRequest } from "./api";
-import { formatCacheActivityResult, formatClientIdentity, formatDurationSummary, formatQueryTime, formatResponseSummary, formatRoute, QueriesPage, sourceLabel } from "./QueriesPage";
+import { formatCacheActivityResult, formatClientIdentity, formatDurationSummary, formatQueryTime, formatRefreshDuration, formatResponseSummary, formatRoute, QueriesPage, sourceLabel } from "./QueriesPage";
 import { TimeZoneContext } from "@/shared/time/TimeZoneContext";
 
 function renderPage(timeZone = "UTC") {
@@ -178,6 +178,14 @@ describe("QueriesPage 展示语义", () => {
     expect(formatCacheActivityResult({ ...activity, response_class: null, ttl_secs: null })).toBeNull();
   });
 
+  it("乐观缓存后台刷新耗时格式化并区分合并刷新、未回源与未记录", () => {
+    const activity = cache.cache_activity!;
+    expect(formatRefreshDuration(activity)).toBe("12.4 ms");
+    expect(formatRefreshDuration({ ...activity, outcome: "coalesced", duration_us: null })).toBe("合并刷新");
+    expect(formatRefreshDuration({ ...activity, outcome: "skipped", duration_us: null })).toBe("未回源");
+    expect(formatRefreshDuration({ ...activity, outcome: "unrecorded", duration_us: null })).toBe("未记录");
+  });
+
   it("悬停预览离开后关闭，点击固定可切换记录，内部点击保留、外部点击关闭", async () => {
     const user = userEvent.setup();
     renderPage();
@@ -201,7 +209,12 @@ describe("QueriesPage 展示语义", () => {
     await user.click(within(detail).getByText("总耗时"));
     expect(detail).toBeInTheDocument();
     await user.click(second);
-    expect(await screen.findByRole("dialog", { name: "cached.example.test. 解析详情" })).toHaveTextContent("后台刷新");
+    const cachedDetail = await screen.findByRole("dialog", { name: "cached.example.test. 解析详情" });
+    expect(cachedDetail).toHaveTextContent("后台刷新");
+    expect(cachedDetail).toHaveTextContent("刷新耗时：12.4 ms");
+    await user.click(within(cachedDetail).getByText("诊断信息"));
+    expect(cachedDetail).toHaveTextContent("后台刷新耗时");
+    expect(cachedDetail).toHaveTextContent("12.4 ms");
     expect(screen.getAllByRole("dialog")).toHaveLength(1);
     await user.click(screen.getByRole("heading", { name: "解析记录" }));
     await waitFor(() => expect(screen.queryByRole("dialog")).not.toBeInTheDocument());

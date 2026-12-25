@@ -2171,6 +2171,7 @@ body {
   background: var(--fx-subtle);
   color: var(--fx-text);
   border-color: var(--fx-border);
+  color-scheme: dark;
 }
 
 :root[data-theme="dark"] .system-metric-grid,

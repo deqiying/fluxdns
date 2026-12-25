@@ -1365,13 +1365,9 @@ impl PolicyDnsCore {
                 refresh_observation.finish(crate::dns::CacheActivityOutcome::Skipped);
                 return;
             }
+            let refresh_started = Instant::now();
             let before_refresh = core.cache_snapshot_source.snapshot_generation();
-            let Some(UpstreamExecutionResult {
-                outcome: UpstreamOutcome::Response(response),
-                target_id,
-                used_id,
-                ..
-            }) = core
+            let execution = core
                 .upstreams
                 .exchange(
                     &prepared.upstream,
@@ -1381,21 +1377,51 @@ impl PolicyDnsCore {
                     prepared.member_queries,
                     prepared.member_policies,
                 )
-                .await
-            else {
-                tracing::debug!(
-                    operation = "cache_refresh",
-                    reason = "upstream_failed",
-                    "缓存刷新未取得响应"
-                );
-                refresh_observation.finish(crate::dns::CacheActivityOutcome::Failed);
-                return;
+                .await;
+            let (response, target_id, used_id) = match execution {
+                Some(UpstreamExecutionResult {
+                    outcome: UpstreamOutcome::Response(response),
+                    target_id,
+                    used_id,
+                    ..
+                }) => (response, target_id, used_id),
+                Some(UpstreamExecutionResult {
+                    target_id, used_id, ..
+                }) => {
+                    tracing::debug!(
+                        operation = "cache_refresh",
+                        reason = "upstream_failed",
+                        "缓存刷新未取得响应"
+                    );
+                    refresh_observation.route(Some(target_id.as_ref()), used_id.as_deref());
+                    refresh_observation.duration_us(
+                        u64::try_from(refresh_started.elapsed().as_micros()).unwrap_or(u64::MAX),
+                    );
+                    refresh_observation.finish(crate::dns::CacheActivityOutcome::Failed);
+                    return;
+                }
+                None => {
+                    tracing::debug!(
+                        operation = "cache_refresh",
+                        reason = "upstream_failed",
+                        "缓存刷新未取得响应"
+                    );
+                    refresh_observation.duration_us(
+                        u64::try_from(refresh_started.elapsed().as_micros()).unwrap_or(u64::MAX),
+                    );
+                    refresh_observation.finish(crate::dns::CacheActivityOutcome::Failed);
+                    return;
+                }
             };
+            refresh_observation.route(Some(target_id.as_ref()), used_id.as_deref());
             if !response.matches_query(&prepared.query) {
                 tracing::debug!(
                     operation = "cache_refresh",
                     reason = "question_mismatch",
                     "拒绝不匹配的刷新响应"
+                );
+                refresh_observation.duration_us(
+                    u64::try_from(refresh_started.elapsed().as_micros()).unwrap_or(u64::MAX),
                 );
                 refresh_observation.finish(crate::dns::CacheActivityOutcome::Rejected);
                 return;
@@ -1409,10 +1435,12 @@ impl PolicyDnsCore {
                     reason = "semantics_changed",
                     "放弃旧语义的刷新响应"
                 );
+                refresh_observation.duration_us(
+                    u64::try_from(refresh_started.elapsed().as_micros()).unwrap_or(u64::MAX),
+                );
                 refresh_observation.finish(crate::dns::CacheActivityOutcome::Skipped);
                 return;
             }
-            refresh_observation.route(Some(target_id.as_ref()), used_id.as_deref());
             let class = response.class();
             let key = prepared.answer.storage_key(response.edns_client_subnet());
             let outcome = core
@@ -1440,14 +1468,18 @@ impl PolicyDnsCore {
                 tracing::debug!(operation = "cache_refresh", ?error, "清理旧 scope 条目失败");
             }
             let ttl_secs = crate::cache::cache_written_ttl_secs(&outcome);
+            let duration_us =
+                u64::try_from(refresh_started.elapsed().as_micros()).unwrap_or(u64::MAX);
             tracing::debug!(
                 operation = "cache_refresh",
                 ?class,
                 ?ttl_secs,
+                duration_us,
                 ?outcome,
                 "缓存刷新写回完成"
             );
             refresh_observation.result(class.into(), ttl_secs);
+            refresh_observation.duration_us(duration_us);
             refresh_observation.finish(crate::cache::cache_activity_outcome(&outcome));
         }) {
             tracing::debug!(operation = "cache_refresh", ?error, "缓存刷新任务未获接纳");

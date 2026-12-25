@@ -107,7 +107,7 @@ DashboardPage 的“深色样例/浅色显示”只切换本页 CSS 外观，指
 
 结果第二行只保留来源标签；响应耗时独立右对齐，直接消费 `response_duration_us`，缺失为“未记录”，不补零或由其他耗时相减。总/主链耗时只在诊断区呈现，发送失败不声称成功响应。`formatResponseSummary` 仅在 NOERROR、Answer 状态 available 且 total_count=0 时显示 NODATA；仅 CNAME 仍是实际 Answer，截断和未保留不能伪装为空应答。
 
-路由第一行从 `listener_name` 经策略和上游目标到实际出口；缓存命中沿用缓存生产出口，详情明确它不是当前后台刷新路由。`RouteChain` 根据实际列宽选择完整链路或“入口 → … → 出口”，首尾名称各自可省略，完整内容仍在 title、无障碍名称及详情中保留。第二行显示 `cache_activity`：后台刷新和实际新建/更新/冲突/失败等结果，不能由 miss/expired 推断写入成功；结果标签按 `formatCacheActivityResult` 追加写入结果的响应类与写入 TTL（如“更新缓存 · NODATA 300s”，正应答为“TTL 30s”），用于识别“刷新成功但上游仍返回空应答”，旧记录两字段为 null 时不追加。Hosts 命中不产生写入结果，改为在同一标签行以同级的 `Hosts` 来源标签（`RouteSourceTag`）标注，既不显示无意义的未写入标签，也不留空这一行。后台刷新实际目标和出口在详情中单独展示。
+路由第一行从 `listener_name` 经策略和上游目标到实际出口；缓存命中沿用缓存生产出口，详情明确它不是当前后台刷新路由。`RouteChain` 根据实际列宽选择完整链路或“入口 → … → 出口”，首尾名称各自可省略，完整内容仍在 title、无障碍名称及详情中保留。第二行显示 `cache_activity`：后台刷新和实际新建/更新/冲突/失败等结果，不能由 miss/expired 推断写入成功；结果标签按 `formatCacheActivityResult` 追加写入结果的响应类与写入 TTL（如“更新缓存 · NODATA 300s”，正应答为“TTL 30s”），用于识别“刷新成功但上游仍返回空应答”，旧记录两字段为 null 时不追加。Hosts 命中不产生写入结果，改为在同一标签行以同级的 `Hosts` 来源标签（`RouteSourceTag`）标注，既不显示无意义的未写入标签，也不留空这一行。后台刷新实际目标、出口与刷新耗时（`cache_activity.duration_us`）在详情「后台活动」行与诊断耗时卡片中单独展示，未回源的合并/跳过或缺失状态由 `formatRefreshDuration` 明确标注。
 
 [`QueryEcsSummary`](../../../frontend/src/modules/queries/QueryEcsSummary.tsx) 仅消费生成 DTO：默认主值优先已观察到的后台刷新，其次为本次上游；明确“后台刷新使用”或“用于上游请求”。fresh、Hosts 和 single-flight 分别显示本次未发送、不适用、未独立请求上游；disabled 的真实上游交换显示“未携带 ECS”及配置来源。Scope 只来自真实 response，缓存匹配独立保留 covering/exact（含各自 `/0`）、无 ECS 桶和 members。旧后端省略或旧记录 null 显示未记录，不读取当前配置补算。原始请求与最终 query/response、来源和 leaf 都可在诊断区查看。
 

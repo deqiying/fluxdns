@@ -78,6 +78,9 @@ pub struct CacheActivity {
     /// 实际写入条目的缓存生命周期（秒）；未写入时为空。
     #[serde(default)]
     pub ttl_secs: Option<u64>,
+    /// 后台缓存刷新实际回源至写回完成的耗时（微秒）；未执行回源、合并刷新或历史记录缺失时为空。
+    #[serde(default)]
+    pub duration_us: Option<u64>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -216,6 +219,7 @@ impl RequestTrace {
                     upstream_used_name: None,
                     response_class: None,
                     ttl_secs: None,
+                    duration_us: None,
                 });
                 if kind == CacheActivityKind::Refresh
                     && let Some(ecs) = &mut value.ecs
@@ -312,6 +316,17 @@ impl CacheActivityGuard {
                 if let Some(activity) = &mut value.execution.cache_activity {
                     activity.response_class = Some(class);
                     activity.ttl_secs = ttl_secs;
+                }
+            });
+        }
+    }
+
+    /// 记录后台刷新自发起回源至写回完成的微秒耗时。
+    pub fn duration_us(&self, duration_us: u64) {
+        if let Some(sender) = &self.trace.0 {
+            sender.send_modify(|value| {
+                if let Some(activity) = &mut value.execution.cache_activity {
+                    activity.duration_us = Some(duration_us);
                 }
             });
         }

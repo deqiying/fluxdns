@@ -1651,6 +1651,8 @@ export interface components {
             response_class: ("positive" | "nodata" | "nxdomain" | "servfail" | "truncated" | "refused" | "other") | null;
             /** @description 实际写入条目的缓存寿命（秒）；未写入为 null */
             ttl_secs: components["schemas"]["SafeInteger"] | null;
+            /** @description 后台刷新实际回源至写回完成的耗时（微秒）；未执行刷新或历史记录缺失时为 null */
+            duration_us: components["schemas"]["SafeInteger"] | null;
         };
         CacheProducer: {
             strategy_name: components["schemas"]["Name"] | null;

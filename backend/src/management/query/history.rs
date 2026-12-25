@@ -287,6 +287,12 @@ fn query_record(
             .and_then(|value| value.response_duration_us)
             .is_some_and(|value| value > MAX_SAFE_INTEGER)
         || record
+            .execution
+            .as_ref()
+            .and_then(|value| value.cache_activity.as_ref())
+            .and_then(|value| value.duration_us)
+            .is_some_and(|value| value > MAX_SAFE_INTEGER)
+        || record
             .dns_core_duration_micros
             .is_some_and(|value| value > MAX_SAFE_INTEGER)
     {

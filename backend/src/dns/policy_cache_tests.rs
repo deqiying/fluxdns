@@ -826,6 +826,7 @@ async fn steady_state_refresh_case(resolved: bool) {
     assert_eq!(activity.kind, crate::dns::CacheActivityKind::Refresh);
     assert_eq!(activity.outcome, crate::dns::CacheActivityOutcome::Updated);
     assert!(activity.upstream_target_name.is_some());
+    assert!(activity.duration_us.is_some());
 
     let refreshed = cache_record(&core, &key).await;
     assert!(refreshed.version.0 > stale.version.0);
@@ -1318,6 +1319,7 @@ async fn nodata_soa_and_client_ttl_use_ten_seconds_with_optimistic_stale() {
         Some(crate::dns::CacheActivityResponseClass::Positive)
     );
     assert_eq!(activity.ttl_secs, Some(30));
+    assert!(activity.duration_us.is_some());
     assert_eq!(transport.calls(), 2);
 
     let (refreshed, observation) = resolve_committed(&core, &request).await;
@@ -1509,6 +1511,169 @@ async fn short_responses_disable_stale_when_negative_max_age_is_zero() {
         assert_eq!(answer.class(), crate::dns::ResponseClass::Positive);
         assert_eq!(transport.calls(), 2);
     }
+}
+
+/// 乐观刷新失败时应记录实际回源耗时与路由，未发起回源的 `Skipped` 与 `Coalesced` 不伪造耗时。
+#[tokio::test]
+async fn optimistic_refresh_duration_records_failure_and_omits_unfetched() {
+    struct FailAfterFirstDohTransport {
+        calls: AtomicUsize,
+    }
+
+    impl DohHttpTransport for FailAfterFirstDohTransport {
+        fn post<'a>(
+            &'a self,
+            request: DohHttpRequest,
+            _deadline: Deadline,
+            _cancellation: &'a Cancellation,
+        ) -> PortFuture<'a, Result<DohHttpResponseOwned, PortError>> {
+            let attempt = self.calls.fetch_add(1, Ordering::AcqRel);
+            if attempt == 0 {
+                let message = Message::from_vec(request.body()).unwrap();
+                let query = CanonicalQuery::from_message(message.clone()).unwrap();
+                let mut response = CanonicalResponse::response_with_answers(
+                    &query,
+                    [Record::from_rdata(
+                        query.question().name().clone(),
+                        30,
+                        RData::A(A(std::net::Ipv4Addr::new(192, 0, 2, 77))),
+                    )],
+                )
+                .unwrap()
+                .as_message()
+                .clone();
+                response.metadata.id = message.metadata.id;
+                let body = response.to_vec().unwrap();
+                return Box::pin(async move {
+                    Ok(DohHttpResponseOwned {
+                        status: 200,
+                        content_type: Some("application/dns-message".to_owned()),
+                        body,
+                    })
+                });
+            }
+            Box::pin(async move {
+                Err(PortError::new(
+                    crate::ports::PortErrorClass::Unavailable,
+                    "simulated refresh failure",
+                ))
+            })
+        }
+    }
+
+    let config = load_fixture(Fixture {
+        name: "policy-cache-refresh-duration",
+        global_ecs: EcsSpec::Disabled,
+        upstreams: doh("remote", "remote.example.test", EcsSpec::Inherit),
+        default_upstream: "remote",
+        strategy_ecs: EcsSpec::Inherit,
+        rules: String::new(),
+        rule_sets: String::new(),
+        clients: String::new(),
+    });
+    let transport = Arc::new(FailAfterFirstDohTransport {
+        calls: AtomicUsize::new(0),
+    });
+    let registry = UpstreamRegistry::from_resolved_with_doh_transport(
+        &direct_upstreams(&config),
+        Arc::clone(&transport),
+    )
+    .unwrap();
+    let core = Arc::new(PolicyDnsCore::from_config_with_registry(&config, 1, registry).unwrap());
+    let base_request = request("refresh-duration.example.", RecordType::A);
+    let key = cache_key(&core, &plan_for(&core, &base_request), &base_request).unwrap();
+
+    assert_upstream(
+        &resolve_and_commit(&core, &base_request).await,
+        CacheStatus::Miss,
+    );
+    let _ = force_stale(&core, &key).await;
+
+    let mut failing = base_request.clone();
+    failing.context.meta.completion = crate::dns::RequestTrace::new(Instant::now());
+    failing
+        .context
+        .meta
+        .completion
+        .finish_response(crate::dns::ResponseDelivery::Sent, Instant::now());
+    let failing_obs = resolve_and_commit(&core, &failing).await;
+    assert_eq!(failing_obs.cache_status, CacheStatus::Stale);
+    drain(&core).await;
+
+    let failed_activity = failing
+        .context
+        .meta
+        .completion
+        .settled()
+        .await
+        .cache_activity
+        .unwrap();
+    assert_eq!(failed_activity.kind, crate::dns::CacheActivityKind::Refresh);
+    assert_eq!(
+        failed_activity.outcome,
+        crate::dns::CacheActivityOutcome::Failed
+    );
+    assert_eq!(
+        failed_activity.upstream_target_name.as_deref(),
+        Some("remote")
+    );
+    assert!(failed_activity.duration_us.is_some());
+
+    // 切到已有 fresh 答案的新 runtime 时，刷新跳过不发起回源，duration_us 保持为空。
+    let fresh_transport = Arc::new(RecordingDohTransport::new(88));
+    let new_core = core_with_transport(&config, Arc::clone(&fresh_transport));
+    assert_upstream(
+        &resolve_and_commit(&new_core, &base_request).await,
+        CacheStatus::Miss,
+    );
+    let cell = Arc::new(RuntimeCoreCell::default());
+    core.attach_runtime_cell(Arc::clone(&cell));
+    cell.publish(Some(Arc::new(RuntimeCoreTarget {
+        core: Arc::clone(&new_core),
+        revision: RuntimeRevision(2),
+    })));
+
+    let mut skipped = base_request.clone();
+    skipped.context.meta.completion = crate::dns::RequestTrace::new(Instant::now());
+    skipped
+        .context
+        .meta
+        .completion
+        .finish_response(crate::dns::ResponseDelivery::Sent, Instant::now());
+    let skipped_obs = resolve_and_commit(&core, &skipped).await;
+    assert_eq!(skipped_obs.cache_status, CacheStatus::Stale);
+    drain(&new_core).await;
+
+    let skipped_activity = skipped
+        .context
+        .meta
+        .completion
+        .settled()
+        .await
+        .cache_activity
+        .unwrap();
+    assert_eq!(
+        skipped_activity.kind,
+        crate::dns::CacheActivityKind::Refresh
+    );
+    assert_eq!(
+        skipped_activity.outcome,
+        crate::dns::CacheActivityOutcome::Skipped
+    );
+    assert_eq!(skipped_activity.duration_us, None);
+
+    // 合并刷新不执行独立回源，duration_us 保持为空。
+    let coalesced_trace = crate::dns::RequestTrace::new(Instant::now());
+    coalesced_trace.finish_response(crate::dns::ResponseDelivery::Sent, Instant::now());
+    coalesced_trace
+        .begin_cache(crate::dns::CacheActivityKind::Refresh)
+        .finish(crate::dns::CacheActivityOutcome::Coalesced);
+    let coalesced_activity = coalesced_trace.settled().await.cache_activity.unwrap();
+    assert_eq!(
+        coalesced_activity.outcome,
+        crate::dns::CacheActivityOutcome::Coalesced
+    );
+    assert_eq!(coalesced_activity.duration_us, None);
 }
 
 #[path = "policy_scope_tests.rs"]

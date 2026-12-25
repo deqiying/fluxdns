@@ -593,6 +593,8 @@ function QueryDetails({ snapshot, pinned, onPin, onClose, mobile = false }: { sn
   const totalDuration = formatDuration(record.duration_us === null ? null : record.duration_us / 1_000);
   const coreDuration = formatDuration(record.dns_core_duration_us === null ? null : record.dns_core_duration_us / 1_000);
   const respDuration = responseDuration(record);
+  const refreshActivity = record.cache_activity?.kind === "refresh" ? record.cache_activity : null;
+  const refreshDuration = refreshActivity ? formatRefreshDuration(refreshActivity) : null;
 
   return (
     <div className="query-details-popover" role={mobile ? "region" : "dialog"} aria-label={`${record.qname} 解析详情`}>
@@ -708,6 +710,11 @@ function QueryDetails({ snapshot, pinned, onPin, onClose, mobile = false }: { sn
                   刷新链路：{[record.listener_name, record.cache_activity.upstream_target_name, record.cache_activity.upstream_used_name].filter(Boolean).join(" → ")}
                 </div>
               ) : null}
+              {refreshActivity && refreshActivity.duration_us != null ? (
+                <div className="query-detail-subroute fx-mono">
+                  刷新耗时：{refreshDuration}
+                </div>
+              ) : null}
             </span>
           </div>
         ) : null}
@@ -725,7 +732,7 @@ function QueryDetails({ snapshot, pinned, onPin, onClose, mobile = false }: { sn
           <span>诊断信息</span>
         </summary>
         <div className="query-diagnostics-body">
-          <div className="query-diag-durations">
+          <div className={`query-diag-durations${refreshDuration ? " has-refresh" : ""}`}>
             <div className="query-diag-dur-item">
               <span>总耗时</span>
               <strong className="fx-mono">{totalDuration}</strong>
@@ -738,6 +745,12 @@ function QueryDetails({ snapshot, pinned, onPin, onClose, mobile = false }: { sn
               <span>响应耗时</span>
               <strong className="fx-mono">{respDuration}</strong>
             </div>
+            {refreshDuration ? (
+              <div className="query-diag-dur-item" title="后台刷新自发起回源至缓存写回完成的耗时，不影响客户端响应耗时">
+                <span>后台刷新耗时</span>
+                <strong className="fx-mono">{refreshDuration}</strong>
+              </div>
+            ) : null}
           </div>
           <div className="query-diag-kv-list">
             <div className="fx-qd-kv">
@@ -785,6 +798,14 @@ function formatQueryTimestamp(value: number, timeZone: string): string {
 
 function responseDuration(record: QueryRecord): string {
   return record.response_duration_us == null ? "未记录" : formatDuration(record.response_duration_us / 1_000);
+}
+
+/** 格式化乐观缓存后台刷新耗时；未实际回源或历史记录缺失时返回语义化占位。 */
+export function formatRefreshDuration(activity: NonNullable<QueryRecord["cache_activity"]>): string {
+  if (activity.duration_us != null) return formatDuration(activity.duration_us / 1_000);
+  if (activity.outcome === "coalesced") return "合并刷新";
+  if (activity.outcome === "skipped") return "未回源";
+  return "未记录";
 }
 
 /** 使用真实媒体查询切换呈现；Drawer 与浮层继续读取同一份固定快照。 */

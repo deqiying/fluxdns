@@ -3007,9 +3007,10 @@ mod tests {
                 upstream_used_name: Some("alidns".to_owned()),
                 response_class: Some(crate::dns::CacheActivityResponseClass::Nodata),
                 ttl_secs: Some(300),
+                duration_us: Some(42_500),
             }),
         };
-        // 升级前写入的 execution_json 不含刷新结果字段，必须仍可读取且字段为空。
+        // 升级前写入的 execution_json 不含刷新结果与耗时字段，必须仍可读取且字段为空。
         let legacy: crate::dns::RequestTraceSnapshot = serde_json::from_str(
             r#"{"response_status":"sent","response_duration_us":1,"cache_activity":{"kind":"refresh","outcome":"updated","upstream_target_name":null,"upstream_used_name":null}}"#,
         )
@@ -3017,6 +3018,7 @@ mod tests {
         let legacy_activity = legacy.cache_activity.unwrap();
         assert_eq!(legacy_activity.response_class, None);
         assert_eq!(legacy_activity.ttl_secs, None);
+        assert_eq!(legacy_activity.duration_us, None);
         sample.set_execution(execution.clone());
         store
             .write_records(FIRST_DAY, &[sample], deadline())
