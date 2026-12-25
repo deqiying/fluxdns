@@ -1093,10 +1093,10 @@ pub struct ServiceMetrics {
     pub upstream_success_rate_60s: Option<f64>,
     pub qps_trend: Vec<RateSample>,
     pub rpm_trend: Vec<RateSample>,
-    /// 最近 10 分钟逐秒客户端平均响应耗时（ms），无样本的秒标记 unavailable。
+    /// 最近 10 分钟逐秒输出的过去 60 秒滚动加权客户端平均响应耗时（ms），连续 60 秒无样本标记 unavailable。
     #[serde(default)]
     pub client_latency_trend: Vec<RateSample>,
-    /// 最近 10 分钟逐秒上游平均响应耗时（ms），无样本的秒标记 unavailable。
+    /// 最近 10 分钟逐秒输出的过去 60 秒滚动加权上游平均响应耗时（ms），连续 60 秒无样本标记 unavailable。
     #[serde(default)]
     pub upstream_latency_trend: Vec<RateSample>,
 }

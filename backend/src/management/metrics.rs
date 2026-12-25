@@ -603,7 +603,7 @@ impl MetricsOwner {
         let next_second = cursor.next_second.min(elapsed);
         let completed_minutes = elapsed / 60;
         let next_minute = cursor.next_minute.min(completed_minutes);
-        if next_second < elapsed.saturating_sub(QPS_TREND_SECONDS)
+        if next_second < elapsed.saturating_sub(REQUEST_WINDOW_SECONDS)
             || next_minute < completed_minutes.saturating_sub(RPM_TREND_MINUTES)
         {
             return None;
@@ -904,50 +904,57 @@ fn request_scalars(state: &mut RequestState, elapsed: u64) -> RequestScalars {
     }
 }
 
-fn second_client_latency_samples(
+fn bucket_latency_totals(
     state: &RequestState,
-    started_at: SystemTime,
-    first: u64,
-    last: u64,
-) -> Vec<RateSample> {
-    (first..last)
-        .map(|second| {
-            let bucket = state.buckets[second as usize % REQUEST_BUCKET_COUNT];
-            let value =
-                if bucket.occupied && bucket.second == second && bucket.client_response_count > 0 {
-                    let ms = (bucket.client_response_us_sum as f64)
-                        / (bucket.client_response_count as f64)
-                        / 1_000.0;
-                    Measurement::Available {
-                        value: (ms * 100.0).round() / 100.0,
-                    }
-                } else {
-                    unavailable(UnavailableReason::NoSamples, None)
-                };
-            RateSample {
-                at_ms: unix_millis(started_at + Duration::from_secs(second)),
-                value,
-            }
-        })
-        .collect()
+    second: u64,
+    extract: impl Fn(&RequestBucket) -> (u64, u64),
+) -> (u64, u64) {
+    let bucket = &state.buckets[second as usize % REQUEST_BUCKET_COUNT];
+    if bucket.occupied && bucket.second == second {
+        extract(bucket)
+    } else {
+        (0, 0)
+    }
 }
 
-fn second_upstream_latency_samples(
+/// 生成 `[first, last)` 内每秒对应的过去 60 秒滚动加权平均耗时（ms）。
+///
+/// 与标量卡片 `client_avg_response_ms` / `upstream_avg_response_ms` 保持同口径：
+/// 窗口内只要存在至少 1 条有效样本即按真实样本数加权计算均值；连续 60 秒无样本时
+/// 返回 `NoSamples`，避免稀疏流量下的逐秒碎点与伪造 0ms。
+fn rolling_latency_samples(
     state: &RequestState,
     started_at: SystemTime,
     first: u64,
     last: u64,
+    extract: impl Fn(&RequestBucket) -> (u64, u64),
 ) -> Vec<RateSample> {
+    if first >= last {
+        return Vec::new();
+    }
+    let preload_start = first.saturating_sub(QPS_WINDOW_SECONDS.saturating_sub(1));
+    let mut window_count: u64 = 0;
+    let mut window_us_sum: u64 = 0;
+    for sec in preload_start..first {
+        let (cnt, sum) = bucket_latency_totals(state, sec, &extract);
+        window_count = window_count.saturating_add(cnt);
+        window_us_sum = window_us_sum.saturating_add(sum);
+    }
+
     (first..last)
         .map(|second| {
-            let bucket = state.buckets[second as usize % REQUEST_BUCKET_COUNT];
-            let value = if bucket.occupied
-                && bucket.second == second
-                && bucket.upstream_request_count > 0
+            let (add_cnt, add_sum) = bucket_latency_totals(state, second, &extract);
+            window_count = window_count.saturating_add(add_cnt);
+            window_us_sum = window_us_sum.saturating_add(add_sum);
+            if let Some(drop_sec) = second.checked_sub(QPS_WINDOW_SECONDS)
+                && drop_sec >= preload_start
             {
-                let ms = (bucket.upstream_duration_us_sum as f64)
-                    / (bucket.upstream_request_count as f64)
-                    / 1_000.0;
+                let (drop_cnt, drop_sum) = bucket_latency_totals(state, drop_sec, &extract);
+                window_count = window_count.saturating_sub(drop_cnt);
+                window_us_sum = window_us_sum.saturating_sub(drop_sum);
+            }
+            let value = if window_count > 0 {
+                let ms = (window_us_sum as f64) / (window_count as f64) / 1_000.0;
                 Measurement::Available {
                     value: (ms * 100.0).round() / 100.0,
                 }
@@ -960,6 +967,31 @@ fn second_upstream_latency_samples(
             }
         })
         .collect()
+}
+
+fn second_client_latency_samples(
+    state: &RequestState,
+    started_at: SystemTime,
+    first: u64,
+    last: u64,
+) -> Vec<RateSample> {
+    rolling_latency_samples(state, started_at, first, last, |bucket| {
+        (bucket.client_response_count, bucket.client_response_us_sum)
+    })
+}
+
+fn second_upstream_latency_samples(
+    state: &RequestState,
+    started_at: SystemTime,
+    first: u64,
+    last: u64,
+) -> Vec<RateSample> {
+    rolling_latency_samples(state, started_at, first, last, |bucket| {
+        (
+            bucket.upstream_request_count,
+            bucket.upstream_duration_us_sum,
+        )
+    })
 }
 
 /// 逐秒桶样本：覆盖秒序 `[first, last)`；快照给完整窗口，增量帧只给新增后缀。
@@ -2028,12 +2060,12 @@ mod tests {
     }
 
     #[test]
-    fn client_and_upstream_latency_metrics_aggregate_windows_and_leave_idle_seconds_unavailable() {
+    fn client_and_upstream_latency_metrics_aggregate_rolling_60s_windows() {
         let started_at = UNIX_EPOCH + Duration::from_secs(3_000);
         let started = Instant::now();
         let owner = MetricsOwner::new_at(started_at, started);
 
-        // 第 1 秒有两次客户端响应（1ms、3ms -> 均值 2ms）和一次上游请求（20ms，成功）
+        // 第 1 秒有两次客户端响应（1ms、3ms -> 加权均值 2ms）和一次上游请求（20ms，成功）
         let t1 = started + Duration::from_secs(1);
         let t1_ms = unix_millis(started_at + Duration::from_secs(1));
         owner.record_client_response_at(t1, 1_000);
@@ -2046,7 +2078,7 @@ mod tests {
         owner.record_client_response_at(t3, 5_000);
         owner.record_upstream_exchange_at(t3, t3_ms, "alidns", 40_000, false);
 
-        let metrics = owner.service_metrics_at(
+        let (metrics, cursor) = owner.service_metrics_with_cursor_at(
             started_at + Duration::from_secs(4),
             started + Duration::from_secs(4),
         );
@@ -2062,19 +2094,82 @@ mod tests {
         assert_eq!(metrics.upstream_requests_10m, 2);
         assert_eq!(metrics.upstream_success_rate_60s, Some(50.0));
         assert_eq!(metrics.client_latency_trend.len(), 4);
+        // 第 0 秒尚未有任何样本，必须保持 NoSamples 而非 0ms。
+        assert_eq!(
+            metrics.client_latency_trend[0].value,
+            unavailable(UnavailableReason::NoSamples, None)
+        );
+        // 第 1 秒起进入 60s 滚动窗口：(1 + 3) / 2 = 2.0ms。
         assert_eq!(
             metrics.client_latency_trend[1].value,
             Measurement::Available { value: 2.0 }
         );
-        // 空闲秒（第 2 秒）不能伪造为 0ms，必须保留不可用标记。
-        assert!(matches!(
+        // 第 2 秒虽无新请求，但过去 60 秒内仍有第 1 秒样本，滚动均耗保持 2.0ms 不出现碎点断线。
+        assert_eq!(
             metrics.client_latency_trend[2].value,
-            Measurement::Unavailable { .. }
-        ));
+            Measurement::Available { value: 2.0 }
+        );
+        // 第 3 秒计入 5ms 后，60s 加权均耗为 (1 + 3 + 5) / 3 = 3.0ms，与标量卡片一致。
+        assert_eq!(
+            metrics.client_latency_trend[3].value,
+            Measurement::Available { value: 3.0 }
+        );
         assert_eq!(
             metrics.upstream_latency_trend[3].value,
+            Measurement::Available { value: 30.0 }
+        );
+
+        // 推进到第 64 秒（第 1 秒与第 3 秒样本均已滑出 60s 窗口）：增量与全量快照均应诚实回落为 NoSamples。
+        let (delta, _) = owner
+            .service_metrics_delta_at(
+                cursor,
+                started_at + Duration::from_secs(64),
+                started + Duration::from_secs(64),
+            )
+            .expect("delta within 600s window should succeed");
+        let full_64 = owner.service_metrics_at(
+            started_at + Duration::from_secs(64),
+            started + Duration::from_secs(64),
+        );
+        // 第 61 秒时第 1 秒（1ms, 3ms）刚滑出，仅剩第 3 秒（5ms）仍在 60s 窗口内。
+        assert_eq!(
+            full_64.client_latency_trend[61].value,
+            Measurement::Available { value: 5.0 }
+        );
+        assert_eq!(
+            full_64.upstream_latency_trend[61].value,
             Measurement::Available { value: 40.0 }
         );
+        // 第 63 秒时第 3 秒也滑出，过去 60 秒完全无样本，返回 NoSamples。
+        assert_eq!(
+            full_64.client_latency_trend[63].value,
+            unavailable(UnavailableReason::NoSamples, None)
+        );
+        assert_eq!(
+            full_64.upstream_latency_trend[63].value,
+            unavailable(UnavailableReason::NoSamples, None)
+        );
+        // 增量后缀与全量快照的对应秒逐点一致。
+        let client_delta_pairs: Vec<_> = delta
+            .client_latency_samples
+            .iter()
+            .map(|sample| (sample.at_ms, &sample.value))
+            .collect();
+        let client_full_pairs: Vec<_> = full_64.client_latency_trend[4..]
+            .iter()
+            .map(|sample| (sample.at_ms, &sample.value))
+            .collect();
+        assert_eq!(client_delta_pairs, client_full_pairs);
+        let upstream_delta_pairs: Vec<_> = delta
+            .upstream_latency_samples
+            .iter()
+            .map(|sample| (sample.at_ms, &sample.value))
+            .collect();
+        let upstream_full_pairs: Vec<_> = full_64.upstream_latency_trend[4..]
+            .iter()
+            .map(|sample| (sample.at_ms, &sample.value))
+            .collect();
+        assert_eq!(upstream_delta_pairs, upstream_full_pairs);
     }
 
     #[cfg(windows)]

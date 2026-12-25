@@ -206,16 +206,18 @@ describe("MetricsTrendChart", () => {
     }
   });
 
-  it("可切换到响应延迟模式查看客户端均耗与上游均耗趋势", () => {
+  it("可切换到响应延迟模式查看 60s 滚动均耗、共享单轴刻度切换、活跃度微条与无样本语义", () => {
     const clientLatency: RateSample[] = [
+      { at_ms: sampledAt - 3_000, value: { state: "unavailable", reason: "no_samples", observed_seconds: null } },
       { at_ms: sampledAt - 2_000, value: { state: "available", value: 1.5 } },
       { at_ms: sampledAt - 1_000, value: { state: "available", value: 2.5 } },
     ];
     const upstreamLatency: RateSample[] = [
+      { at_ms: sampledAt - 3_000, value: { state: "unavailable", reason: "no_samples", observed_seconds: null } },
       { at_ms: sampledAt - 2_000, value: { state: "available", value: 20 } },
       { at_ms: sampledAt - 1_000, value: { state: "available", value: 32 } },
     ];
-    render(
+    const { container } = render(
       <MetricsTrendChart
         metrics={{
           ...metrics,
@@ -227,6 +229,31 @@ describe("MetricsTrendChart", () => {
     );
     fireEvent.click(screen.getByText("响应延迟"));
     expect(screen.getByRole("img", { name: /客户端与上游响应延迟趋势/ })).toBeInTheDocument();
+    expect(screen.getAllByText("ms · 共享轴")).toHaveLength(2);
     expect(screen.getByRole("group")).toHaveAttribute("aria-label", "13:16:14 UTC，客户端均耗 2.5 ms，上游均耗 32 ms");
+
+    // 默认对数刻度，峰值 32ms 落在 0/5/20/50/120ms 档位，共享单左轴不再出现双轴。
+    const latencyAxisLabels = () => [...container.querySelectorAll(".metrics-chart-axis-latency")].map((node) => node.textContent);
+    expect(latencyAxisLabels()).toEqual(["0", "5ms", "20ms", "50ms", "120ms"]);
+    expect(container.querySelector(".metrics-chart-client-latency-area")).not.toBeNull();
+    expect(container.querySelector(".metrics-chart-upstream-latency-area")).not.toBeNull();
+    expect(container.querySelectorAll(".metrics-chart-activity-bar")).toHaveLength(120);
+
+    // 切换为线性刻度后，峰值 32ms 收紧到 32ms 等分轴（0/8/16/24/32ms）。
+    fireEvent.click(screen.getByText("线性"));
+    expect(latencyAxisLabels()).toEqual(["0", "8ms", "16ms", "24ms", "32ms"]);
+
+    // 隐藏上游均耗后，共享轴按仅剩的客户端峰值（2.5ms）动态重算到 3.2ms。
+    fireEvent.click(screen.getByRole("button", { name: /上游均耗/ }));
+    expect(latencyAxisLabels()).toEqual(["0", "0.8ms", "1.6ms", "2.4ms", "3.2ms"]);
+
+    // 重新显示上游并切到无样本秒：明确区分「无请求 / 无回源」并展示 60s 滚动均值口径。
+    fireEvent.click(screen.getByRole("button", { name: /上游均耗/ }));
+    const chart = screen.getByRole("group");
+    fireEvent.keyDown(chart, { key: "Home" });
+    expect(chart).toHaveAttribute("aria-label", "13:16:12 UTC，客户端均耗 无请求，上游均耗 无回源");
+    expect(container.querySelector(".metrics-chart-tooltip")).toHaveTextContent("过去 60 秒滚动均值");
+    expect(container.querySelector(".metrics-chart-tooltip")).toHaveTextContent("无请求");
+    expect(container.querySelector(".metrics-chart-tooltip")).toHaveTextContent("无回源");
   });
 });

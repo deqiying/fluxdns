@@ -1175,12 +1175,53 @@ body {
   background: var(--fx-amber);
 }
 
-.metrics-chart-axis-client-latency {
-  fill: var(--fx-teal);
+.metrics-chart-legend-client-latency strong {
+  color: var(--fx-teal);
 }
 
-.metrics-chart-axis-upstream-latency {
-  fill: var(--fx-amber);
+.metrics-chart-legend-upstream-latency strong {
+  color: var(--fx-amber);
+}
+
+.metrics-chart-plot-latency svg {
+  height: 288px;
+}
+
+.metrics-chart-baseline {
+  stroke: var(--fx-border-strong);
+  stroke-width: 1;
+}
+
+.metrics-chart-axis-latency,
+.metrics-chart-axis-activity {
+  fill: var(--fx-text-3);
+}
+
+.metrics-chart-client-latency-area {
+  fill: url(#metrics-grad-client-latency);
+  pointer-events: none;
+}
+
+.metrics-chart-upstream-latency-area {
+  fill: url(#metrics-grad-upstream-latency);
+  pointer-events: none;
+}
+
+.metrics-chart-activity-bar {
+  fill: var(--fx-text-3);
+  opacity: 0.14;
+}
+
+.metrics-chart-activity-bar.is-active {
+  fill: var(--fx-teal);
+  opacity: 0.3;
+}
+
+.metrics-chart-tooltip-sub {
+  margin-top: -6px;
+  color: var(--fx-text-3);
+  font-style: normal;
+  font-size: 11px;
 }
 
 .metrics-chart-client-latency-line,
