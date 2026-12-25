@@ -1,6 +1,6 @@
 import { useEffect, useState } from "react";
 import { useQuery } from "@tanstack/react-query";
-import { Button, Form, Input, Select, Switch, Tag } from "antd";
+import { Button, Form, Input, InputNumber, Select, Switch, Tag } from "antd";
 import { KeyRound, Pencil } from "lucide-react";
 import type { components } from "@/shared/api/generated-v2";
 import { ChangePasswordModal } from "@/shared/components/ChangePasswordModal";
@@ -14,6 +14,12 @@ import { getSystemConfig } from "./api";
 
 type Schemas = components["schemas"];
 type Logs = Schemas["Logs"];
+
+function deriveMetricsLogPath(logPath: string): string {
+  const idx = Math.max(logPath.lastIndexOf("/"), logPath.lastIndexOf("\\"));
+  if (idx < 0) return "metrics.log";
+  return `${logPath.slice(0, idx + 1)}metrics.log`;
+}
 
 export function SystemSettingsPage() {
   const systemQuery = useQuery({ queryKey: configKeys.system, queryFn: ({ signal }) => getSystemConfig(signal) });
@@ -35,7 +41,13 @@ export function SystemSettingsPage() {
   }, [editing, form]);
 
   const submit = (value: Logs) => {
-    mutation.save({ module: "logs", change: value }, () => setEditing(null));
+    const payload: Logs = {
+      enable: value.enable,
+      level: value.level,
+      path: value.path,
+      ...(typeof value.retention_days === "number" ? { retention_days: value.retention_days } : {}),
+    };
+    mutation.save({ module: "logs", change: payload }, () => setEditing(null));
   };
 
   const error = systemQuery.error ?? logsQuery.error;
@@ -79,6 +91,8 @@ export function SystemSettingsPage() {
             <div className="fx-kv-row"><span className="fx-kv-k">状态</span><span className="fx-kv-v"><Tag color={logs.enable ? "green" : "default"}>{logs.enable ? "启用" : "禁用"}</Tag></span></div>
             <div className="fx-kv-row"><span className="fx-kv-k">级别</span><span className="fx-kv-v fx-mono">{logs.level}</span></div>
             <div className="fx-kv-row"><span className="fx-kv-k">文件</span><span className="fx-kv-v fx-mono">{logs.path}</span></div>
+            <div className="fx-kv-row"><span className="fx-kv-k">指标文件</span><span className="fx-kv-v fx-mono">{deriveMetricsLogPath(logs.path)}</span></div>
+            <div className="fx-kv-row"><span className="fx-kv-k">归档保留</span><span className="fx-kv-v">{logs.retention_days != null ? `${logs.retention_days} 天` : "不自动清理"}</span></div>
           </section>
 
           <section className="fx-card">
@@ -109,6 +123,9 @@ export function SystemSettingsPage() {
           <Form.Item name="enable" label="启用日志" valuePropName="checked"><Switch /></Form.Item>
           <Form.Item name="level" label="日志级别" rules={[{ required: true }]}><Select options={["trace", "debug", "info", "warn", "error"].map((value) => ({ label: value, value }))} /></Form.Item>
           <Form.Item name="path" label="日志文件" rules={[{ required: true }, { max: 4096 }]}><Input /></Form.Item>
+          <Form.Item name="retention_days" label="归档保留天数">
+            <InputNumber min={1} max={3650} precision={0} style={{ width: "100%" }} placeholder="留空表示不自动清理" />
+          </Form.Item>
         </Form>
       </ConfigFormDrawer>
 

@@ -556,10 +556,13 @@ impl ConfigV2 {
             records: resolve(&self.database.records_path),
             snapshot: resolve(&self.dns.cache.clone().unwrap_or_default().persistence.path),
         };
+        let resolved_log = resolve(&self.logs.path);
+        let resolved_metrics_log = super::resolve::derive_metrics_log_path(&resolved_log);
         let protected = [
             lexical_normalize(source),
             work.join("config.yaml"),
-            resolve(&self.logs.path),
+            resolved_log,
+            resolved_metrics_log,
         ];
         let mut report = ConfigErrorReport::default();
         for (field, path) in [

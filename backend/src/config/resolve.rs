@@ -92,6 +92,22 @@ pub struct ResolvedLogs {
     pub enable: bool,
     pub level: LogLevelDto,
     pub path: PathBuf,
+    pub retention_days: Option<u32>,
+}
+
+impl ResolvedLogs {
+    /// 与主日志文件同目录的独立指标快照日志路径（`metrics.log`）。
+    pub fn metrics_path(&self) -> PathBuf {
+        derive_metrics_log_path(&self.path)
+    }
+}
+
+/// 根据主日志文件路径推导同目录的独立 `metrics.log` 路径。
+pub fn derive_metrics_log_path(log_path: &Path) -> PathBuf {
+    match log_path.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => parent.join("metrics.log"),
+        _ => PathBuf::from("metrics.log"),
+    }
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -861,6 +877,7 @@ pub(crate) fn resolve_config_v2(
         enable: config.logs.enable,
         level: config.logs.level,
         path: resolve_path(&work.path, &config.logs.path),
+        retention_days: config.logs.retention_days,
     };
     let webui = ResolvedWebUi {
         enable: config.webui.enable,

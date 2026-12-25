@@ -22,15 +22,18 @@ use tracing_subscriber::layer::{Context, Layer};
 
 mod logging;
 mod registry;
+mod rotation;
 pub(crate) mod timezone;
 pub use logging::LoggingError;
 pub(crate) use logging::{LoggingOwner, LoggingPublishError};
 pub use registry::{LatencyHistogram, MetricSnapshot, REQUEST_LATENCY_BUCKETS_MICROS};
 use registry::{ObservabilityRegistry, RegistryError};
+use rotation::{DailyRotatingFile, display_date_of};
 
 static NEXT_WRITER_INSTANCE: AtomicU64 = AtomicU64::new(0);
 
 static BOOTSTRAP_OUTPUT: OnceLock<Arc<Mutex<OutputTarget>>> = OnceLock::new();
+static BOOTSTRAP_METRICS_OUTPUT: OnceLock<Arc<Mutex<OutputTarget>>> = OnceLock::new();
 type FilteredRegistry = tracing_subscriber::layer::Layered<
     tracing_subscriber::reload::Layer<
         tracing_subscriber::filter::LevelFilter,
@@ -65,6 +68,7 @@ pub fn init_bootstrap() -> Result<(), tracing::subscriber::SetGlobalDefaultError
     let output = BOOTSTRAP_OUTPUT
         .get_or_init(|| Arc::new(Mutex::new(OutputTarget::Stderr)))
         .clone();
+    let _ = BOOTSTRAP_METRICS_OUTPUT.get_or_init(|| Arc::new(Mutex::new(OutputTarget::Sink)));
     let (filter, filter_handle) =
         tracing_subscriber::reload::Layer::new(tracing_subscriber::filter::LevelFilter::INFO);
     let _ = BOOTSTRAP_FILTER.set(filter_handle);
@@ -91,12 +95,13 @@ pub fn init_bootstrap() -> Result<(), tracing::subscriber::SetGlobalDefaultError
 
 /// 在 bootstrap subscriber 已安装后切换到配置指定的真实输出。
 ///
-/// 级别过滤由可 reload 的 bootstrap handle 控制；`enable=false` 时丢弃普通日志，
+/// 级别过滤由可 reload 的 bootstrap handle 控制；`enable=false` 时关闭主日志与指标日志输出，
 /// Application 的 fatal 退出信息仍由进程边界直接写 stderr。
 pub fn configure_final_output(
     enable: bool,
     path: impl AsRef<Path>,
     level: LogLevel,
+    retention_days: Option<u32>,
 ) -> io::Result<()> {
     let output = BOOTSTRAP_OUTPUT.get().ok_or_else(|| {
         io::Error::new(
@@ -104,10 +109,19 @@ pub fn configure_final_output(
             "bootstrap output is not initialized",
         )
     })?;
-    let target = if !enable {
-        OutputTarget::Sink
+    let metrics_output =
+        BOOTSTRAP_METRICS_OUTPUT.get_or_init(|| Arc::new(Mutex::new(OutputTarget::Sink)));
+    let (log_target, metrics_target) = if !enable {
+        (OutputTarget::Sink, OutputTarget::Sink)
     } else {
-        OutputTarget::File(open_log_file(path.as_ref())?)
+        let log_path = path.as_ref().to_path_buf();
+        let metrics_path = crate::config::resolve::derive_metrics_log_path(&log_path);
+        let log_file = DailyRotatingFile::open(log_path, retention_days)?;
+        let metrics_file = DailyRotatingFile::open(metrics_path, retention_days)?;
+        (
+            OutputTarget::RotatingFile(log_file),
+            OutputTarget::RotatingFile(metrics_file),
+        )
     };
     let filter = BOOTSTRAP_FILTER.get().ok_or_else(|| {
         io::Error::new(
@@ -116,6 +130,7 @@ pub fn configure_final_output(
         )
     })?;
     let mut output = lock_unpoisoned(output);
+    let mut metrics = lock_unpoisoned(metrics_output);
     filter
         .reload(if enable {
             level.as_filter()
@@ -123,8 +138,23 @@ pub fn configure_final_output(
             tracing_subscriber::filter::LevelFilter::OFF
         })
         .map_err(|_| io::Error::other("bootstrap filter reload failed"))?;
-    *output = target;
+    *output = log_target;
+    *metrics = metrics_target;
     Ok(())
+}
+
+/// 后台周期清理当前主日志与指标日志的过期归档（仅尝试拿锁，不阻塞写入路径）。
+pub(crate) fn cleanup_expired_bootstrap_logs() {
+    if let Some(output) = BOOTSTRAP_OUTPUT.get()
+        && let Ok(mut guard) = output.try_lock()
+    {
+        guard.cleanup_for_today();
+    }
+    if let Some(metrics) = BOOTSTRAP_METRICS_OUTPUT.get()
+        && let Ok(mut guard) = metrics.try_lock()
+    {
+        guard.cleanup_for_today();
+    }
 }
 
 /// 将进程级 subscriber 的输出层切换为 typed telemetry layer。
@@ -141,8 +171,30 @@ pub fn install_final_tracing(
 
 enum OutputTarget {
     Stderr,
-    File(std::fs::File),
+    RotatingFile(DailyRotatingFile),
     Sink,
+}
+
+impl OutputTarget {
+    fn write_line_for_day(&mut self, record_day: jiff::civil::Date, line: &str) -> io::Result<()> {
+        match self {
+            Self::Stderr => write_line_to(&mut io::stderr(), line),
+            Self::RotatingFile(rotating) => rotating.write_line_for_day(record_day, line),
+            Self::Sink => Ok(()),
+        }
+    }
+
+    fn set_retention_days(&mut self, retention_days: Option<u32>) {
+        if let Self::RotatingFile(rotating) = self {
+            rotating.set_retention_days(retention_days);
+        }
+    }
+
+    fn cleanup_for_today(&mut self) {
+        if let Self::RotatingFile(rotating) = self {
+            rotating.cleanup_for_today();
+        }
+    }
 }
 
 /// 冷启动先创建日志父目录；文件打开失败仍保留原始 I/O 错误供启动边界分类。
@@ -162,7 +214,7 @@ impl Write for SharedOutputWriter {
     fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
         match &mut *lock_unpoisoned(&self.0) {
             OutputTarget::Stderr => io::stderr().write(bytes),
-            OutputTarget::File(file) => file.write(bytes),
+            OutputTarget::RotatingFile(file) => file.write_raw(bytes),
             OutputTarget::Sink => Ok(bytes.len()),
         }
     }
@@ -170,7 +222,7 @@ impl Write for SharedOutputWriter {
     fn flush(&mut self) -> io::Result<()> {
         match &mut *lock_unpoisoned(&self.0) {
             OutputTarget::Stderr => io::stderr().flush(),
-            OutputTarget::File(file) => file.flush(),
+            OutputTarget::RotatingFile(file) => file.flush_raw(),
             OutputTarget::Sink => Ok(()),
         }
     }
@@ -290,18 +342,32 @@ pub trait TelemetryOutput: Send + Sync {
     fn write_health(&self, event: &ComponentHealthEvent) -> Result<(), PortError>;
 }
 
+enum OutputChannel {
+    Plain(Mutex<Box<dyn Write + Send>>),
+    Rotating(Arc<Mutex<OutputTarget>>),
+}
+
+impl OutputChannel {
+    fn write_line(&self, record_day: jiff::civil::Date, line: &str) -> io::Result<()> {
+        match self {
+            Self::Plain(writer) => write_line_to(&mut **lock_unpoisoned(writer), line),
+            Self::Rotating(target) => lock_unpoisoned(target).write_line_for_day(record_day, line),
+        }
+    }
+}
+
 /// 将已经通过 typed telemetry 契约校验的事件写入真实文本输出。
 ///
-/// 输出 adapter 不接收原始请求、header 或 adapter error；事件中的 request digest、
-/// configured ID 和 message 仍按稳定字段写出。主输出失败时尝试写入 stderr fallback，
-/// 两个输出都失败才返回安全的 `PortError`。
+/// 输出 adapter 不接收原始请求、header 或 adapter error；生产路径将主日志（log/health）
+/// 与指标快照（metric）路由到各自的按日滚动文件，主输出失败时尝试写入 stderr fallback。
 pub struct StructuredTelemetryOutput {
-    writer: Mutex<Box<dyn Write + Send>>,
+    log_channel: OutputChannel,
+    metrics_channel: Option<OutputChannel>,
     fallback: Mutex<Option<Box<dyn Write + Send>>>,
 }
 
 impl StructuredTelemetryOutput {
-    /// 绑定同步输出目标；该入口不配置失败 fallback。
+    /// 绑定同步输出目标；该入口不配置失败 fallback，log/metric 共用同一 writer（供单测与工具使用）。
     pub(crate) fn from_writer(writer: Box<dyn Write + Send>) -> Self {
         Self::from_writer_with_fallback(writer, None)
     }
@@ -311,16 +377,21 @@ impl StructuredTelemetryOutput {
         fallback: Option<Box<dyn Write + Send>>,
     ) -> Self {
         Self {
-            writer: Mutex::new(writer),
+            log_channel: OutputChannel::Plain(Mutex::new(writer)),
+            metrics_channel: None,
             fallback: Mutex::new(fallback),
         }
     }
 
-    fn shared(output: Arc<Mutex<OutputTarget>>) -> Self {
-        Self::from_writer_with_fallback(
-            Box::new(SharedOutputWriter(output)),
-            Some(Box::new(io::stderr())),
-        )
+    fn shared_pair(
+        log_output: Arc<Mutex<OutputTarget>>,
+        metrics_output: Arc<Mutex<OutputTarget>>,
+    ) -> Self {
+        Self {
+            log_channel: OutputChannel::Rotating(log_output),
+            metrics_channel: Some(OutputChannel::Rotating(metrics_output)),
+            fallback: Mutex::new(Some(Box::new(io::stderr()))),
+        }
     }
 
     pub fn file(path: impl AsRef<Path>) -> io::Result<Self> {
@@ -335,12 +406,13 @@ impl StructuredTelemetryOutput {
         Self::from_writer(Box::new(io::stderr()))
     }
 
-    fn write_line(&self, line: &str) -> Result<(), PortError> {
-        let primary_succeeded = {
-            let mut writer = lock_unpoisoned(&self.writer);
-            write_line_to(&mut **writer, line).is_ok()
-        };
-        if primary_succeeded {
+    fn write_to_channel(
+        &self,
+        channel: &OutputChannel,
+        record_day: jiff::civil::Date,
+        line: &str,
+    ) -> Result<(), PortError> {
+        if channel.write_line(record_day, line).is_ok() {
             return Ok(());
         }
 
@@ -360,6 +432,19 @@ impl StructuredTelemetryOutput {
         )
         .with_safe_context("output write failed"))
     }
+
+    fn write_log_line(&self, record_day: jiff::civil::Date, line: &str) -> Result<(), PortError> {
+        self.write_to_channel(&self.log_channel, record_day, line)
+    }
+
+    fn write_metrics_line(
+        &self,
+        record_day: jiff::civil::Date,
+        line: &str,
+    ) -> Result<(), PortError> {
+        let channel = self.metrics_channel.as_ref().unwrap_or(&self.log_channel);
+        self.write_to_channel(channel, record_day, line)
+    }
 }
 
 fn write_line_to(writer: &mut dyn Write, line: &str) -> io::Result<()> {
@@ -370,8 +455,17 @@ fn write_line_to(writer: &mut dyn Write, line: &str) -> io::Result<()> {
 
 impl TelemetryOutput for StructuredTelemetryOutput {
     fn write_log(&self, event: &LogEvent) -> Result<(), PortError> {
-        self.write_line(&format!(
-            "{{\"time\":{},\"kind\":\"log\",\"level\":\"{}\",\"event\":{},\"component\":\"{}\",\"has_request_digest\":{},\"has_configured_id\":{},\"outcome\":\"{}\",\"runtime_revision\":{},\"message\":{}}}",
+        let mut extra = String::new();
+        if let Some(op) = &event.operation {
+            extra.push_str(",\"operation\":");
+            extra.push_str(&json_escape(op.as_str()));
+        }
+        if let Some(cls) = &event.error_class {
+            extra.push_str(",\"error_class\":");
+            extra.push_str(&json_escape(cls.as_str()));
+        }
+        let line = format!(
+            "{{\"time\":{},\"kind\":\"log\",\"level\":\"{}\",\"event\":{},\"component\":\"{}\",\"has_request_digest\":{},\"has_configured_id\":{},\"outcome\":\"{}\",\"runtime_revision\":{},\"message\":{}{}}}",
             json_escape(&format_log_time(event.occurred_at)?),
             enum_name(event.level),
             json_escape(event.name.as_str()),
@@ -383,23 +477,27 @@ impl TelemetryOutput for StructuredTelemetryOutput {
                 .runtime_revision
                 .map_or_else(|| "null".to_owned(), |revision| revision.0.to_string()),
             json_escape(event.message),
-        ))
+            extra,
+        );
+        self.write_log_line(display_date_of(event.occurred_at), &line)
     }
 
     fn write_metric(&self, event: &MetricEvent) -> Result<(), PortError> {
+        let now = SystemTime::now();
         let labels = event
             .labels()
             .iter()
             .map(metric_label)
             .collect::<Vec<_>>()
             .join(",");
-        self.write_line(&format!(
+        let line = format!(
             "{{\"time\":{},\"kind\":\"metric\",\"name\":\"{}\",\"labels\":[{}],\"value\":\"{:?}\"}}",
-            json_escape(&format_log_time(SystemTime::now())?),
+            json_escape(&format_log_time(now)?),
             enum_name(event.name()),
             labels,
             event.value(),
-        ))
+        );
+        self.write_metrics_line(display_date_of(now), &line)
     }
 
     fn write_metric_snapshot(
@@ -407,6 +505,7 @@ impl TelemetryOutput for StructuredTelemetryOutput {
         instance: &str,
         metric: &MetricSnapshot,
     ) -> Result<(), PortError> {
+        let now = SystemTime::now();
         let temporality = match metric.value {
             MetricValue::Counter(_) => "cumulative",
             MetricValue::Gauge(_) => "instantaneous",
@@ -429,22 +528,24 @@ impl TelemetryOutput for StructuredTelemetryOutput {
             }).collect::<Vec<_>>(),
         }));
         // 顶层字段显式排序，避免 serde_json::Value 将 histogram 等字段排到时间之前。
-        self.write_line(&format!(
+        let line = format!(
             "{{\"time\":{},\"kind\":\"metric\",\"name\":\"{}\",\"labels\":{},\"value\":\"{:?}\",\"histogram\":{},\"temporality\":\"{}\",\"writer_instance\":{}}}",
-            json_escape(&format_log_time(SystemTime::now())?),
+            json_escape(&format_log_time(now)?),
             enum_name(metric.name),
             serde_json::json!(labels),
             metric.value,
             serde_json::json!(histogram),
             temporality,
             json_escape(instance),
-        ))
+        );
+        self.write_metrics_line(display_date_of(now), &line)
     }
 
     fn write_health(&self, event: &ComponentHealthEvent) -> Result<(), PortError> {
-        self.write_line(&format!(
+        let now = SystemTime::now();
+        let line = format!(
             "{{\"time\":{},\"kind\":\"health\",\"component\":\"{}\",\"state\":\"{}\",\"retry_count\":{},\"stale_age_micros\":{},\"persistence_gap\":{}}}",
-            json_escape(&format_log_time(SystemTime::now())?),
+            json_escape(&format_log_time(now)?),
             enum_name(event.component),
             enum_name(event.state),
             event.retry_count,
@@ -452,7 +553,8 @@ impl TelemetryOutput for StructuredTelemetryOutput {
                 .stale_age_micros
                 .map_or_else(|| "null".to_owned(), |value| value.to_string()),
             event.persistence_gap,
-        ))
+        );
+        self.write_log_line(display_date_of(now), &line)
     }
 }
 
@@ -556,10 +658,12 @@ struct TelemetryHealthRecord {
     retry_count: u64,
     stale_age_micros: Option<u64>,
     persistence_gap: bool,
+    /// 记录最近一次真正入队落盘的健康事件是否为无 gap 的 Healthy，避免内部恢复误抑制恢复日志。
+    last_emitted_healthy: bool,
 }
 
 impl TelemetryHealthRecord {
-    fn from_event(event: &ComponentHealthEvent) -> Self {
+    fn from_event(event: &ComponentHealthEvent, emitted: bool) -> Self {
         Self {
             state: event.state,
             first_seen: event.first_seen,
@@ -568,6 +672,9 @@ impl TelemetryHealthRecord {
             retry_count: event.retry_count,
             stale_age_micros: event.stale_age_micros,
             persistence_gap: event.persistence_gap,
+            last_emitted_healthy: emitted
+                && event.state == ComponentHealthState::Healthy
+                && !event.persistence_gap,
         }
     }
 
@@ -611,6 +718,7 @@ pub struct TelemetryWriter {
     flush_lock: Mutex<()>,
     health: Mutex<BTreeMap<TelemetryComponent, TelemetryHealthRecord>>,
     metrics: ObservabilityRegistry,
+    last_emitted_metrics: Mutex<Option<Vec<MetricSnapshot>>>,
     instance: String,
 }
 
@@ -638,6 +746,7 @@ impl TelemetryWriter {
             flush_lock: Mutex::new(()),
             health: Mutex::new(BTreeMap::new()),
             metrics: ObservabilityRegistry::new(),
+            last_emitted_metrics: Mutex::new(None),
             instance: format!(
                 "{}-{}-{}",
                 SystemTime::now()
@@ -726,6 +835,28 @@ impl TelemetryWriter {
     }
 
     fn flush_now(&self, deadline: Deadline) -> Result<TelemetryFlushSummary, PortError> {
+        self.flush_with_mode(deadline, MetricFlushMode::All)
+    }
+
+    /// 后台周期刷盘入口：始终刷出队列中的日志与健康变化，仅在 `emit_metrics=true` 时增量刷出有变化的指标快照。
+    pub(crate) fn flush_periodic(
+        &self,
+        deadline: Deadline,
+        emit_metrics: bool,
+    ) -> Result<TelemetryFlushSummary, PortError> {
+        let mode = if emit_metrics {
+            MetricFlushMode::ChangedOnly
+        } else {
+            MetricFlushMode::Skip
+        };
+        self.flush_with_mode(deadline, mode)
+    }
+
+    fn flush_with_mode(
+        &self,
+        deadline: Deadline,
+        metric_mode: MetricFlushMode,
+    ) -> Result<TelemetryFlushSummary, PortError> {
         let _flush_guard = lock_unpoisoned(&self.flush_lock);
         let batch_len = lock_unpoisoned(&self.state).queue.len();
         // 每次只处理有界批次，持续日志入队不能饿死聚合快照输出。
@@ -770,21 +901,33 @@ impl TelemetryWriter {
                 }
             }
         }
-        for metric in self.metric_snapshot() {
-            self.check_flush_deadline(deadline)?;
-            match self.output.write_metric_snapshot(&self.instance, &metric) {
-                Ok(()) => {
-                    let mut state = lock_unpoisoned(&self.state);
-                    state.emitted = state.emitted.saturating_add(1);
+        if metric_mode != MetricFlushMode::Skip {
+            let current = self.metric_snapshot();
+            let previous = lock_unpoisoned(&self.last_emitted_metrics).clone();
+            for metric in &current {
+                if metric_mode == MetricFlushMode::ChangedOnly
+                    && previous
+                        .as_ref()
+                        .is_some_and(|prev| prev.iter().any(|old| old == metric))
+                {
+                    continue;
                 }
-                Err(error) => {
-                    let mut state = lock_unpoisoned(&self.state);
-                    state.failed = state.failed.saturating_add(1);
-                    drop(state);
-                    self.record_output_failure(Instant::now());
-                    return Err(error);
+                self.check_flush_deadline(deadline)?;
+                match self.output.write_metric_snapshot(&self.instance, metric) {
+                    Ok(()) => {
+                        let mut state = lock_unpoisoned(&self.state);
+                        state.emitted = state.emitted.saturating_add(1);
+                    }
+                    Err(error) => {
+                        let mut state = lock_unpoisoned(&self.state);
+                        state.failed = state.failed.saturating_add(1);
+                        drop(state);
+                        self.record_output_failure(Instant::now());
+                        return Err(error);
+                    }
                 }
             }
+            *lock_unpoisoned(&self.last_emitted_metrics) = Some(current);
         }
         self.check_flush_deadline(deadline)?;
         self.record_output_recovery(Instant::now());
@@ -837,7 +980,7 @@ impl TelemetryWriter {
         };
         health.insert(
             TelemetryComponent::Telemetry,
-            TelemetryHealthRecord::from_event(&event),
+            TelemetryHealthRecord::from_event(&event, false),
         );
     }
 
@@ -863,7 +1006,7 @@ impl TelemetryWriter {
         });
         health.insert(
             TelemetryComponent::Telemetry,
-            TelemetryHealthRecord::from_event(&event),
+            TelemetryHealthRecord::from_event(&event, false),
         );
     }
 }
@@ -967,14 +1110,32 @@ impl MetricsSink for TelemetryWriter {
     }
 }
 
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum MetricFlushMode {
+    All,
+    ChangedOnly,
+    Skip,
+}
+
 impl HealthSink for TelemetryWriter {
     fn update(&self, event: ComponentHealthEvent) -> Result<(), PortError> {
         let mut health = lock_unpoisoned(&self.health);
-        let event = health
-            .get(&event.component)
-            .map_or(event.clone(), |record| record.normalize(event));
-        self.enqueue(TelemetryItem::Health(event.clone()), false)?;
-        health.insert(event.component, TelemetryHealthRecord::from_event(&event));
+        let previous = health.get(&event.component).copied();
+        let event = previous.map_or(event.clone(), |record| record.normalize(event));
+        // 抑制连续重复的健康态心跳刷屏；首次上报、故障后恢复、状态切换、异常态及 persistence_gap 仍完整落盘。
+        let redundant_healthy = previous.is_some_and(|prev| {
+            prev.last_emitted_healthy
+                && event.state == ComponentHealthState::Healthy
+                && !event.persistence_gap
+        });
+        if !redundant_healthy {
+            self.enqueue(TelemetryItem::Health(event.clone()), false)?;
+        }
+        let emitted = !redundant_healthy || previous.is_some_and(|prev| prev.last_emitted_healthy);
+        health.insert(
+            event.component,
+            TelemetryHealthRecord::from_event(&event, emitted),
+        );
         Ok(())
     }
 }
@@ -997,7 +1158,13 @@ pub fn build_runtime_telemetry() -> Result<Arc<TelemetryWriter>, TelemetryRuntim
         .get()
         .cloned()
         .ok_or(TelemetryRuntimeBuildError::BootstrapNotInitialized)?;
-    let output = Arc::new(StructuredTelemetryOutput::shared(output));
+    let metrics_output = BOOTSTRAP_METRICS_OUTPUT
+        .get_or_init(|| Arc::new(Mutex::new(OutputTarget::Sink)))
+        .clone();
+    let output = Arc::new(StructuredTelemetryOutput::shared_pair(
+        output,
+        metrics_output,
+    ));
     TelemetryWriter::new(DEFAULT_TELEMETRY_QUEUE_CAPACITY, output)
         .map(Arc::new)
         .map_err(TelemetryRuntimeBuildError::Writer)
@@ -1021,6 +1188,25 @@ where
             .unwrap_or_else(|| {
                 TelemetryEventName::parse("tracing.event").expect("static event name")
             });
+        let operation = fields
+            .operation
+            .as_deref()
+            .and_then(|value| TelemetryEventName::parse(value.to_owned()).ok());
+        let error_class = fields
+            .error_class
+            .as_deref()
+            .and_then(|value| TelemetryEventName::parse(value.to_owned()).ok());
+        let outcome = fields
+            .outcome
+            .as_deref()
+            .map(telemetry_outcome)
+            .or_else(|| {
+                fields
+                    .error_class
+                    .as_deref()
+                    .map(telemetry_outcome_from_class)
+            })
+            .unwrap_or(OutcomeClass::Success);
         let log = LogEvent {
             occurred_at: std::time::SystemTime::now(),
             level: telemetry_level(*event.metadata().level()),
@@ -1032,13 +1218,11 @@ where
                 .unwrap_or(TelemetryComponent::Application),
             request_digest: None,
             configured_id: None,
-            outcome: fields
-                .outcome
-                .as_deref()
-                .map(telemetry_outcome)
-                .unwrap_or(OutcomeClass::Success),
+            outcome,
             runtime_revision: fields.runtime_revision.map(crate::dns::RuntimeRevision),
             message: event.metadata().name(),
+            operation,
+            error_class,
         };
         let _ = LogSink::emit(self.writer.as_ref(), log);
     }
@@ -1049,6 +1233,8 @@ struct TracingEventFields {
     event_name: Option<String>,
     component: Option<String>,
     outcome: Option<String>,
+    operation: Option<String>,
+    error_class: Option<String>,
     runtime_revision: Option<u64>,
 }
 
@@ -1058,6 +1244,8 @@ impl tracing::field::Visit for TracingEventFields {
             "event" | "event_name" => self.event_name = Some(value.to_owned()),
             "component" => self.component = Some(value.to_owned()),
             "result" | "outcome" => self.outcome = Some(value.to_owned()),
+            "operation" => self.operation = Some(value.to_owned()),
+            "class" | "error_class" => self.error_class = Some(value.to_owned()),
             _ => {}
         }
     }
@@ -1077,6 +1265,16 @@ impl tracing::field::Visit for TracingEventFields {
     fn record_bool(&mut self, _field: &tracing::field::Field, _value: bool) {}
 
     fn record_debug(&mut self, _field: &tracing::field::Field, _value: &dyn fmt::Debug) {}
+}
+
+fn telemetry_outcome_from_class(value: &str) -> OutcomeClass {
+    match value {
+        "timeout" => OutcomeClass::Timeout,
+        "cancelled" | "canceled" => OutcomeClass::Cancelled,
+        "invalid_input" | "rejected" => OutcomeClass::Rejected,
+        "dropped" => OutcomeClass::Dropped,
+        _ => OutcomeClass::Failure,
+    }
 }
 
 fn telemetry_level(level: tracing::Level) -> TelemetryLogLevel {
@@ -1373,6 +1571,8 @@ mod tests {
             outcome: crate::ports::telemetry::OutcomeClass::Success,
             runtime_revision: None,
             message: "safe message",
+            operation: None,
+            error_class: None,
         }
     }
 
@@ -1801,6 +2001,76 @@ mod tests {
         assert_eq!(events[2].retry_count, 2);
         assert_eq!(events[2].stale_age_micros, None);
         assert!(!events[2].persistence_gap);
+    }
+
+    #[test]
+    fn telemetry_writer_suppresses_repeated_healthy_heartbeats_and_emits_changed_metrics() {
+        let output = Arc::new(RecordingTelemetryOutput::default());
+        let writer = TelemetryWriter::new(8, output.clone()).unwrap();
+        HealthSink::update(&writer, telemetry_health()).unwrap();
+        HealthSink::update(&writer, telemetry_health()).unwrap();
+        HealthSink::update(&writer, telemetry_health()).unwrap();
+        writer
+            .flush_periodic(
+                Deadline::new(Instant::now() + Duration::from_secs(1)),
+                false,
+            )
+            .unwrap();
+        // 连续三次 Healthy 心跳只应落盘首次上报。
+        assert_eq!(*output.health.lock().unwrap(), 1);
+        assert!(output.snapshots.lock().unwrap().is_empty());
+
+        // 首次周期指标刷盘写出变化快照，第二次无变化时不重复刷盘。
+        writer.record(accepted_metric(2)).unwrap();
+        writer
+            .flush_periodic(Deadline::new(Instant::now() + Duration::from_secs(1)), true)
+            .unwrap();
+        assert_eq!(output.snapshots.lock().unwrap().len(), 1);
+        writer
+            .flush_periodic(Deadline::new(Instant::now() + Duration::from_secs(1)), true)
+            .unwrap();
+        assert_eq!(output.snapshots.lock().unwrap().len(), 1);
+
+        // 指标增长后再次刷盘才会写出新快照。
+        writer.record(accepted_metric(1)).unwrap();
+        writer
+            .flush_periodic(Deadline::new(Instant::now() + Duration::from_secs(1)), true)
+            .unwrap();
+        assert_eq!(output.snapshots.lock().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn typed_tracing_layer_preserves_safe_operation_and_error_class() {
+        let bytes = Arc::new(StdMutex::new(Vec::new()));
+        let output = Arc::new(StructuredTelemetryOutput::from_writer(Box::new(
+            RecordingWriter(Arc::clone(&bytes)),
+        )));
+        let writer = Arc::new(TelemetryWriter::new(4, output).unwrap());
+        let subscriber = tracing_subscriber::registry().with(TypedTracingLayer {
+            writer: Arc::clone(&writer),
+        });
+        tracing::subscriber::with_default(subscriber, || {
+            tracing::warn!(
+                event = "service_overview_detail_fallback",
+                component = "storage",
+                operation = "detail_overview.sources",
+                class = "timeout",
+                "详情分片聚合失败"
+            );
+        });
+        writer
+            .flush_periodic(
+                Deadline::new(Instant::now() + Duration::from_secs(1)),
+                false,
+            )
+            .unwrap();
+        let text = String::from_utf8(bytes.lock().unwrap().clone()).unwrap();
+        let row: serde_json::Value = serde_json::from_str(text.trim()).unwrap();
+        assert_eq!(row["level"], "warn");
+        assert_eq!(row["event"], "service_overview_detail_fallback");
+        assert_eq!(row["outcome"], "timeout");
+        assert_eq!(row["operation"], "detail_overview.sources");
+        assert_eq!(row["error_class"], "timeout");
     }
 
     #[tokio::test]

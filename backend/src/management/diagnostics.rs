@@ -163,7 +163,17 @@ async fn get_service_overview(
     };
 
     let now_ms = unix_millis_now();
-    let from_ms = now_ms.saturating_sub(span_ms);
+    // 24h 窗口按小时整点对齐（包含当前进行中的整点小时在内的最近 24 小时），与小时预聚合表和 24 根柱子严格对齐。
+    let (from_ms, to_ms) = if window == "24h" {
+        let current_hour_ms = (now_ms / 3_600_000) * 3_600_000;
+        (
+            current_hour_ms.saturating_sub(23 * 3_600_000),
+            current_hour_ms.saturating_add(3_600_000),
+        )
+    } else {
+        let from = now_ms.saturating_sub(span_ms);
+        (from, now_ms.max(from + 1))
+    };
     let deadline = Deadline::new(Instant::now() + Duration::from_secs(5));
     let runtime = queries.coordinator().load();
     let config = runtime.snapshot().config();
@@ -188,7 +198,7 @@ async fn get_service_overview(
     let (agg, data_source, detail_status) = if detail_enabled {
         match queries
             .detail_store()
-            .aggregate_overview_report(from_ms, now_ms.max(from_ms + 1), &options, deadline)
+            .aggregate_overview_report_cached(window, from_ms, to_ms, &options, deadline)
             .await
         {
             Ok(detail_agg) if detail_agg.total_queries > 0 => (detail_agg, "detail_store", "ready"),
@@ -207,8 +217,14 @@ async fn get_service_overview(
                 }
             }
             Err(error) => {
+                let status = if matches!(error.class(), crate::ports::PortErrorClass::Timeout) {
+                    "timeout"
+                } else {
+                    "degraded"
+                };
                 tracing::warn!(
                     event = "service_overview_detail_fallback",
+                    component = "storage",
                     request_id = %request_id.0,
                     operation = error.operation(),
                     class = error.class().as_str(),
@@ -226,7 +242,7 @@ async fn get_service_overview(
                 } else {
                     "empty"
                 };
-                (mem_agg, src, "degraded")
+                (mem_agg, src, status)
             }
         }
     } else {

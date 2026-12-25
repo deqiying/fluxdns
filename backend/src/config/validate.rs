@@ -299,6 +299,27 @@ fn validate_startup(config: &ResourceConfig<'_>, report: &mut ConfigErrorReport)
             "logs.path",
             "log path must not be empty",
         ));
+    } else if config
+        .logs
+        .path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .is_some_and(|name| name.eq_ignore_ascii_case("metrics.log"))
+    {
+        report.push(ConfigError::new(
+            ConfigErrorKind::InvalidValue,
+            "logs.path",
+            "log filename must not be metrics.log because sibling metrics.log is reserved for metrics output",
+        ));
+    }
+    if let Some(days) = config.logs.retention_days
+        && (days == 0 || days > 3650)
+    {
+        report.push(ConfigError::new(
+            ConfigErrorKind::InvalidValue,
+            "logs.retention_days",
+            "log retention_days must be between 1 and 3650",
+        ));
     }
 
     for (path, is_empty, message) in [

@@ -1,7 +1,7 @@
 use super::*;
 use crate::config::model::LogLevelDto;
 use crate::observability::{LoggingError, LoggingOwner};
-use crate::ports::telemetry::{EventName, LogEvent, LogLevel, OutcomeClass};
+use crate::ports::telemetry::{EventName, LogEvent, LogLevel, LogSink, OutcomeClass};
 use crate::runtime::SystemSocketFactory;
 use hickory_proto::rr::RData;
 use std::{
@@ -62,6 +62,8 @@ fn event(name: &str, level: LogLevel) -> LogEvent {
         outcome: OutcomeClass::Success,
         runtime_revision: None,
         message: "logging service test",
+        operation: None,
+        error_class: None,
     }
 }
 

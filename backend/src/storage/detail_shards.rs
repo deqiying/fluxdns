@@ -20,6 +20,10 @@ use crate::dns::Deadline;
 use crate::ports::{PortError, PortErrorClass};
 
 use super::detail_query::DetailQueryState;
+use super::detail_rollups::{
+    BackfillChunkOutcome, apply_realtime_rollup_if_caught_up, backfill_pool_chunk,
+    ensure_rollup_tables, run_backfill_until_stopped,
+};
 use super::resolve_log::ResolveDetailRecord;
 use super::sqlite::{
     SqliteResolveDetailFlushSummary, SqliteResolveDetailRunSummary, apply_resolve_records,
@@ -373,6 +377,7 @@ impl DetailShardStore {
                     PortError::new(PortErrorClass::Unavailable, "detail_shard.write")
                 })?;
                 let row_ids = apply_resolve_records(&mut transaction, records).await?;
+                apply_realtime_rollup_if_caught_up(&mut transaction, records, &row_ids).await?;
                 #[cfg(test)]
                 self.pause_detail_for_test(DetailSqlTestStage::BeforeCommit)
                     .await;
@@ -515,6 +520,7 @@ impl DetailShardStore {
                     PortError::new(PortErrorClass::Unavailable, "detail_shard.write")
                 })?;
                 let row_ids = apply_resolve_records(&mut transaction, records).await?;
+                apply_realtime_rollup_if_caught_up(&mut transaction, records, &row_ids).await?;
                 #[cfg(test)]
                 self.pause_detail_for_test(DetailSqlTestStage::BeforeCommit)
                     .await;
@@ -539,6 +545,84 @@ impl DetailShardStore {
             let _ = deadline_future(deadline, "detail_shard.close", broken.pool.close()).await;
         }
         write
+    }
+
+    /// 启动低优先级后台预聚合回填任务，优先清洗最近分片。
+    pub(crate) fn spawn_rollup_backfill(
+        self: &Arc<Self>,
+        cancellation: crate::dns::Cancellation,
+    ) -> tokio::task::JoinHandle<()> {
+        tokio::spawn(run_backfill_until_stopped(Arc::clone(self), cancellation))
+    }
+
+    /// 对指定可见日分片执行单块轻量预聚合回填；优先复用当日缓存写连接，绝不创建不存在的分片。
+    pub(super) async fn backfill_rollup_chunk(
+        &self,
+        day_utc: i32,
+        today_utc: i32,
+        chunk_size: i64,
+        deadline: Deadline,
+    ) -> Result<BackfillChunkOutcome, PortError> {
+        let _retention_guard = deadline_future(
+            deadline,
+            "detail_rollup.retention_gate",
+            Arc::clone(&self.retention_gate).read_owned(),
+        )
+        .await?;
+        if !self.day_is_visible(day_utc) {
+            return Ok(BackfillChunkOutcome::Done);
+        }
+        let path = self.shard_path(day_utc)?;
+        if !path.exists() {
+            return Ok(BackfillChunkOutcome::Done);
+        }
+        let day_lock = self.day_lock(day_utc);
+        let _day_guard =
+            deadline_future(deadline, "detail_rollup.day_lease", day_lock.write_owned()).await?;
+        if !self.day_is_visible(day_utc) || !path.exists() {
+            return Ok(BackfillChunkOutcome::Done);
+        }
+        validate_shard_path(&path, &self.root, &self.protected_paths)?;
+
+        // 若该日正好是当前缓存写连接，直接复用其 pool，避免额外占租约或与 WAL 写锁竞争。
+        {
+            let slot = deadline_future(
+                deadline,
+                "detail_rollup.writer_cache",
+                self.cached_writer.lock(),
+            )
+            .await?;
+            if let Some(cached) = slot
+                .as_ref()
+                .filter(|c| c.day_utc == day_utc && c.path == path)
+            {
+                return backfill_pool_chunk(&cached.pool, day_utc, today_utc, chunk_size, deadline)
+                    .await;
+            }
+        }
+
+        let _permit = match Arc::clone(&self.permits).try_acquire_owned() {
+            Ok(permit) => permit,
+            Err(tokio::sync::TryAcquireError::NoPermits) => {
+                // 租约满时不抢占前台读/写，稍后重试即可。
+                return Ok(BackfillChunkOutcome::More);
+            }
+            Err(tokio::sync::TryAcquireError::Closed) => {
+                return Ok(BackfillChunkOutcome::Done);
+            }
+        };
+        let preflight = open_shard_pool(&path, false, deadline).await?;
+        let validation = validate_shard_metadata(&preflight, day_utc, deadline).await;
+        preflight.close().await;
+        validation?;
+
+        let pool = open_existing_writable_shard_pool(&path, deadline).await?;
+        let active = self.active.fetch_add(1, Ordering::AcqRel) + 1;
+        self.peak_active.fetch_max(active, Ordering::AcqRel);
+        let result = backfill_pool_chunk(&pool, day_utc, today_utc, chunk_size, deadline).await;
+        let _ = deadline_future(deadline, "detail_rollup.close", pool.close()).await;
+        self.active.fetch_sub(1, Ordering::AcqRel);
+        result
     }
 
     /// 主动关闭并释放复用的当日写入连接；用于停机、水位发布、退役或租约腾让。
@@ -1189,7 +1273,8 @@ async fn open_shard_pool(
     let ro_options = SqliteConnectOptions::new()
         .filename(path)
         .read_only(true)
-        .pragma("cache_size", "-1024")
+        // 只读聚合连接仅在查询期临时持有，读完即释放；适当放大到 4 MiB 以减少大表回表换页。
+        .pragma("cache_size", "-4096")
         .busy_timeout(SQLITE_BUSY_TIMEOUT.min(deadline.remaining(Instant::now())));
     let first = deadline_future(
         deadline,
@@ -1209,7 +1294,7 @@ async fn open_shard_pool(
                 .filename(path)
                 .create_if_missing(false)
                 .pragma("query_only", "ON")
-                .pragma("cache_size", "-1024")
+                .pragma("cache_size", "-4096")
                 .busy_timeout(SQLITE_BUSY_TIMEOUT.min(deadline.remaining(Instant::now())));
             deadline_future(
                 deadline,
@@ -1418,6 +1503,7 @@ async fn initialize_or_validate_shard(
                 .execute(&mut *transaction).await
                 .map_err(|_| PortError::new(PortErrorClass::Unavailable, "detail_shard.duration_column"))?;
         }
+        ensure_rollup_tables(&mut transaction).await?;
         transaction.commit().await.map_err(|_| {
             PortError::new(PortErrorClass::Unavailable, "detail_shard.initialize")
         })?;

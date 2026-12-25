@@ -826,6 +826,8 @@ export interface components {
             /** @enum {string} */
             level: "trace" | "debug" | "info" | "warn" | "error";
             path: components["schemas"]["Path"];
+            /** @description 可选的按日滚动归档日志保留天数；省略或 null 表示不自动清理 */
+            retention_days?: number | null;
         };
         ClientMatch: {
             ips?: string[];
@@ -1197,7 +1199,7 @@ export interface components {
             /** @enum {string} */
             data_source: "detail_store" | "memory_fallback" | "empty";
             /** @enum {string} */
-            detail_status: "ready" | "disabled" | "degraded";
+            detail_status: "ready" | "disabled" | "timeout" | "degraded";
             total_queries: components["schemas"]["DecimalU64"];
             cache_hit_rate: number | null;
             avg_client_response_ms: number | null;

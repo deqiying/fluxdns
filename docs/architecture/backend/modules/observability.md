@@ -10,6 +10,8 @@
 >
 > 2026-11-12 局部评审：新增 OpenWrt UCI 展示时区来源、全平台内嵌规则兜底及启动降级告警；其余观测设计不变。
 >
+> 2026-12-25 局部评审：新增按展示时区自然日滚动与可选 `logs.retention_days` 自动清理、将 `metric` 拆至同目录独立 `metrics.log` 并改为 60 秒增量变化落盘、抑制连续重复的 `healthy` 心跳，并在 `TypedTracingLayer` 中保留安全 `operation`/`error_class` 字段。
+>
 > 关联实现：[observability.rs](../../../../backend/src/observability.rs)、[ports/telemetry.rs](../../../../backend/src/ports/telemetry.rs)、[resolution.rs](../../../../backend/src/resolution.rs)、[service.rs](../../../../backend/src/service.rs)
 >
 > 关联文档：[后端架构](../overview.md) · [配置字段参考](../../../implementation/configuration.md) · [Ports](ports.md) · [Runtime](runtime.md) · [Storage](storage.md)
@@ -50,9 +52,9 @@ log 后续字段为 kind、level、event、component、`has_request_digest`、`h
 
 日志文本中的 `occurred_at_ms` 已由 `time` 替代，采集端需按新字段解析；不得重新按 JSON 字段名称排序后声称保留时间在前的可读性。仅日志展示发生变化，数据库、统计与 Management API 的整数时间契约保持不变。
 
-`TypedTracingLayer::on_event` 只消费受支持字段，忽略任意 Debug payload；实际 LogEvent 的 request_digest/configured_id 在该桥接路径中均为 `None`。tracing 中出现了某个字段，不代表最终 JSON 会保留它。
+`TypedTracingLayer::on_event` 只消费受支持的安全低基数字段（`event`、`component`、`outcome`/`result`、`operation`、`class`/`error_class`、`runtime_revision`），忽略任意 Debug payload；实际 LogEvent 的 request_digest/configured_id 在该桥接路径中均为 `None`。当 `operation` / `error_class` 存在时作为可选字段附在 `kind=log` 行尾，方便排障定位。
 
-字段集合由 typed event 构造，不允许业务代码随意添加任意 key。v1 不实现内建日志轮转；文件配额和轮转交给部署层，模块需正确处理写入失败并进入 degraded。
+字段集合由 typed event 构造，不允许业务代码随意添加任意 key。生产文件输出采用双通道按日滚动：主日志（`logs.path`，承接 `log` 与去重后的 `health` 状态变化）与同目录独立指标日志（`metrics.log`，承接 `metric`）共用 [`DailyRotatingFile`](../../../../backend/src/observability/rotation.rs)，在写入单行前按记录展示时区自然日原子归档旧活跃文件（`<stem>.YYYY-MM-DD[.n][.<ext>]`），避免新日记录混入昨日归档；配置 `logs.retention_days`（`1..=3650`）后自动清理过期普通归档文件，写入失败仍回落 stderr 并标记 degraded。
 
 ## 4. 请求关联边界
 
@@ -71,7 +73,7 @@ log 后续字段为 kind、level、event、component、`has_request_digest`、`h
 | `ResolutionEventsAccepted` | Counter；`Component::Resolution` | `ResolutionPipelineMetrics.accepted`，是完成事件 ingress 接收数，不是所有 DNS 请求，也不等于持久化成功数 |
 | `WriterQueueDepth` | Gauge；`Component::Telemetry` | flush 前 writer 的排队事件数，不含聚合 series |
 
-Service 在既有 5 秒 flush 周期中采样，复用进程级 Source Arc 和共享游标；只在增量成功记录后推进游标，重复/最终采样不重复累计，源倒退明确报错。没有 Resolution owner 时只采样队列深度。正式 app 在 `logs.enable=false` 时仍保留 writer/sampler 与周期任务，但不创建日志文件。
+Service 在既有 5 秒 flush 周期中采样并及时刷出业务日志与健康状态变化；聚合指标快照改为每 60 秒在 `metrics.log` 增量落盘（仅写出相对上次发生变化或首次采集的 series；进程 shutdown 仍写出完整最终快照）。重复上报的 `healthy -> healthy`（且无 `persistence_gap`）心跳不再刷盘，首次上报、状态切换与非健康态仍完整落盘。复用进程级 Source Arc 和共享游标；只在增量成功记录后推进游标，重复/最终采样不重复累计，源倒退明确报错。没有 Resolution owner 时只采样队列深度。正式 app 在 `logs.enable=false` 时仍保留 writer/sampler 与周期任务，但不创建主日志或 `metrics.log`。
 
 后台 `ResolutionRuntime` dispatcher 在更新 stats 后，将同一完成事件交给 `TelemetryWriter::record_resolution`，增加固定 15 个 series：`RequestLatency`、`DnsCoreLatency` 两个 histogram，`RequestsTotal` 六种 outcome 与 `CacheOperations` 七种 cache status（`disabled`/`miss`/`fresh`/`stale`/`expired`/`store_unavailable`/`write_rejected`）计数。每项只使用固定 Component 和枚举标签，不为配置 ID、请求字段或逐 attempt 创建维度。请求包装层与 publisher 仍只有原有无等待移交；关闭详情不影响这些指标。
 

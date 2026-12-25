@@ -37,6 +37,7 @@ impl Fixture {
             enable,
             path: self.root.join(name),
             level,
+            retention_days: None,
         }
     }
 }
@@ -70,6 +71,8 @@ fn log(name: &str, level: LogLevel) -> LogEvent {
         outcome: OutcomeClass::Success,
         runtime_revision: None,
         message: "logging test",
+        operation: None,
+        error_class: None,
     }
 }
 
@@ -133,9 +136,12 @@ async fn off_on_level_and_path_switch_keep_metrics_and_never_replay_disabled_log
     writer.emit(log("accepted.direct", LogLevel::Info)).unwrap();
     writer.flush_now(budget()).unwrap();
     let first = fs::read_to_string(&on.path).unwrap();
+    let metrics = fs::read_to_string(on.metrics_path()).unwrap();
     assert!(first.contains("accepted.tracing") && first.contains("accepted.direct"));
     assert!(!first.contains("filtered") && !first.contains("disabled"));
-    assert!(first.contains("\"kind\":\"metric\"") && first.contains("\"kind\":\"health\""));
+    assert!(first.contains("\"kind\":\"health\""));
+    assert!(!first.contains("\"kind\":\"metric\""));
+    assert!(metrics.contains("\"kind\":\"metric\""));
 
     let warn = fixture.config(true, "first.log", LogLevelDto::Warn);
     writer.emit(log("filtered.queued", LogLevel::Info)).unwrap();
@@ -346,6 +352,7 @@ fn bootstrap_worker() {
         false,
         root.join("disabled.log"),
         super::super::LogLevel::Info,
+        None,
     )
     .unwrap();
     let writer = super::super::build_runtime_telemetry().unwrap();
@@ -354,6 +361,7 @@ fn bootstrap_worker() {
         enable: false,
         level: LogLevelDto::Info,
         path: root.join("disabled.log"),
+        retention_days: None,
     };
     let owner = LoggingOwner::from_bootstrap(off.clone(), Arc::clone(&writer)).unwrap();
     tracing::error!(event = "bootstrap.disabled", "disabled");
@@ -370,6 +378,7 @@ fn bootstrap_worker() {
                     enable: true,
                     level: LogLevelDto::Info,
                     path: root.join("enabled.log"),
+                    retention_days: None,
                 },
                 budget(),
             )

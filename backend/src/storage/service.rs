@@ -127,6 +127,8 @@ pub struct StorageRuntime {
             Result<(ShardedResolveDetailWorker, SqliteResolveDetailRunSummary), PortError>,
         >,
     >,
+    rollup_cancellation: Option<Cancellation>,
+    rollup_task: Option<tokio::task::JoinHandle<()>>,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -295,6 +297,8 @@ impl StorageRuntime {
         ));
         let mut detail_cancellation = None;
         let mut detail_task = None;
+        let mut rollup_cancellation = None;
+        let mut rollup_task = None;
         let detail_writer = if config.dns.resolve_log.enable {
             if let Err(error) = detail_store.startup_write_probe(deadline).await {
                 tracing::warn!(
@@ -318,6 +322,9 @@ impl StorageRuntime {
                 DEFAULT_STORAGE_OPERATION_TIMEOUT,
             )));
             detail_cancellation = Some(cancellation);
+            let backfill_cancel = Cancellation::new();
+            rollup_task = Some(detail_store.spawn_rollup_backfill(backfill_cancel.clone()));
+            rollup_cancellation = Some(backfill_cancel);
             Some(writer)
         } else {
             None
@@ -345,6 +352,8 @@ impl StorageRuntime {
             resolution_metrics: Arc::new(crate::resolution::ResolutionPipelineMetrics::default()),
             detail_cancellation,
             detail_task,
+            rollup_cancellation,
+            rollup_task,
         })
     }
 
@@ -399,6 +408,17 @@ impl StorageRuntime {
         }
         if let Some(cancellation) = self.detail_cancellation.take() {
             cancellation.cancel(CancelReason::Shutdown);
+        }
+        if let Some(cancellation) = self.rollup_cancellation.take() {
+            cancellation.cancel(CancelReason::Shutdown);
+        }
+        if let Some(mut task) = self.rollup_task.take()
+            && tokio::time::timeout(deadline.remaining(std::time::Instant::now()), &mut task)
+                .await
+                .is_err()
+        {
+            task.abort();
+            let _ = task.await;
         }
         let retention_owner = match self.retention_task.take() {
             Some(mut task) => {

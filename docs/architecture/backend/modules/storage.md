@@ -17,6 +17,8 @@
 > 2026-11-10 局部评审：请求级 ECS 独立可空诊断列、4096 字节预算、原子 commit 和旧/回退读取；其余设计沿历史范围。
 >
 > 2026-11-13 局部评审：仅收紧详情 writer 内部 pending 的有界接收、满批失败重试与关闭交还约束；其他设计沿历史范围。
+>
+> 2026-12-25 局部评审：新增日分片内轻量级 ETL 预聚合表（`0004_detail_rollups.sql`）、批写同事务增量更新、历史旧分片后台低优先级回填，`24h` 按小时整点对齐及 `7d`/`30d` 优先走预聚合表并增加 5 秒概览结果缓存。
 
 Storage 模块实现两个相互隔离的持久化 owner：
 
@@ -32,7 +34,8 @@ Storage 模块实现两个相互隔离的持久化 owner：
 | 文件 | 职责 |
 | --- | --- |
 | `detail_shards.rs` | 日分片 layout、日期路径、受限连接 registry、读写/退役 lease、唯一 bounded 生产 detail writer 与关闭边界 |
-| `detail_query.rs` | 稳定 opaque 记录 ID、进程绑定 keyset cursor、跨分片有界读取、retention revision 和 commit cursor/通知基础 |
+| `detail_rollups.rs` | 日分片内 5 张轻量预聚合表（`rollup_timeline_5m` 与 4 张 `rollup_hourly_*`）的内存折叠、同事务增量更新与历史分片后台回填 |
+| `detail_query.rs` | 稳定 opaque 记录 ID、进程绑定 keyset cursor、跨分片有界读取、概览 5 秒缓存与预聚合快路径读取 |
 | `retention.rs` | R/G/T 纯计算、受管文件大小采样、共同水位发布，以及 stats/detail owner 的一致性边界 |
 | `sqlite.rs` | 统计 SQLx pool、当前布局初始化/拒绝旧库、统计 transaction、health/checkpoint/shutdown；日分片复用有界 insert helper |
 | `service.rs` | `StorageRuntime` 组装、分片详情 worker task、统计 backend/detail store 的 shutdown 顺序、resolution metrics owner |

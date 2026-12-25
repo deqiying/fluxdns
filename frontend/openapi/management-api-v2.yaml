@@ -826,6 +826,7 @@ components:
         enable: {type: boolean}
         level: {type: string, enum: [trace, debug, info, warn, error]}
         path: {$ref: "#/components/schemas/Path"}
+        retention_days: {oneOf: [{type: integer, minimum: 1, maximum: 3650}, {type: "null"}], description: 可选的按日滚动归档日志保留天数；省略或 null 表示不自动清理}
     ClientMatch:
       type: object
       additionalProperties: false
@@ -1310,7 +1311,7 @@ components:
         sampled_at_ms: {$ref: "#/components/schemas/SafeInteger"}
         available: {type: boolean}
         data_source: {type: string, enum: [detail_store, memory_fallback, empty]}
-        detail_status: {type: string, enum: [ready, disabled, degraded]}
+        detail_status: {type: string, enum: [ready, disabled, timeout, degraded]}
         total_queries: {$ref: "#/components/schemas/DecimalU64"}
         cache_hit_rate: {oneOf: [{type: number, minimum: 0, maximum: 100}, {type: "null"}]}
         avg_client_response_ms: {oneOf: [{type: number, minimum: 0}, {type: "null"}]}

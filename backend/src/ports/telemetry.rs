@@ -68,6 +68,8 @@ pub struct LogEvent {
     pub outcome: OutcomeClass,
     pub runtime_revision: Option<RuntimeRevision>,
     pub message: &'static str,
+    pub operation: Option<EventName>,
+    pub error_class: Option<EventName>,
 }
 
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]

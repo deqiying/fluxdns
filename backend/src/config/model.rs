@@ -85,6 +85,9 @@ pub struct LogsDto {
     pub enable: bool,
     pub level: LogLevelDto,
     pub path: PathBuf,
+    /// 可选的日志按日滚动归档保留天数（1..=3650）；省略或为 null 表示不自动清理。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retention_days: Option<u32>,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]

@@ -383,6 +383,7 @@ async fn run_command(options: CliOptions) -> Result<(), AppError> {
                 LogLevelDto::Warn => observability::LogLevel::Warn,
                 LogLevelDto::Error => observability::LogLevel::Error,
             },
+            output.resolved.logs.retention_days,
         )
         .map_err(|_| AppError::new(AppErrorKind::Prepare, "日志输出初始化失败"))?;
     }

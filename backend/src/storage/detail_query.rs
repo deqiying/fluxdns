@@ -5,7 +5,7 @@ use std::fmt;
 use std::net::IpAddr;
 use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
 use std::sync::{Arc, Mutex};
-use std::time::{Instant, UNIX_EPOCH};
+use std::time::{Duration, Instant, UNIX_EPOCH};
 
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
@@ -460,11 +460,25 @@ struct CommitClock {
     sequence: u64,
 }
 
+const OVERVIEW_CACHE_TTL: Duration = Duration::from_secs(5);
+const MAX_OVERVIEW_CACHE_ENTRIES: usize = 32;
+
+#[derive(Clone, Debug, Eq, Hash, PartialEq)]
+struct OverviewCacheKey {
+    window: String,
+    top: usize,
+    client_group: String,
+    domain_tab: String,
+    retention_revision: u64,
+}
+
 pub(super) struct DetailQueryState {
     cursor_key: [u8; 32],
     commit_clock: Mutex<CommitClock>,
     retention_revision: AtomicU64,
     commits: broadcast::Sender<Arc<DetailCommitNotification>>,
+    overview_cache:
+        Mutex<std::collections::HashMap<OverviewCacheKey, (Instant, DetailOverviewAggregate)>>,
 }
 
 impl DetailQueryState {
@@ -481,6 +495,7 @@ impl DetailQueryState {
             commit_clock: Mutex::new(CommitClock { epoch, sequence: 0 }),
             retention_revision: AtomicU64::new(0),
             commits,
+            overview_cache: Mutex::new(std::collections::HashMap::new()),
         })
     }
 
@@ -707,6 +722,63 @@ impl DetailShardStore {
         .await
     }
 
+    /// 带 5 秒短 TTL 内存缓存的统计概览聚合入口，避免面板连续刷新或切换视角重复扫库。
+    pub async fn aggregate_overview_report_cached(
+        &self,
+        cache_window: &str,
+        from_utc_millis: u64,
+        to_utc_millis: u64,
+        options: &DetailOverviewOptions,
+        deadline: Deadline,
+    ) -> Result<DetailOverviewAggregate, PortError> {
+        let key = OverviewCacheKey {
+            window: cache_window.to_owned(),
+            top: options.top,
+            client_group: options.client_group.clone(),
+            domain_tab: options.domain_tab.clone(),
+            retention_revision: self
+                .query_state
+                .retention_revision
+                .load(AtomicOrdering::Acquire),
+        };
+        let now = Instant::now();
+        {
+            let cache = self
+                .query_state
+                .overview_cache
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if let Some((cached_at, agg)) = cache.get(&key)
+                && now.saturating_duration_since(*cached_at) < OVERVIEW_CACHE_TTL
+            {
+                return Ok(agg.clone());
+            }
+        }
+        let agg = self
+            .aggregate_overview_report(from_utc_millis, to_utc_millis, options, deadline)
+            .await?;
+        {
+            let mut cache = self
+                .query_state
+                .overview_cache
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            cache.retain(|_, (cached_at, _)| {
+                now.saturating_duration_since(*cached_at) < OVERVIEW_CACHE_TTL
+            });
+            if cache.len() >= MAX_OVERVIEW_CACHE_ENTRIES
+                && let Some(oldest_key) = cache
+                    .iter()
+                    .min_by_key(|(_, (ts, _))| *ts)
+                    .map(|(k, _)| k.clone())
+            {
+                cache.remove(&oldest_key);
+            }
+            cache.insert(key, (now, agg.clone()));
+        }
+        Ok(agg)
+    }
+
     /// 针对 1h/24h/7d/30d 窗口聚合一体化概览与统计报表（来源、真实上游回源、客户端/域名排行、QTYPE 与时段分布）。
     pub async fn aggregate_overview_report(
         &self,
@@ -725,6 +797,10 @@ impl DetailShardStore {
         let end_day = utc_day(to_utc_millis.saturating_sub(1))?;
         let bucket_ms = options.timeline_bucket_ms.max(60_000);
         let bucket_ms_i64 = i64::try_from(bucket_ms).unwrap_or(3_600_000);
+        // 24h / 7d / 30d 优先走分片内小时整点预聚合表；1h 数据量极小且需秒级边界，仅时段图复用 5m 预聚合。
+        let use_hourly_rollup = bucket_ms >= 3_600_000;
+        let from_hour_i64 = (from_i64 / 3_600_000) * 3_600_000;
+        let to_hour_excl_i64 = ((to_i64.saturating_sub(1)) / 3_600_000 + 1) * 3_600_000;
 
         let mut agg = DetailOverviewAggregate::default();
         let mut client_dur_us_sum = 0_u64;
@@ -785,6 +861,312 @@ impl DetailShardStore {
             };
             agg.shards_scanned += 1;
 
+            let rollup_ready =
+                match super::detail_rollups::shard_rollup_is_ready(lease.pool(), deadline).await {
+                    Ok(ready) => ready,
+                    Err(error) if matches!(error.class(), PortErrorClass::Timeout) => {
+                        let _ = lease.close(deadline).await;
+                        return Err(error);
+                    }
+                    Err(_) => false,
+                };
+
+            if use_hourly_rollup && rollup_ready {
+                // 快路径：直接读取分片内小时整点预聚合表，避免回表扫描原始 resolve_log。
+                let summary_rows = deadline_future(
+                    deadline,
+                    "detail_overview.rollup_sources",
+                    sqlx::query(
+                        "SELECT source, cache_status, transport, \
+                                SUM(cnt) AS cnt, SUM(sum_resp_us) AS sum_us \
+                         FROM rollup_hourly_summary \
+                         WHERE hour_ms >= ? AND hour_ms < ? \
+                         GROUP BY source, cache_status, transport",
+                    )
+                    .bind(from_hour_i64)
+                    .bind(to_hour_excl_i64)
+                    .fetch_all(lease.pool()),
+                )
+                .await;
+                let summary_rows = match summary_rows {
+                    Ok(Ok(rows)) => rows,
+                    Err(timeout_err) => {
+                        let _ = lease.close(deadline).await;
+                        return Err(timeout_err);
+                    }
+                    Ok(Err(_)) => {
+                        let _ = lease.close(deadline).await;
+                        return Err(unavailable("detail_overview.rollup_sources"));
+                    }
+                };
+                for row in summary_rows {
+                    let source: String = row.try_get("source").unwrap_or_default();
+                    let cache_status: String = row.try_get("cache_status").unwrap_or_default();
+                    let transport: String = row.try_get("transport").unwrap_or_default();
+                    let cnt = row.try_get::<i64, _>("cnt").unwrap_or(0).max(0) as u64;
+                    let sum_us = row.try_get::<i64, _>("sum_us").unwrap_or(0).max(0) as u64;
+                    agg.total_queries = agg.total_queries.saturating_add(cnt);
+                    client_dur_us_sum = client_dur_us_sum.saturating_add(sum_us);
+                    if source == "cache" && cache_status == "stale" {
+                        agg.optimistic_hits = agg.optimistic_hits.saturating_add(cnt);
+                    } else if source == "cache" {
+                        agg.cache_hits = agg.cache_hits.saturating_add(cnt);
+                    } else if source == "hosts" {
+                        agg.hosts_hits = agg.hosts_hits.saturating_add(cnt);
+                    } else if source == "upstream" {
+                        agg.upstream_queries = agg.upstream_queries.saturating_add(cnt);
+                    } else {
+                        agg.other_queries = agg.other_queries.saturating_add(cnt);
+                    }
+                    match transport.as_str() {
+                        "udp" => agg.transport_udp = agg.transport_udp.saturating_add(cnt),
+                        "tcp" => agg.transport_tcp = agg.transport_tcp.saturating_add(cnt),
+                        "doh" => agg.transport_doh = agg.transport_doh.saturating_add(cnt),
+                        _ => {}
+                    }
+                }
+
+                // 2+3. 一次查询合并读取 RCODE、QTYPE 与真实上游回源统计。
+                let dim_rows = deadline_future(
+                    deadline,
+                    "detail_overview.rollup_dims",
+                    sqlx::query(
+                        "SELECT kind, dim_key, SUM(cnt) AS cnt, SUM(ok_cnt) AS ok_cnt, SUM(sum_us) AS sum_us \
+                         FROM rollup_hourly_dims \
+                         WHERE hour_ms >= ? AND hour_ms < ? \
+                         GROUP BY kind, dim_key",
+                    )
+                    .bind(from_hour_i64)
+                    .bind(to_hour_excl_i64)
+                    .fetch_all(lease.pool()),
+                )
+                .await;
+                if let Ok(Ok(rows)) = dim_rows {
+                    for row in rows {
+                        let kind: String = row.try_get("kind").unwrap_or_default();
+                        let dim_key: String = row.try_get("dim_key").unwrap_or_default();
+                        let cnt = row.try_get::<i64, _>("cnt").unwrap_or(0).max(0) as u64;
+                        match kind.as_str() {
+                            "rcode" => {
+                                if let Ok(code) = dim_key.parse::<u8>() {
+                                    *rcode_map.entry(code.min(15)).or_default() += cnt;
+                                }
+                            }
+                            "qtype" => {
+                                if let Ok(qt) = dim_key.parse::<u16>() {
+                                    *qtype_map.entry(qt).or_default() += cnt;
+                                }
+                            }
+                            "upstream" if !dim_key.is_empty() => {
+                                let ok_cnt =
+                                    row.try_get::<i64, _>("ok_cnt").unwrap_or(0).max(0) as u64;
+                                let sum_us =
+                                    row.try_get::<i64, _>("sum_us").unwrap_or(0).max(0) as u64;
+                                let entry = upstream_map.entry(dim_key).or_default();
+                                entry.0 = entry.0.saturating_add(cnt);
+                                entry.1 = entry.1.saturating_add(ok_cnt);
+                                entry.2 = entry.2.saturating_add(sum_us);
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+
+                // 4. 时段分布（由 5m 预聚合表二次按目标桶合并，单日最多 288 行）。
+                let timeline_rows = deadline_future(
+                    deadline,
+                    "detail_overview.rollup_timeline",
+                    sqlx::query(
+                        "SELECT (bucket_5m_ms / ?) * ? AS bstart, \
+                                SUM(cache_cnt) AS cache_cnt, SUM(opt_cnt) AS opt_cnt, \
+                                SUM(up_cnt) AS up_cnt, SUM(hosts_cnt) AS hosts_cnt, \
+                                SUM(other_cnt) AS other_cnt \
+                         FROM rollup_timeline_5m \
+                         WHERE bucket_5m_ms >= ? AND bucket_5m_ms < ? \
+                         GROUP BY bstart",
+                    )
+                    .bind(bucket_ms_i64)
+                    .bind(bucket_ms_i64)
+                    .bind(from_hour_i64)
+                    .bind(to_hour_excl_i64)
+                    .fetch_all(lease.pool()),
+                )
+                .await;
+                if let Ok(Ok(rows)) = timeline_rows {
+                    for row in rows {
+                        let bstart = row.try_get::<i64, _>("bstart").unwrap_or(0).max(0) as u64;
+                        let entry =
+                            timeline_map
+                                .entry(bstart)
+                                .or_insert_with(|| DetailTimelineBucket {
+                                    bucket_start_ms: bstart,
+                                    ..Default::default()
+                                });
+                        entry.cache_hit = entry.cache_hit.saturating_add(
+                            row.try_get::<i64, _>("cache_cnt").unwrap_or(0).max(0) as u64,
+                        );
+                        entry.optimistic_hit = entry.optimistic_hit.saturating_add(
+                            row.try_get::<i64, _>("opt_cnt").unwrap_or(0).max(0) as u64,
+                        );
+                        entry.upstream = entry.upstream.saturating_add(
+                            row.try_get::<i64, _>("up_cnt").unwrap_or(0).max(0) as u64,
+                        );
+                        entry.hosts = entry.hosts.saturating_add(
+                            row.try_get::<i64, _>("hosts_cnt").unwrap_or(0).max(0) as u64,
+                        );
+                        entry.other = entry.other.saturating_add(
+                            row.try_get::<i64, _>("other_cnt").unwrap_or(0).max(0) as u64,
+                        );
+                    }
+                }
+
+                // 5. 客户端排行（预聚合表）。
+                let client_sql: &'static str = if options.client_group == "ip" {
+                    "SELECT CASE WHEN client_ip != '' THEN client_ip ELSE 'unknown' END AS ckey, \
+                            MAX(NULLIF(matched_client_id, '')) AS mcid, \
+                            MAX(NULLIF(client_ip, '')) AS cip, \
+                            SUM(cnt) AS cnt, SUM(cache_cnt) AS cache_cnt, \
+                            SUM(sum_resp_us) AS sum_us, \
+                            MAX(has_udp) AS has_udp, MAX(has_tcp) AS has_tcp, MAX(has_doh) AS has_doh \
+                     FROM rollup_hourly_client \
+                     WHERE hour_ms >= ? AND hour_ms < ? \
+                     GROUP BY ckey ORDER BY cnt DESC LIMIT 200"
+                } else {
+                    "SELECT CASE WHEN matched_client_id != '' THEN 'id:' || matched_client_id \
+                                 WHEN client_ip != '' THEN 'ip:' || client_ip \
+                                 ELSE 'unknown' END AS ckey, \
+                            MAX(NULLIF(matched_client_id, '')) AS mcid, \
+                            MAX(NULLIF(client_ip, '')) AS cip, \
+                            SUM(cnt) AS cnt, SUM(cache_cnt) AS cache_cnt, \
+                            SUM(sum_resp_us) AS sum_us, \
+                            MAX(has_udp) AS has_udp, MAX(has_tcp) AS has_tcp, MAX(has_doh) AS has_doh \
+                     FROM rollup_hourly_client \
+                     WHERE hour_ms >= ? AND hour_ms < ? \
+                     GROUP BY ckey ORDER BY cnt DESC LIMIT 200"
+                };
+                let client_rows = deadline_future(
+                    deadline,
+                    "detail_overview.rollup_clients",
+                    sqlx::query(client_sql)
+                        .bind(from_hour_i64)
+                        .bind(to_hour_excl_i64)
+                        .fetch_all(lease.pool()),
+                )
+                .await;
+                if let Ok(Ok(rows)) = client_rows {
+                    for row in rows {
+                        let Ok(ckey) = row.try_get::<String, _>("ckey") else {
+                            continue;
+                        };
+                        let mcid: Option<String> = row.try_get("mcid").ok().flatten();
+                        let cip: Option<String> = row.try_get("cip").ok().flatten();
+                        let cnt = row.try_get::<i64, _>("cnt").unwrap_or(0).max(0) as u64;
+                        let cache_cnt =
+                            row.try_get::<i64, _>("cache_cnt").unwrap_or(0).max(0) as u64;
+                        let sum_us = row.try_get::<i64, _>("sum_us").unwrap_or(0).max(0) as u64;
+                        let entry = client_map.entry(ckey).or_default();
+                        entry.queries = entry.queries.saturating_add(cnt);
+                        entry.cache_hits = entry.cache_hits.saturating_add(cache_cnt);
+                        entry.dur_us_sum = entry.dur_us_sum.saturating_add(sum_us);
+                        entry.udp |= row.try_get::<i64, _>("has_udp").unwrap_or(0) > 0;
+                        entry.tcp |= row.try_get::<i64, _>("has_tcp").unwrap_or(0) > 0;
+                        entry.doh |= row.try_get::<i64, _>("has_doh").unwrap_or(0) > 0;
+                        if entry.matched_client_id.is_none() {
+                            entry.matched_client_id = mcid;
+                        }
+                        if entry.client_ip.is_none() {
+                            entry.client_ip = cip;
+                        }
+                    }
+                }
+
+                // 6. 域名排行（预聚合表）。
+                let domain_sql: &'static str = match options.domain_tab.as_str() {
+                    "slow" => {
+                        "SELECT canonical_qname AS qname, SUM(cnt) AS cnt, \
+                                SUM(up_cnt) AS up_cnt, SUM(err_cnt) AS err_cnt, \
+                                SUM(sum_resp_us) AS sum_us, \
+                                CAST(SUM(sum_resp_us) AS REAL) / SUM(cnt) AS avg_us, \
+                                MIN(sample_qtype) AS sample_qt, \
+                                MAX(sample_err_rcode) AS sample_err_rc \
+                         FROM rollup_hourly_domain \
+                         WHERE hour_ms >= ? AND hour_ms < ? \
+                         GROUP BY canonical_qname HAVING SUM(cnt) >= 2 \
+                         ORDER BY avg_us DESC, cnt DESC LIMIT 200"
+                    }
+                    "error" => {
+                        "SELECT canonical_qname AS qname, SUM(cnt) AS cnt, \
+                                SUM(up_cnt) AS up_cnt, SUM(err_cnt) AS err_cnt, \
+                                SUM(sum_resp_us) AS sum_us, \
+                                MIN(sample_qtype) AS sample_qt, \
+                                MAX(sample_err_rcode) AS sample_err_rc \
+                         FROM rollup_hourly_domain \
+                         WHERE hour_ms >= ? AND hour_ms < ? \
+                         GROUP BY canonical_qname HAVING SUM(err_cnt) > 0 \
+                         ORDER BY err_cnt DESC, cnt DESC LIMIT 200"
+                    }
+                    _ => {
+                        "SELECT canonical_qname AS qname, SUM(cnt) AS cnt, \
+                                SUM(up_cnt) AS up_cnt, SUM(err_cnt) AS err_cnt, \
+                                SUM(sum_resp_us) AS sum_us, \
+                                MIN(sample_qtype) AS sample_qt, \
+                                MAX(sample_err_rcode) AS sample_err_rc \
+                         FROM rollup_hourly_domain \
+                         WHERE hour_ms >= ? AND hour_ms < ? \
+                         GROUP BY canonical_qname ORDER BY cnt DESC LIMIT 200"
+                    }
+                };
+                let domain_rows = deadline_future(
+                    deadline,
+                    "detail_overview.rollup_domains",
+                    sqlx::query(domain_sql)
+                        .bind(from_hour_i64)
+                        .bind(to_hour_excl_i64)
+                        .fetch_all(lease.pool()),
+                )
+                .await;
+                if let Ok(Ok(rows)) = domain_rows {
+                    for row in rows {
+                        let Ok(raw_qname) = row.try_get::<String, _>("qname") else {
+                            continue;
+                        };
+                        let qname = raw_qname.trim_end_matches('.').to_owned();
+                        if qname.is_empty() {
+                            continue;
+                        }
+                        let cnt = row.try_get::<i64, _>("cnt").unwrap_or(0).max(0) as u64;
+                        let up_cnt = row.try_get::<i64, _>("up_cnt").unwrap_or(0).max(0) as u64;
+                        let err_cnt = row.try_get::<i64, _>("err_cnt").unwrap_or(0).max(0) as u64;
+                        let sum_us = row.try_get::<i64, _>("sum_us").unwrap_or(0).max(0) as u64;
+                        let sample_qt = row
+                            .try_get::<i64, _>("sample_qt")
+                            .unwrap_or(1)
+                            .clamp(0, 65535) as u16;
+                        let sample_err_rc = row
+                            .try_get::<Option<i64>, _>("sample_err_rc")
+                            .ok()
+                            .flatten()
+                            .map(|v| v.clamp(0, 15) as u8);
+                        let entry = domain_map.entry(qname).or_default();
+                        entry.queries = entry.queries.saturating_add(cnt);
+                        entry.upstream_queries = entry.upstream_queries.saturating_add(up_cnt);
+                        entry.error_queries = entry.error_queries.saturating_add(err_cnt);
+                        entry.dur_us_sum = entry.dur_us_sum.saturating_add(sum_us);
+                        if cnt >= entry.primary_qtype_votes {
+                            entry.primary_qtype_votes = cnt;
+                            entry.primary_qtype = sample_qt;
+                        }
+                        if err_cnt >= entry.top_error_votes && sample_err_rc.is_some() {
+                            entry.top_error_votes = err_cnt;
+                            entry.top_error_rcode = sample_err_rc;
+                        }
+                    }
+                }
+
+                lease.close(deadline).await?;
+                continue;
+            }
+
             // 探测该分片是否具备新微秒耗时列，兼容旧只读分片不报错。
             let col_flags = deadline_future(
                 deadline,
@@ -828,7 +1210,11 @@ impl DetailShardStore {
             .await;
             let summary_rows = match summary_rows {
                 Ok(Ok(rows)) => rows,
-                Ok(Err(_)) | Err(_) => {
+                Err(timeout_err) => {
+                    let _ = lease.close(deadline).await;
+                    return Err(timeout_err);
+                }
+                Ok(Err(_)) => {
                     let _ = lease.close(deadline).await;
                     return Err(unavailable("detail_overview.sources"));
                 }
@@ -951,28 +1337,50 @@ impl DetailShardStore {
                 }
             }
 
-            // 4. 时段分布堆叠分桶。
-            let timeline_rows = deadline_future(
-                deadline,
-                "detail_overview.timeline",
-                sqlx::query(
-                    "SELECT (event_time_utc_millis / ?) * ? AS bstart, \
-                            SUM(CASE WHEN source = 'cache' AND cache_status = 'stale' THEN 1 ELSE 0 END) AS opt_cnt, \
-                            SUM(CASE WHEN source = 'cache' AND cache_status != 'stale' THEN 1 ELSE 0 END) AS cache_cnt, \
-                            SUM(CASE WHEN source = 'upstream' THEN 1 ELSE 0 END) AS up_cnt, \
-                            SUM(CASE WHEN source = 'hosts' THEN 1 ELSE 0 END) AS hosts_cnt, \
-                            SUM(CASE WHEN source NOT IN ('cache', 'upstream', 'hosts') THEN 1 ELSE 0 END) AS other_cnt \
-                     FROM resolve_log \
-                     WHERE event_time_utc_millis >= ? AND event_time_utc_millis < ? \
-                     GROUP BY bstart",
+            // 4. 时段分布堆叠分桶（1h 窗口在预聚合已就绪时直接复用 5m 预聚合表）。
+            let timeline_rows = if rollup_ready {
+                deadline_future(
+                    deadline,
+                    "detail_overview.rollup_timeline",
+                    sqlx::query(
+                        "SELECT (bucket_5m_ms / ?) * ? AS bstart, \
+                                SUM(opt_cnt) AS opt_cnt, SUM(cache_cnt) AS cache_cnt, \
+                                SUM(up_cnt) AS up_cnt, SUM(hosts_cnt) AS hosts_cnt, \
+                                SUM(other_cnt) AS other_cnt \
+                         FROM rollup_timeline_5m \
+                         WHERE bucket_5m_ms >= ? AND bucket_5m_ms < ? \
+                         GROUP BY bstart",
+                    )
+                    .bind(bucket_ms_i64)
+                    .bind(bucket_ms_i64)
+                    .bind((from_i64 / 300_000) * 300_000)
+                    .bind(to_i64)
+                    .fetch_all(lease.pool()),
                 )
-                .bind(bucket_ms_i64)
-                .bind(bucket_ms_i64)
-                .bind(from_i64)
-                .bind(to_i64)
-                .fetch_all(lease.pool()),
-            )
-            .await;
+                .await
+            } else {
+                deadline_future(
+                    deadline,
+                    "detail_overview.timeline",
+                    sqlx::query(
+                        "SELECT (event_time_utc_millis / ?) * ? AS bstart, \
+                                SUM(CASE WHEN source = 'cache' AND cache_status = 'stale' THEN 1 ELSE 0 END) AS opt_cnt, \
+                                SUM(CASE WHEN source = 'cache' AND cache_status != 'stale' THEN 1 ELSE 0 END) AS cache_cnt, \
+                                SUM(CASE WHEN source = 'upstream' THEN 1 ELSE 0 END) AS up_cnt, \
+                                SUM(CASE WHEN source = 'hosts' THEN 1 ELSE 0 END) AS hosts_cnt, \
+                                SUM(CASE WHEN source NOT IN ('cache', 'upstream', 'hosts') THEN 1 ELSE 0 END) AS other_cnt \
+                         FROM resolve_log \
+                         WHERE event_time_utc_millis >= ? AND event_time_utc_millis < ? \
+                         GROUP BY bstart",
+                    )
+                    .bind(bucket_ms_i64)
+                    .bind(bucket_ms_i64)
+                    .bind(from_i64)
+                    .bind(to_i64)
+                    .fetch_all(lease.pool()),
+                )
+                .await
+            };
             if let Ok(Ok(rows)) = timeline_rows {
                 for row in rows {
                     let bstart = row.try_get::<i64, _>("bstart").unwrap_or(0).max(0) as u64;

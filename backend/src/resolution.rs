@@ -884,6 +884,8 @@ mod tests {
                 outcome: OutcomeClass::Success,
                 runtime_revision: None,
                 message: "test",
+                operation: None,
+                error_class: None,
             })
             .unwrap();
         for (duration, outcome, cache) in [

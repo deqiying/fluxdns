@@ -313,11 +313,14 @@ ConfigV2
 
 | 字段 | 类型 | 条件 | 说明 |
 | --- | --- | --- | --- |
-| `logs.enable` | boolean | 必填 | 是否启用服务日志。 |
+| `logs.enable` | boolean | 必填 | 是否启用服务日志与指标日志文件输出。 |
 | `logs.level` | string | 必填 | 日志级别；v1 接受 `trace`、`debug`、`info`、`warn`、`error`，大小写归一化，未知值拒绝。 |
-| `logs.path` | string | 必填 | 日志文件路径；相对路径以 `work.path` 为基准。 |
+| `logs.path` | string | 必填 | 主服务日志文件路径；相对路径以 `work.path` 为基准。文件名不得为 `metrics.log`（同目录 `metrics.log` 保留给独立指标快照日志）。 |
+| `logs.retention_days` | integer \| null | 可选 | 按展示时区自然日滚动归档后的保留天数，范围 `1..=3650`；省略或为 `null` 表示不自动清理历史归档。同时作用于主日志与 `metrics.log` 归档。 |
 
-正式 app 关闭日志时仍保持 telemetry 指标/health。enable/level/path 经已有 service 日志 owner 显式热切换；路径预开失败不切 Runtime 或旧输出。v2 表单保存经 ConfigStore 同步应用后写回文件，见[配置读写与磁盘同步](#配置读写与磁盘同步2026-11-26)；热切换边界见[日志热切换](backend/background-services.md#p1-日志热切换2026-09-07)。
+正式 app 关闭日志时仍保持 telemetry 指标/health，但不创建日志文件。enable/level/path/retention_days 经已有 service 日志 owner 显式热切换；路径预开失败不切 Runtime 或旧输出。v2 表单保存经 ConfigStore 同步应用后写回文件，见[配置读写与磁盘同步](#配置读写与磁盘同步2026-11-26)；热切换边界见[日志热切换](backend/background-services.md#p1-日志热切换2026-09-07)。
+
+主日志（`logs.path`，含 `log` 与去重后的 `health` 状态变化）和同目录指标快照日志（`metrics.log`，含 `metric`）均采用固定活跃文件名 + 写前按记录本地自然日原子重命名归档（如 `fluxdns.YYYY-MM-DD.log`、`metrics.YYYY-MM-DD.log`）；配置 `logs.retention_days` 时自动清理过期普通归档文件。
 
 日志保持单行 JSON，行首 `time` 使用服务器本地时区的可读日期时间、毫秒和 UTC 偏移；旧 `occurred_at_ms` 日志字段已替换，不影响数据库/API 时间字段。时区规则与完整字段顺序见 [Observability 日志格式](../architecture/backend/modules/observability.md#3-日志格式)，实现与验证边界见[后台服务](backend/background-services.md#observability)。
 

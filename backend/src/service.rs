@@ -27,7 +27,7 @@ use crate::ports::observation::{
 use crate::ports::storage::ResolveRuleSource;
 use crate::ports::telemetry::{
     CacheStatus, Component as TelemetryComponent, ComponentHealthEvent, ComponentHealthState,
-    HealthSink, LogSink, MetricEvent, MetricLabel, MetricLabelKey, MetricLabelValue, MetricName,
+    HealthSink, MetricEvent, MetricLabel, MetricLabelKey, MetricLabelValue, MetricName,
     MetricValue, MetricsSink, OutcomeClass,
 };
 use crate::ports::{PortError, PortErrorClass};
@@ -200,6 +200,8 @@ const RESOURCE_REFRESH_TIMEOUT: Duration = Duration::from_secs(30);
 const TRANSPORT_RESTART_LIMIT: u32 = 3;
 const MAX_CONCURRENT_STREAM_SESSIONS: usize = 1_024;
 const TELEMETRY_FLUSH_INTERVAL: Duration = Duration::from_secs(5);
+/// 周期指标快照与过期日志清理间隔：每 12 个 5 秒 flush 周期（60 秒）执行一次。
+const TELEMETRY_METRICS_FLUSH_EVERY_TICKS: u64 = 12;
 const TELEMETRY_OPERATION_TIMEOUT: Duration = Duration::from_secs(5);
 
 type ServiceReloadFuture<'a> = Pin<Box<dyn Future<Output = Result<(), ServiceError>> + 'a>>;
@@ -1858,21 +1860,36 @@ async fn telemetry_flush_task(
 ) -> Result<(), TaskError> {
     let mut interval = tokio::time::interval(TELEMETRY_FLUSH_INTERVAL);
     interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    let mut tick_count: u64 = 0;
     loop {
         tokio::select! {
             _ = cancellation.cancelled() => return Ok(()),
             _ = interval.tick() => {
-                flush_telemetry_once(&telemetry, Some(&sampler)).await;
+                let emit_metrics = tick_count.is_multiple_of(TELEMETRY_METRICS_FLUSH_EVERY_TICKS);
+                flush_telemetry_once_with_mode(&telemetry, Some(&sampler), emit_metrics).await;
+                if emit_metrics {
+                    crate::observability::cleanup_expired_bootstrap_logs();
+                }
+                tick_count = tick_count.wrapping_add(1);
             }
         }
     }
 }
 
 /// 执行一次有界 Telemetry flush，并把当前输出结果映射为 health 生命周期。
+#[cfg_attr(not(test), allow(dead_code))]
 async fn flush_telemetry_once(telemetry: &TelemetryWriter, sampler: Option<&TelemetrySampler>) {
+    flush_telemetry_once_with_mode(telemetry, sampler, true).await;
+}
+
+async fn flush_telemetry_once_with_mode(
+    telemetry: &TelemetryWriter,
+    sampler: Option<&TelemetrySampler>,
+    emit_metrics: bool,
+) {
     let deadline = Deadline::new(Instant::now() + TELEMETRY_OPERATION_TIMEOUT);
     let sampled = sampler.map_or(Ok(()), |sampler| sampler.sample(telemetry));
-    let flushed = LogSink::flush(telemetry, deadline).await;
+    let flushed = telemetry.flush_periodic(deadline, emit_metrics);
     match flushed.and_then(|summary| sampled.map(|()| summary)) {
         Ok(_) => publish_component_health(
             telemetry,
@@ -3428,6 +3445,8 @@ mod tests {
             outcome: crate::ports::telemetry::OutcomeClass::Success,
             runtime_revision: None,
             message: "service test",
+            operation: None,
+            error_class: None,
         }
     }
 

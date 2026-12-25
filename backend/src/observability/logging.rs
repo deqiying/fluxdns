@@ -1,7 +1,6 @@
 //! 复用进程 subscriber 和 telemetry 的日志 owner；文件准备不占用 DNS 控制线程。
 
 use std::{
-    fs::OpenOptions,
     io,
     sync::{Arc, Mutex},
     time::Instant,
@@ -9,7 +8,10 @@ use std::{
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use tracing_subscriber::{Registry, filter::LevelFilter, reload};
 
-use super::{BOOTSTRAP_FILTER, BOOTSTRAP_OUTPUT, OutputTarget, TelemetryWriter, lock_unpoisoned};
+use super::{
+    BOOTSTRAP_FILTER, BOOTSTRAP_METRICS_OUTPUT, BOOTSTRAP_OUTPUT, OutputTarget, TelemetryWriter,
+    lock_unpoisoned, rotation::DailyRotatingFile,
+};
 use crate::config::{model::LogLevelDto, resolve::ResolvedLogs};
 use crate::dns::Deadline;
 
@@ -17,6 +19,7 @@ type FilterHandle = reload::Handle<LevelFilter, Registry>;
 
 pub(crate) struct LoggingOwner {
     output: Arc<Mutex<OutputTarget>>,
+    metrics_output: Arc<Mutex<OutputTarget>>,
     filter: FilterHandle,
     writer: Arc<TelemetryWriter>,
     current: Mutex<ResolvedLogs>,
@@ -28,6 +31,7 @@ pub(crate) struct PreparedLogging {
     expected: ResolvedLogs,
     next: ResolvedLogs,
     target: Option<OutputTarget>,
+    metrics_target: Option<OutputTarget>,
     _permit: OwnedSemaphorePermit,
 }
 
@@ -62,11 +66,16 @@ impl LoggingOwner {
         current: ResolvedLogs,
         writer: Arc<TelemetryWriter>,
     ) -> Result<Arc<Self>, LoggingError> {
+        let output = BOOTSTRAP_OUTPUT
+            .get()
+            .cloned()
+            .ok_or(LoggingError::Unavailable)?;
+        let metrics_output = BOOTSTRAP_METRICS_OUTPUT
+            .get_or_init(|| Arc::new(Mutex::new(OutputTarget::Sink)))
+            .clone();
         let owner = Arc::new(Self {
-            output: BOOTSTRAP_OUTPUT
-                .get()
-                .cloned()
-                .ok_or(LoggingError::Unavailable)?,
+            output,
+            metrics_output,
             filter: BOOTSTRAP_FILTER
                 .get()
                 .cloned()
@@ -103,28 +112,28 @@ impl LoggingOwner {
         let owner = Arc::clone(self);
         let expected = expected.clone();
         let prepared = tokio::task::spawn_blocking(move || {
-            let target = if !next.enable {
-                Some(OutputTarget::Sink)
+            let (target, metrics_target) = if !next.enable {
+                (Some(OutputTarget::Sink), Some(OutputTarget::Sink))
             } else if expected.enable && expected.path == next.path {
-                None
+                // 仅调整级别或 retention_days 时复用原句柄，publish 阶段直接更新保留策略。
+                (None, None)
             } else {
-                let file = OpenOptions::new()
-                    .create(true)
-                    .append(true)
-                    .open(&next.path)
+                let log_file = DailyRotatingFile::open(next.path.clone(), next.retention_days)
                     .map_err(LoggingError::Prepare)?;
-                if !file.metadata().map_err(LoggingError::Prepare)?.is_file() {
-                    return Err(LoggingError::Prepare(io::Error::other(
-                        "logging output must be a regular file",
-                    )));
-                }
-                Some(OutputTarget::File(file))
+                let metrics_file =
+                    DailyRotatingFile::open(next.metrics_path(), next.retention_days)
+                        .map_err(LoggingError::Prepare)?;
+                (
+                    Some(OutputTarget::RotatingFile(log_file)),
+                    Some(OutputTarget::RotatingFile(metrics_file)),
+                )
             };
             Ok(PreparedLogging {
                 owner,
                 expected,
                 next,
                 target,
+                metrics_target,
                 _permit: permit,
             })
         });
@@ -168,6 +177,11 @@ impl PreparedLogging {
             .output
             .try_lock()
             .map_err(|_| LoggingPublishError::Logging(LoggingError::Busy))?;
+        let mut metrics_output = self
+            .owner
+            .metrics_output
+            .try_lock()
+            .map_err(|_| LoggingPublishError::Logging(LoggingError::Busy))?;
         self.owner
             .filter
             .reload(log_filter(&self.next))
@@ -187,6 +201,13 @@ impl PreparedLogging {
         self.owner.set_writer_filter(log_filter(&self.next));
         if let Some(target) = self.target.take() {
             *output = target;
+        } else if self.next.enable && self.expected.retention_days != self.next.retention_days {
+            output.set_retention_days(self.next.retention_days);
+        }
+        if let Some(target) = self.metrics_target.take() {
+            *metrics_output = target;
+        } else if self.next.enable && self.expected.retention_days != self.next.retention_days {
+            metrics_output.set_retention_days(self.next.retention_days);
         }
         *current = self.next;
         Ok(result)
@@ -212,24 +233,27 @@ impl LoggingOwner {
         config: ResolvedLogs,
     ) -> (Arc<Self>, Arc<TelemetryWriter>, tracing::Dispatch) {
         use tracing_subscriber::layer::SubscriberExt;
-        let target = if config.enable {
-            OutputTarget::File(
-                OpenOptions::new()
-                    .create(true)
-                    .append(true)
-                    .open(&config.path)
-                    .unwrap(),
+        let (target, metrics_target) = if config.enable {
+            (
+                OutputTarget::RotatingFile(
+                    DailyRotatingFile::open(config.path.clone(), config.retention_days).unwrap(),
+                ),
+                OutputTarget::RotatingFile(
+                    DailyRotatingFile::open(config.metrics_path(), config.retention_days).unwrap(),
+                ),
             )
         } else {
-            OutputTarget::Sink
+            (OutputTarget::Sink, OutputTarget::Sink)
         };
         let output = Arc::new(Mutex::new(target));
+        let metrics_output = Arc::new(Mutex::new(metrics_target));
         let writer = Arc::new(
             TelemetryWriter::new(
                 1024,
-                Arc::new(super::StructuredTelemetryOutput::shared(Arc::clone(
-                    &output,
-                ))),
+                Arc::new(super::StructuredTelemetryOutput::shared_pair(
+                    Arc::clone(&output),
+                    Arc::clone(&metrics_output),
+                )),
             )
             .unwrap(),
         );
@@ -242,6 +266,7 @@ impl LoggingOwner {
                 });
         let owner = Arc::new(Self {
             output,
+            metrics_output,
             filter: handle,
             writer: Arc::clone(&writer),
             current: Mutex::new(config),

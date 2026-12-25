@@ -310,9 +310,11 @@ function DetailFallbackNotice({
   }
   const message = overview.detail_status === "disabled"
     ? "解析详情记录（dns.resolve_log）未开启，当前报表已自动回退到进程内存实时统计（最多保留最近 24 小时，重启后清空）。"
-    : overview.detail_status === "degraded"
-      ? "详情存储当前不可读写，已自动回退到进程内存实时统计；请检查挂载目录权限或后端日志。"
-      : "详情库当前窗口暂无落盘记录，已自动展示进程内存实时统计。";
+    : overview.detail_status === "timeout"
+      ? "统计报表聚合超时（历史分片可能仍在后台整理），已临时回退到进程内存实时统计；请稍后刷新重试。"
+      : overview.detail_status === "degraded"
+        ? "详情存储当前不可读写，已自动回退到进程内存实时统计；请检查挂载目录权限或后端日志。"
+        : "详情库当前窗口暂无落盘记录，已自动展示进程内存实时统计。";
 
   return (
     <div className="fx-fallback-banner" role="note">

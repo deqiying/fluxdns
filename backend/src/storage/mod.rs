@@ -3,6 +3,7 @@
 //! 本模块负责内存统计、epoch checkpoint、批次幂等状态以及 SQLite/stats/service writer 生命周期边界。
 
 mod detail_query;
+mod detail_rollups;
 mod detail_shards;
 mod ledger;
 mod resolve_log;
