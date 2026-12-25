@@ -1,6 +1,7 @@
 import { QueryClient } from "@tanstack/react-query";
 import { render, screen, waitFor, within } from "@testing-library/react";
-import userEvent from "@testing-library/user-event";
+import userEvent, { PointerEventsCheckLevel } from "@testing-library/user-event";
+import { ConfigProvider } from "antd";
 import { http, HttpResponse } from "msw";
 import { describe, expect, it } from "vitest";
 import { App } from "@/app/App";
@@ -12,6 +13,10 @@ import type { ConfigRead, SaveRequest } from "@/shared/config/api";
 
 const validJson = '{\n  "first.example": {"A": ["192.0.2.1"]},\n  "second.example": {"A": ["192.0.2.2"]}\n}';
 const missingComma = validJson.replace(']},\n', ']}\n');
+
+function setupUser() {
+  return userEvent.setup({ skipHover: true, pointerEventsCheck: PointerEventsCheckLevel.Never });
+}
 
 function mount(hosts = validJson) {
   const fixture: ConfigRead = structuredClone(upstreamsConfigReadFixture);
@@ -27,27 +32,35 @@ function mount(hosts = validJson) {
   setMockAuthenticated(true);
   window.history.replaceState({}, "", "/upstreams");
   const client = new QueryClient({ defaultOptions: { queries: { retry: false }, mutations: { retry: false } } });
-  render(<AppProviders queryClient={client}><App /></AppProviders>);
+  render(<ConfigProvider theme={{ token: { motion: false } }}><AppProviders queryClient={client}><App /></AppProviders></ConfigProvider>);
   return requests;
 }
 
-async function editLocal(user: ReturnType<typeof userEvent.setup>) {
+async function editLocal(user: ReturnType<typeof setupUser>) {
   await user.click(await screen.findByRole("button", { name: "编辑上游 local" }, { timeout: 10_000 }));
   return screen.findByRole("dialog", { name: "编辑上游" });
 }
 
-async function selectFormat(user: ReturnType<typeof userEvent.setup>, dialog: HTMLElement, label: string) {
+async function switchToRawMode(user: ReturnType<typeof setupUser>, dialog: HTMLElement) {
+  await user.click(within(dialog).getByText("原始文本"));
+  return within(dialog).getByLabelText("内联映射");
+}
+
+async function selectFormat(user: ReturnType<typeof setupUser>, dialog: HTMLElement, label: string) {
   await user.click(within(dialog).getByRole("combobox", { name: "Hosts 格式" }));
   await user.click(await screen.findByText(label, { selector: ".ant-select-item-option-content" }));
 }
 
 describe("上游 JSON 内联映射", () => {
-  it("缺逗号时显示位置并拦截保存，修正后原样提交一次", async () => {
-    const user = userEvent.setup();
+  it("合法 JSON 默认进入可视化模式，切至原始文本缺逗号时拦截保存，修正后原样提交一次", async () => {
+    const user = setupUser();
     const requests = mount();
     const dialog = await editLocal(user);
-    const editor = within(dialog).getByLabelText("内联映射");
     expect(within(dialog).getByRole("button", { name: "JSON 语法提示" })).toBeInTheDocument();
+    expect(within(dialog).getByText("first.example")).toBeInTheDocument();
+    expect(within(dialog).getByText("second.example")).toBeInTheDocument();
+
+    const editor = await switchToRawMode(user, dialog);
     expect(editor).toHaveAttribute("spellcheck", "false");
     expect(editor).toHaveAttribute("placeholder", expect.stringContaining('"first.example"'));
     await user.clear(editor);
@@ -69,8 +82,8 @@ describe("上游 JSON 内联映射", () => {
     } }]);
   });
 
-  it("尚未编辑的非法顶层值也在保存前被拦截", async () => {
-    const user = userEvent.setup();
+  it("尚未编辑的非法顶层值自动进入原始文本并在保存前被拦截", async () => {
+    const user = setupUser();
     const requests = mount("[]");
     const dialog = await editLocal(user);
     await user.click(within(dialog).getByRole("button", { name: "保存" }));
@@ -80,10 +93,10 @@ describe("上游 JSON 内联映射", () => {
   });
 
   it("切换格式会重新校验，Hosts 行格式不受 JSON 规则影响", async () => {
-    const user = userEvent.setup();
+    const user = setupUser();
     const requests = mount();
     const dialog = await editLocal(user);
-    const editor = within(dialog).getByLabelText("内联映射");
+    const editor = await switchToRawMode(user, dialog);
     const hosts = "192.0.2.1 first.example\n2001:db8::1 second.example";
     await user.clear(editor);
     await user.paste(hosts);

@@ -67,22 +67,24 @@ export function StructuredHostsEditor({
 
   const lastEmittedRef = useRef<string | undefined>(value);
   const prevFormatRef = useRef<HostsFormat>(format);
+  const userChosenModeRef = useRef(false);
 
   // 外部重置 value（例如抽屉重新打开加载另一条配置）时同步本地解析态
   useEffect(() => {
     if (value === lastEmittedRef.current) return;
     lastEmittedRef.current = value;
+    userChosenModeRef.current = false;
     const parsed = parseHostsText(value, format);
     if (parsed.ok) {
       setEntries(parsed.entries);
       setHasComments(parsed.hasComments);
       setParseError(null);
-      if (viewMode === "raw" && !value.trim()) setViewMode("visual");
+      setViewMode("visual");
     } else {
       setParseError(parsed.error);
       setViewMode("raw");
     }
-  }, [value, format, viewMode]);
+  }, [value, format]);
 
   // 切换存储格式（hosts <-> json）时同步处理
   useEffect(() => {
@@ -104,6 +106,10 @@ export function StructuredHostsEditor({
       if (parsed.ok) {
         setEntries(parsed.entries);
         setHasComments(parsed.hasComments);
+        // 抽屉首次挂载回填 format（如从默认 hosts 切换为 json）且用户未主动切到原始文本时，自动进入可视化模式。
+        if (!userChosenModeRef.current) {
+          setViewMode("visual");
+        }
       }
     }
   }, [format, viewMode, entries, value, onChange, newMode]);
@@ -124,11 +130,13 @@ export function StructuredHostsEditor({
         setParseError(parsed.error);
         return;
       }
+      userChosenModeRef.current = true;
       setEntries(parsed.entries);
       setHasComments(parsed.hasComments);
       setParseError(null);
       setViewMode("visual");
     } else {
+      userChosenModeRef.current = true;
       setViewMode("raw");
     }
   };
