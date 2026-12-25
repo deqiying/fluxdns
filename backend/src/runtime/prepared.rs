@@ -15,7 +15,7 @@ use crate::resource::{
     RemoteResourceOptions, ReqwestResourceFetcher, ResourceRefreshRuntime, ResourceRefreshWorker,
     ResourceRegistrySnapshot, ResourceScheduleDecision, ResourceSchedulePolicy, ResourceSnapshot,
     ResourceSource, ResourceSourceKind, ResourceStaleStatus, RuleIndex, RuleLimits,
-    fetch_remote_rule_set, load_hosts, load_rule_set, restore_remote_rule_set,
+    fetch_remote_rule_set, load_hosts, load_rule_set_with_cache, restore_remote_rule_set,
 };
 
 use super::RuntimeSnapshot;
@@ -1152,7 +1152,8 @@ fn build_resource_workers(
             ResourceRefreshRuntime::new(registry, policy, initial_due.saturating_add(interval));
         let worker = match resource {
             ResolvedRuleSet::File { .. } => PreparedResourceWorker::FileRule(
-                FileRuleSetRefreshWorker::new(runtime, resource.clone(), rule_limits),
+                FileRuleSetRefreshWorker::new(runtime, resource.clone(), rule_limits)
+                    .with_cache_dir(config.work.rules_path.clone()),
             ),
             ResolvedRuleSet::Remote { .. } => PreparedResourceWorker::RemoteRule(
                 ResourceRefreshWorker::new(runtime, Arc::clone(&fetcher)),
@@ -1196,13 +1197,12 @@ fn load_initial_file_snapshots(
             ResolvedRuleSet::File { id, .. } => (id, ResourceSourceKind::File),
             ResolvedRuleSet::Remote { .. } => continue,
         };
-        let loaded = load_rule_set(resource, rule_limits).map_err(|error| {
-            PrepareError::FileRuleSetResource {
+        let loaded = load_rule_set_with_cache(resource, rule_limits, Some(&config.work.rules_path))
+            .map_err(|error| PrepareError::FileRuleSetResource {
                 resource: id.as_str().to_owned(),
                 reason: error.to_string(),
                 diagnostic: error.diagnostic().into(),
-            }
-        })?;
+            })?;
         rule_sets.insert(id.clone(), local_rule_snapshot(&loaded, source_kind));
     }
     Ok((hosts, rule_sets))

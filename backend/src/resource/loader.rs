@@ -5,17 +5,21 @@ use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use sha2::{Digest, Sha256};
 use thiserror::Error;
 
 use crate::config::hash::deterministic_hash;
 use crate::config::model::HostsFormat;
 use crate::config::resolve::{ConfigId, ResolvedHostsResource, ResolvedRuleSet};
 
+use super::remote::{load_compiled_cache, persist_compiled_cache};
+use super::rules::RuleBinaryCacheKey;
 use super::{
     DatSelection, HostsIndex, HostsLimits, HostsParseError, RuleIndex, RuleLimits, RuleParseError,
 };
 
 const MAX_STABLE_READ_ATTEMPTS: usize = 2;
+const STREAM_HASH_BUFFER_BYTES: usize = 64 * 1024;
 const HOSTS_PARSER_VERSION: &str = "hosts-index-v1";
 const RULE_PARSER_VERSION: &str = "rule-index-v2";
 
@@ -252,6 +256,53 @@ pub fn load_rule_set(
     resource: &ResolvedRuleSet,
     limits: RuleLimits,
 ) -> Result<LoadedRuleSetResource, RuleResourceLoadError> {
+    load_rule_set_with_cache(resource, limits, None)
+}
+
+/// 加载 const/file 规则集；为 file 资源提供 `cache_dir` 时优先复用磁盘预编译二进制缓存，
+/// 命中时仅用 64 KiB 缓冲流式核验文件摘要，避免 OpenWrt 等小内存设备重复加载并解析整份原文。
+pub fn load_rule_set_with_cache(
+    resource: &ResolvedRuleSet,
+    limits: RuleLimits,
+    cache_dir: Option<&Path>,
+) -> Result<LoadedRuleSetResource, RuleResourceLoadError> {
+    let fetched_at = SystemTime::now();
+    if let (
+        Some(cache_dir),
+        ResolvedRuleSet::File {
+            id, format, path, ..
+        },
+    ) = (cache_dir, resource)
+    {
+        let (fingerprint, content_hash, sha256_hex) =
+            stream_hash_stable_file(path, limits.max_input_bytes)
+                .map_err(|error| map_rule_file_error(error, id))?;
+        let selection = match format {
+            crate::config::model::RuleSetFormat::Dat => DatSelection::Only(resource.selectors()),
+            crate::config::model::RuleSetFormat::Json
+            | crate::config::model::RuleSetFormat::Clash => DatSelection::All,
+        };
+        let cache_key = RuleBinaryCacheKey {
+            source_hash: &sha256_hex,
+            format: *format,
+            limits,
+            selection,
+        };
+        let cache_path = cache_dir.join(format!("file-{}.compiled", id.as_str()));
+        if let Some(index) = load_compiled_cache(&cache_path, &cache_key, limits.max_input_bytes) {
+            return Ok(LoadedRuleSetResource {
+                id: id.clone(),
+                source: ResourceSource::File {
+                    path: path.clone(),
+                    fingerprint,
+                },
+                content_hash,
+                fetched_at,
+                index,
+            });
+        }
+    }
+
     let (id, format, source, bytes) = match resource {
         ResolvedRuleSet::Const {
             id, format, rule, ..
@@ -279,7 +330,6 @@ pub fn load_rule_set(
         }
     };
     let content_hash = deterministic_hash(&bytes);
-    let fetched_at = SystemTime::now();
 
     if bytes.len() > limits.max_input_bytes {
         return Err(RuleResourceLoadError::TooLarge {
@@ -287,6 +337,9 @@ pub fn load_rule_set(
             max: limits.max_input_bytes,
         });
     }
+    let sha256_hex = cache_dir
+        .filter(|_| matches!(source, ResourceSource::File { .. }))
+        .map(|_| format!("{:x}", Sha256::digest(&bytes)));
     let index = match format {
         crate::config::model::RuleSetFormat::Dat => RuleIndex::parse_bytes_with_limits(
             &bytes,
@@ -307,6 +360,23 @@ pub fn load_rule_set(
         source,
         limits: limits.into(),
     })?;
+    drop(bytes);
+
+    if let (Some(cache_dir), Some(sha256_hex)) = (cache_dir, sha256_hex) {
+        let selection = match format {
+            crate::config::model::RuleSetFormat::Dat => DatSelection::Only(resource.selectors()),
+            crate::config::model::RuleSetFormat::Json
+            | crate::config::model::RuleSetFormat::Clash => DatSelection::All,
+        };
+        let cache_key = RuleBinaryCacheKey {
+            source_hash: &sha256_hex,
+            format,
+            limits,
+            selection,
+        };
+        let cache_path = cache_dir.join(format!("file-{}.compiled", id.as_str()));
+        persist_compiled_cache(&cache_path, &index, &cache_key);
+    }
 
     Ok(LoadedRuleSetResource {
         id: id.clone(),
@@ -315,6 +385,50 @@ pub fn load_rule_set(
         fetched_at,
         index,
     })
+}
+
+fn stream_hash_stable_file(
+    path: &Path,
+    max_bytes: usize,
+) -> Result<(FileFingerprint, String, String), StableReadError> {
+    for _ in 0..MAX_STABLE_READ_ATTEMPTS {
+        let before = inspect_file(path)?;
+        if before.byte_len > max_bytes as u64 {
+            return Err(StableReadError::TooLarge { max: max_bytes });
+        }
+        let mut file = File::open(path).map_err(|error| StableReadError::Read(error.kind()))?;
+        let mut buf = [0_u8; STREAM_HASH_BUFFER_BYTES];
+        let mut total = 0_u64;
+        let mut fnv = 0xcbf29ce484222325_u64;
+        let mut sha = Sha256::new();
+        loop {
+            let read = file
+                .read(&mut buf)
+                .map_err(|error| StableReadError::Read(error.kind()))?;
+            if read == 0 {
+                break;
+            }
+            total = total.saturating_add(read as u64);
+            if total > max_bytes as u64 {
+                return Err(StableReadError::TooLarge { max: max_bytes });
+            }
+            let chunk = &buf[..read];
+            for &byte in chunk {
+                fnv ^= u64::from(byte);
+                fnv = fnv.wrapping_mul(0x100000001b3_u64);
+            }
+            sha.update(chunk);
+        }
+        let after = inspect_file(path)?;
+        if before == after && before.byte_len == total {
+            return Ok((
+                before,
+                format!("{fnv:016x}"),
+                format!("{:x}", sha.finalize()),
+            ));
+        }
+    }
+    Err(StableReadError::UnstableFile)
 }
 
 fn read_stable_file(

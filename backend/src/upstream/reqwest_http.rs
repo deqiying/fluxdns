@@ -403,7 +403,7 @@ fn client_builder() -> reqwest::ClientBuilder {
     reqwest::Client::builder()
         .no_proxy()
         .redirect(reqwest::redirect::Policy::none())
-        .pool_max_idle_per_host(2)
+        .pool_max_idle_per_host(4)
         .pool_idle_timeout(Duration::from_secs(60))
         .use_rustls_tls()
 }

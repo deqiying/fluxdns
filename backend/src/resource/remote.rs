@@ -5,8 +5,8 @@
 //! 不构成跨文件事务，失败会显式返回错误。
 
 use std::fmt;
-use std::fs::{self, OpenOptions};
-use std::io::{self, Write};
+use std::fs::{self, File, OpenOptions};
+use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -27,6 +27,7 @@ use crate::ports::effects::{
     ResourceLocation, ResourceValidators,
 };
 
+use super::rules::RuleBinaryCacheKey;
 use super::{
     DatSelection, ResourceSnapshot, ResourceSourceKind, ResourceStaleStatus, RuleIndex, RuleLimits,
 };
@@ -34,6 +35,8 @@ use super::{
 const MANIFEST_VERSION: u32 = 2;
 const PARSER_VERSION: &str = "rule-index-v2";
 const MAX_MANIFEST_BYTES: usize = 64 * 1024;
+const STREAM_HASH_BUFFER_BYTES: usize = 64 * 1024;
+const MIN_COMPILED_CACHE_MAX_BYTES: usize = 16 * 1024 * 1024;
 static TEMP_FILE_SEQUENCE: AtomicU64 = AtomicU64::new(0);
 
 /// 远程资源本次拉取的边界和持久化目标。
@@ -272,10 +275,9 @@ pub async fn fetch_remote_rule_set(
 
     let location = ResourceLocation::new(Arc::<str>::from(url.as_str()))
         .map_err(|error| RemoteResourceError::Fetch(error.with_safe_context("location")))?;
-    // 只核验本地 pair 以取得条件请求验证器，不解析内容：200 时旧内容会被丢弃，304 时
-    // 才需要解析且会重新核验。本地不存在、旧格式或损坏都转为无条件获取；取消/到期
-    // 则不能被恢复分支吞掉。
-    let cached = match read_verified_pair(resource, &options) {
+    // 只核验本地 pair 以取得条件请求验证器，不把整份原始内容读入堆也不解析内容：
+    // 流式 64 KiB 校验哈希避免每次刷新都在小内存设备上临时分配整份原始规则字节。
+    let cached = match read_verified_pair_streaming(resource, &options) {
         Ok(pair)
             if pair.manifest.validator_scope.as_deref() == fetcher.validator_scope()
                 && fetcher.validator_scope().is_some()
@@ -311,15 +313,31 @@ pub async fn fetch_remote_rule_set(
         // fetch 期间本地 pair 可能被删除、损坏或被另一代替换，必须再次核验后才能发布。
         if let Some(cached) = cached
             && !request.validators.is_empty()
-            && let Ok(verified) = read_verified_pair(resource, &options)
+            && let Ok(verified) = read_verified_pair_streaming(resource, &options)
             && verified.manifest.content_hash == cached.content_hash
             && verified.manifest.validator_scope == cached.validator_scope
             && verified.manifest.validators == cached.validators
         {
-            // 304 确认本地内容即远端当前内容，这是本次刷新唯一的一次解析；解析失败与
-            // 重新下载同一字节的结果一致，直接返回，不再补发无条件请求。
-            let index =
-                parse_rule_content(&verified.content, format, resource, options.rule_limits)?;
+            // 304 确认本地内容即远端当前内容：优先命中磁盘预编译二进制缓存，未命中或损坏时
+            // 再读取原始内容解析并补写预编译缓存，避免小内存设备重复加载大体积原始规则文件。
+            let cache_key =
+                binary_cache_key(&verified.sha256_hex, format, resource, options.rule_limits);
+            let compiled_path = compiled_cache_path(&options);
+            let index = match load_compiled_cache(&compiled_path, &cache_key, options.max_bytes) {
+                Some(index) => index,
+                None => {
+                    let content = read_persisted_file(
+                        &options.content_path,
+                        options.max_bytes,
+                        "content_read",
+                    )?;
+                    let index =
+                        parse_rule_content(&content, format, resource, options.rule_limits)?;
+                    drop(content);
+                    persist_compiled_cache(&compiled_path, &index, &cache_key);
+                    index
+                }
+            };
             let mut manifest = verified.manifest;
             manifest.validators.etag = validators.etag.or(manifest.validators.etag);
             manifest.validators.last_modified = validators
@@ -364,6 +382,7 @@ pub async fn fetch_remote_rule_set(
 
     let index = parse_rule_content(&result.body, format, resource, options.rule_limits)?;
     check_boundary(&options)?;
+    let sha256_hex = format!("{:x}", Sha256::digest(&result.body));
     let manifest = RemoteResourceManifest {
         manifest_version: MANIFEST_VERSION,
         resource_id: id.clone(),
@@ -379,6 +398,8 @@ pub async fn fetch_remote_rule_set(
     };
     persist_content(&options.content_path, &result)?;
     persist_manifest(&options.manifest_path, &manifest)?;
+    let cache_key = binary_cache_key(&sha256_hex, format, resource, options.rule_limits);
+    persist_compiled_cache(&compiled_cache_path(&options), &index, &cache_key);
     check_boundary(&options)?;
 
     let summary = index.load_summary();
@@ -406,20 +427,31 @@ pub async fn fetch_remote_rule_set(
 
 /// 从上一轮成功原子落盘的 content/manifest pair 恢复 remote rule-set。
 ///
-/// 恢复路径只接受当前配置声明的 remote 资源，并同时校验 manifest schema、资源
-/// 身份、格式、parser 版本、字节长度和内容 hash。任一校验失败都不会产生可用
-/// snapshot，调用方可以继续执行本次 fetch 或将启动失败分类为不可恢复。
+/// 恢复路径先用 64 KiB 流式缓冲核验内容哈希并优先加载预编译二进制缓存（命中时跳过整份
+/// 原始文件读入与解析）；若缓存缺失、版本变化或损坏，则透明回退到解析原始内容并补写缓存。
 pub fn restore_remote_rule_set(
     resource: &ResolvedRuleSet,
     options: RemoteResourceOptions,
 ) -> Result<LoadedRemoteRuleSet, RemoteResourceError> {
-    let VerifiedPair {
+    let VerifiedPairMeta {
         manifest,
-        content,
+        sha256_hex,
         modified_at,
-    } = read_verified_pair(resource, &options)?;
-    let index = parse_rule_content(&content, manifest.format, resource, options.rule_limits)?;
-    drop(content);
+    } = read_verified_pair_streaming(resource, &options)?;
+    let cache_key = binary_cache_key(&sha256_hex, manifest.format, resource, options.rule_limits);
+    let compiled_path = compiled_cache_path(&options);
+    let index = match load_compiled_cache(&compiled_path, &cache_key, options.max_bytes) {
+        Some(index) => index,
+        None => {
+            let content =
+                read_persisted_file(&options.content_path, options.max_bytes, "content_read")?;
+            let index =
+                parse_rule_content(&content, manifest.format, resource, options.rule_limits)?;
+            drop(content);
+            persist_compiled_cache(&compiled_path, &index, &cache_key);
+            index
+        }
+    };
     let summary = index.load_summary();
     let snapshot = ResourceSnapshot::new(
         manifest.resource_id.clone(),
@@ -442,21 +474,18 @@ pub fn restore_remote_rule_set(
     })
 }
 
-/// 已通过身份、格式、parser 版本、长度与内容 hash 校验但尚未解析的本地 pair。
-struct VerifiedPair {
+/// 已通过身份、格式、parser 版本、长度与内容 hash 流式核验的本地元数据。
+struct VerifiedPairMeta {
     manifest: RemoteResourceManifest,
-    content: Vec<u8>,
+    sha256_hex: String,
     modified_at: Option<SystemTime>,
 }
 
-/// 读取并核验本地 content/manifest pair，不解析规则内容。
-///
-/// 条件请求前只需要 manifest 中的验证器；把核验与解析拆开，避免每次刷新都为
-/// 取验证器而完整编译一次旧内容。
-fn read_verified_pair(
+/// 以 64 KiB 流式缓冲核验本地 content/manifest pair，不把完整规则原文读入堆。
+fn read_verified_pair_streaming(
     resource: &ResolvedRuleSet,
     options: &RemoteResourceOptions,
-) -> Result<VerifiedPair, RemoteResourceError> {
+) -> Result<VerifiedPairMeta, RemoteResourceError> {
     let (id, format) = match resource {
         ResolvedRuleSet::Remote {
             id, format, url, ..
@@ -478,15 +507,16 @@ fn read_verified_pair(
         read_persisted_file(&options.manifest_path, MAX_MANIFEST_BYTES, "manifest_read")?;
     let persisted: PersistedManifest = yaml_serde::from_slice(&manifest_bytes)
         .map_err(|_| RemoteResourceError::ManifestInvalid)?;
-    let content = read_persisted_file(&options.content_path, options.max_bytes, "content_read")?;
+    let (content_len, content_hash, sha256_hex) =
+        stream_hash_persisted_file(&options.content_path, options.max_bytes, "content_read")?;
     check_boundary(options)?;
 
     if !matches!(persisted.manifest_version, 1 | MANIFEST_VERSION)
         || persisted.resource_id != id.as_str()
-        || persisted.byte_len != content.len()
+        || persisted.byte_len != content_len
         || persisted.parser_version != PARSER_VERSION
         || persisted.format != format_name(format)
-        || persisted.content_hash != deterministic_hash(&content)
+        || persisted.content_hash != content_hash
         || (persisted.manifest_version == MANIFEST_VERSION && persisted.source_identity.is_none())
         || persisted
             .source_identity
@@ -524,11 +554,125 @@ fn read_verified_pair(
         .validators
         .validate()
         .map_err(|_| RemoteResourceError::ManifestInvalid)?;
-    Ok(VerifiedPair {
+    Ok(VerifiedPairMeta {
         manifest,
-        content,
+        sha256_hex,
         modified_at,
     })
+}
+
+fn binary_cache_key<'a>(
+    sha256_hex: &'a str,
+    format: RuleSetFormat,
+    resource: &'a ResolvedRuleSet,
+    limits: RuleLimits,
+) -> RuleBinaryCacheKey<'a> {
+    let selection = match format {
+        RuleSetFormat::Dat => DatSelection::Only(resource.selectors()),
+        RuleSetFormat::Json | RuleSetFormat::Clash => DatSelection::All,
+    };
+    RuleBinaryCacheKey {
+        source_hash: sha256_hex,
+        format,
+        limits,
+        selection,
+    }
+}
+
+fn compiled_cache_path(options: &RemoteResourceOptions) -> PathBuf {
+    let candidate = options.manifest_path.with_extension("compiled");
+    if candidate != options.manifest_path && candidate != options.content_path {
+        candidate
+    } else {
+        let mut fallback = options.manifest_path.as_os_str().to_os_string();
+        fallback.push(".compiled");
+        PathBuf::from(fallback)
+    }
+}
+
+/// 读取并校验预编译二进制缓存；缺失、超限、校验失败或格式升级时静默回退到常规解析。
+pub(crate) fn load_compiled_cache(
+    path: &Path,
+    key: &RuleBinaryCacheKey<'_>,
+    max_input_bytes: usize,
+) -> Option<RuleIndex> {
+    let max_bytes = max_input_bytes.max(MIN_COMPILED_CACHE_MAX_BYTES);
+    let metadata = fs::symlink_metadata(path).ok()?;
+    if metadata.file_type().is_symlink() || !metadata.is_file() {
+        return None;
+    }
+    let byte_len = usize::try_from(metadata.len()).ok()?;
+    if byte_len > max_bytes {
+        return None;
+    }
+    let bytes = fs::read(path).ok()?;
+    if bytes.len() != byte_len {
+        return None;
+    }
+    RuleIndex::decode_binary(&bytes, key)
+}
+
+/// 尽力而为原子写入预编译二进制缓存；写盘失败不影响主链路加载或刷新成功。
+pub(crate) fn persist_compiled_cache(path: &Path, index: &RuleIndex, key: &RuleBinaryCacheKey<'_>) {
+    let Some(encoded) = index.encode_binary(key) else {
+        return;
+    };
+    let _ = atomic_write(path, &encoded, "compiled_cache");
+}
+
+/// 使用 64 KiB 固定缓冲流式计算文件长度、FNV-1a 兼容哈希与 SHA-256 摘要，避免整文件读入内存。
+fn stream_hash_persisted_file(
+    path: &Path,
+    max_bytes: usize,
+    operation: &'static str,
+) -> Result<(usize, String, String), RemoteResourceError> {
+    let metadata = fs::symlink_metadata(path)
+        .map_err(|source| RemoteResourceError::Persistence { operation, source })?;
+    if metadata.file_type().is_symlink() || !metadata.is_file() {
+        return Err(RemoteResourceError::ManifestInvalid);
+    }
+    let expected_len = usize::try_from(metadata.len()).unwrap_or(usize::MAX);
+    if expected_len > max_bytes {
+        return Err(RemoteResourceError::TooLarge {
+            actual: expected_len,
+            max: max_bytes,
+        });
+    }
+    let mut file = File::open(path)
+        .map_err(|source| RemoteResourceError::Persistence { operation, source })?;
+    let mut buf = [0_u8; STREAM_HASH_BUFFER_BYTES];
+    let mut total = 0_usize;
+    let mut fnv = 0xcbf29ce484222325_u64;
+    let mut sha = Sha256::new();
+    loop {
+        let read = file
+            .read(&mut buf)
+            .map_err(|source| RemoteResourceError::Persistence { operation, source })?;
+        if read == 0 {
+            break;
+        }
+        total = total.saturating_add(read);
+        if total > max_bytes {
+            return Err(RemoteResourceError::TooLarge {
+                actual: total,
+                max: max_bytes,
+            });
+        }
+        let chunk = &buf[..read];
+        for &byte in chunk {
+            fnv ^= u64::from(byte);
+            fnv = fnv.wrapping_mul(0x100000001b3_u64);
+        }
+        sha.update(chunk);
+    }
+    if total != expected_len {
+        return Err(RemoteResourceError::ManifestInvalid);
+    }
+    Ok((
+        total,
+        format!("{fnv:016x}"),
+        format!("{:x}", sha.finalize()),
+    ))
 }
 
 /// remote 规则内容的唯一解析入口；dat 只编译资源声明引用的 selector。
@@ -904,12 +1048,25 @@ mod tests {
             .unwrap();
         take_parse_count();
 
-        // 304：条件请求前只核验本地 pair，304 后解析一次本地内容。
+        // 304：优先命中磁盘预编译二进制缓存（0 次原始文本解析），无需重复解析大体积原文。
         let unchanged = fetch_remote_rule_set(&fetcher, &resource, options(&root))
             .await
             .unwrap();
-        assert_eq!(take_parse_count(), 1);
+        assert_eq!(take_parse_count(), 0);
         assert_eq!(unchanged.index().suffix_count(), 1);
+
+        // 破坏预编译缓存后，restore 应透明回退到解析原始内容并重新生成缓存。
+        let compiled_path = root.join("rules.compiled");
+        assert!(compiled_path.is_file());
+        std::fs::write(&compiled_path, b"corrupted-binary-cache").unwrap();
+        let restored_after_corrupt = restore_remote_rule_set(&resource, options(&root)).unwrap();
+        assert_eq!(take_parse_count(), 1);
+        assert_eq!(restored_after_corrupt.index().suffix_count(), 1);
+
+        // 缓存重建后，再次 restore 直接命中预编译缓存（0 次解析）。
+        let restored_from_cache = restore_remote_rule_set(&resource, options(&root)).unwrap();
+        assert_eq!(take_parse_count(), 0);
+        assert_eq!(restored_from_cache.index(), restored_after_corrupt.index());
 
         // 200：旧内容不再为取验证器而解析，只解析新 body。
         let replaced = fetch_remote_rule_set(&fetcher, &resource, options(&root))

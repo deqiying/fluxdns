@@ -5,8 +5,10 @@ use std::fmt;
 use std::sync::Arc;
 
 use serde::de::{self, DeserializeSeed, Deserializer, IgnoredAny, MapAccess, SeqAccess, Visitor};
+use sha2::{Digest, Sha256};
 use thiserror::Error;
 
+use super::fst::FstDomainSet;
 use super::hosts::CanonicalDomain;
 use super::snapshot::RuleLoadSummary;
 use crate::config::model::{
@@ -24,6 +26,10 @@ const WIRE_VARINT: u8 = 0;
 const WIRE_I64: u8 = 1;
 const WIRE_LEN_DELIM: u8 = 2;
 const WIRE_I32: u8 = 5;
+const RULE_BINARY_MAGIC: &[u8; 4] = b"FDXR";
+const RULE_BINARY_VERSION: u32 = 1;
+const RULE_BINARY_MIN_BYTES: usize = 4 + 4 + 32 + 32;
+const MAX_RULE_BINARY_DEPTH: usize = 2;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct RuleLimits {
@@ -214,8 +220,8 @@ pub enum RuleMatch {
     Regex { ordinal: usize },
 }
 
-/// 冻结后的紧凑有序字符串集合：将去重排序后的域名/关键字连续存放于单一字节缓冲，
-/// 并以结束偏移数组支持 `O(log N)` 二分查找与零拷贝遍历，避免逐条 `String` 堆分配与 BTree 空槽。
+/// 冻结后的紧凑有序字符串集合（用于 `keywords` 线性子串扫描）：
+/// 连续存放 UTF-8 字节与结束偏移数组，避免逐条 `String` 堆分配与 BTree 空槽。
 #[derive(Clone, Default, Eq, PartialEq)]
 struct CompactDomainSet {
     bytes: Box<[u8]>,
@@ -223,35 +229,46 @@ struct CompactDomainSet {
 }
 
 impl CompactDomainSet {
-    fn from_domains(domains: BTreeSet<CanonicalDomain>) -> Result<Self, RuleParseError> {
-        Self::from_sorted_strs(domains.iter().map(CanonicalDomain::as_str), domains.len())
-    }
-
-    fn from_strings(strings: BTreeSet<String>) -> Result<Self, RuleParseError> {
-        Self::from_sorted_strs(strings.iter().map(String::as_str), strings.len())
-    }
-
-    fn from_sorted_strs<'a>(
-        items: impl Iterator<Item = &'a str> + Clone,
+    fn from_sorted_bytes<'a>(
+        items: impl Iterator<Item = &'a [u8]> + Clone,
         len: usize,
     ) -> Result<Self, RuleParseError> {
         if len == 0 {
             return Ok(Self::default());
         }
-        let total_bytes: usize = items.clone().map(str::len).sum();
+        let total_bytes: usize = items.clone().map(<[u8]>::len).sum();
         if total_bytes > u32::MAX as usize {
             return Err(RuleParseError::InputTooLarge);
         }
         let mut bytes = Vec::with_capacity(total_bytes);
         let mut ends = Vec::with_capacity(len);
         for item in items {
-            bytes.extend_from_slice(item.as_bytes());
+            bytes.extend_from_slice(item);
             ends.push(bytes.len() as u32);
         }
         Ok(Self {
             bytes: bytes.into_boxed_slice(),
             ends: ends.into_boxed_slice(),
         })
+    }
+
+    fn from_validated_parts(bytes: Box<[u8]>, ends: Box<[u32]>) -> Option<Self> {
+        if ends.is_empty() {
+            return bytes.is_empty().then(Self::default);
+        }
+        let mut prev = 0_usize;
+        for &end_u32 in &ends {
+            let end = end_u32 as usize;
+            if end < prev || end > bytes.len() {
+                return None;
+            }
+            std::str::from_utf8(&bytes[prev..end]).ok()?;
+            prev = end;
+        }
+        if prev != bytes.len() {
+            return None;
+        }
+        Some(Self { bytes, ends })
     }
 
     fn len(&self) -> usize {
@@ -268,21 +285,6 @@ impl CompactDomainSet {
         &self.bytes[start..end]
     }
 
-    fn contains(&self, needle: &str) -> bool {
-        let target = needle.as_bytes();
-        let mut low = 0;
-        let mut high = self.ends.len();
-        while low < high {
-            let mid = low + (high - low) / 2;
-            match self.slice_bytes(mid).cmp(target) {
-                std::cmp::Ordering::Less => low = mid + 1,
-                std::cmp::Ordering::Greater => high = mid,
-                std::cmp::Ordering::Equal => return true,
-            }
-        }
-        false
-    }
-
     fn iter(&self) -> impl Iterator<Item = &str> {
         (0..self.ends.len()).map(|index| {
             std::str::from_utf8(self.slice_bytes(index))
@@ -297,10 +299,102 @@ impl CompactDomainSet {
     }
 }
 
+/// 解析期扁平字符串暂存区：用连续 `Vec<u8>` + `(start, end)` 切片替代 `BTreeSet<String>`，
+/// 消除规则编译阶段几十万次零散小堆分配与红黑/BTree 节点开销，压低 OpenWrt 启动峰值。
+#[derive(Default)]
+struct FlatStringBuffer {
+    bytes: Vec<u8>,
+    spans: Vec<(u32, u32)>,
+    sorted_and_deduped: bool,
+}
+
+impl FlatStringBuffer {
+    fn push(&mut self, value: &str) -> Result<(), RuleParseError> {
+        let start = u32::try_from(self.bytes.len()).map_err(|_| RuleParseError::InputTooLarge)?;
+        self.bytes.extend_from_slice(value.as_bytes());
+        let end = u32::try_from(self.bytes.len()).map_err(|_| RuleParseError::InputTooLarge)?;
+        self.spans.push((start, end));
+        self.sorted_and_deduped = false;
+        Ok(())
+    }
+
+    fn len(&self) -> usize {
+        self.spans.len()
+    }
+
+    fn sort_and_dedup(&mut self) {
+        if self.sorted_and_deduped {
+            return;
+        }
+        let bytes = &self.bytes;
+        self.spans.sort_unstable_by(|&(a_s, a_e), &(b_s, b_e)| {
+            bytes[a_s as usize..a_e as usize].cmp(&bytes[b_s as usize..b_e as usize])
+        });
+        self.spans.dedup_by(|&mut (a_s, a_e), &mut (b_s, b_e)| {
+            bytes[a_s as usize..a_e as usize] == bytes[b_s as usize..b_e as usize]
+        });
+        self.sorted_and_deduped = true;
+    }
+
+    fn iter_bytes(&self) -> impl Iterator<Item = &[u8]> + Clone {
+        let bytes = &self.bytes;
+        self.spans
+            .iter()
+            .map(move |&(start, end)| &bytes[start as usize..end as usize])
+    }
+}
+
+/// 预编译二进制规则缓存的完整校验键；任一来源、格式、限额或 selector 变更均自动失效。
+#[derive(Clone, Copy)]
+pub(crate) struct RuleBinaryCacheKey<'a> {
+    pub source_hash: &'a str,
+    pub format: RuleSetFormat,
+    pub limits: RuleLimits,
+    pub selection: DatSelection<'a>,
+}
+
+impl RuleBinaryCacheKey<'_> {
+    fn digest(&self) -> [u8; 32] {
+        let mut hasher = Sha256::new();
+        hasher.update(b"fluxdns-rule-cache-v1\0");
+        hasher.update((self.source_hash.len() as u64).to_le_bytes());
+        hasher.update(self.source_hash.as_bytes());
+        let format_tag: u8 = match self.format {
+            RuleSetFormat::Json => 1,
+            RuleSetFormat::Clash => 2,
+            RuleSetFormat::Dat => 3,
+        };
+        hasher.update([format_tag]);
+        for limit in [
+            self.limits.max_input_bytes,
+            self.limits.max_rules,
+            self.limits.max_rule_bytes,
+            self.limits.max_regex_bytes,
+            self.limits.max_regex_program,
+            self.limits.max_selectors,
+            self.limits.max_selector_bytes,
+        ] {
+            hasher.update((limit as u64).to_le_bytes());
+        }
+        match self.selection {
+            DatSelection::All => hasher.update([0_u8]),
+            DatSelection::Only(selectors) => {
+                hasher.update([1_u8]);
+                hasher.update((selectors.len() as u64).to_le_bytes());
+                for selector in selectors {
+                    hasher.update((selector.len() as u64).to_le_bytes());
+                    hasher.update(selector.as_bytes());
+                }
+            }
+        }
+        hasher.finalize().into()
+    }
+}
+
 #[derive(Clone, Eq, PartialEq)]
 pub struct RuleIndex {
-    exact: CompactDomainSet,
-    suffix: CompactDomainSet,
+    exact: FstDomainSet,
+    suffix: FstDomainSet,
     keywords: CompactDomainSet,
     regex: Vec<CompiledRegex>,
     selectors: BTreeMap<String, Arc<RuleIndex>>,
@@ -312,14 +406,13 @@ pub struct RuleIndex {
     cached_payload_bytes: u64,
 }
 
-/// 规则解析期间使用的临时构建器；完成解析后冻结为紧凑只读的 [`RuleIndex`]。
+/// 规则解析期间使用的扁平临时构建器；完成解析后按段冻结为最小化 FST 并立即释放缓冲。
 #[derive(Default)]
 struct RuleIndexBuilder {
-    exact: BTreeSet<CanonicalDomain>,
-    suffix: BTreeSet<CanonicalDomain>,
-    keywords: BTreeSet<String>,
+    exact: FlatStringBuffer,
+    suffix: FlatStringBuffer,
+    keywords: FlatStringBuffer,
     regex: Vec<CompiledRegex>,
-    rule_count: usize,
     skipped_unsupported_count: usize,
 }
 
@@ -349,8 +442,8 @@ impl RuleIndex {
     }
 
     fn compute_payload_bytes(
-        exact: &CompactDomainSet,
-        suffix: &CompactDomainSet,
+        exact: &FstDomainSet,
+        suffix: &FstDomainSet,
         keywords: &CompactDomainSet,
         regex: &[CompiledRegex],
         selectors: &BTreeMap<String, Arc<RuleIndex>>,
@@ -372,6 +465,50 @@ impl RuleIndex {
                 .saturating_add(selector.capacity() as u64);
         }
         bytes
+    }
+
+    /// 将已编译的只读规则索引编码为带校验头与 SHA-256 完整性校验尾的预编译二进制缓存。
+    pub(crate) fn encode_binary(&self, key: &RuleBinaryCacheKey<'_>) -> Option<Vec<u8>> {
+        let estimated = (self.cached_payload_bytes as usize).min(32 * 1024 * 1024) + 128;
+        let mut out = Vec::with_capacity(estimated);
+        out.extend_from_slice(RULE_BINARY_MAGIC);
+        out.extend_from_slice(&RULE_BINARY_VERSION.to_le_bytes());
+        out.extend_from_slice(&key.digest());
+        encode_rule_index_body(self, 0, &mut out)?;
+        let digest: [u8; 32] = Sha256::digest(&out).into();
+        out.extend_from_slice(&digest);
+        Some(out)
+    }
+
+    /// 校验并解码预编译二进制缓存；版本、来源哈希、限额、完整性或 FST 结构任一异常均返回 `None`。
+    pub(crate) fn decode_binary(
+        bytes: &[u8],
+        expected_key: &RuleBinaryCacheKey<'_>,
+    ) -> Option<Self> {
+        if bytes.len() < RULE_BINARY_MIN_BYTES {
+            return None;
+        }
+        if &bytes[0..4] != RULE_BINARY_MAGIC {
+            return None;
+        }
+        let version = u32::from_le_bytes(bytes[4..8].try_into().ok()?);
+        if version != RULE_BINARY_VERSION {
+            return None;
+        }
+        let payload_end = bytes.len() - 32;
+        let expected_digest: [u8; 32] = Sha256::digest(&bytes[..payload_end]).into();
+        if bytes[payload_end..] != expected_digest {
+            return None;
+        }
+        if bytes[8..40] != expected_key.digest() {
+            return None;
+        }
+        let mut reader = BinaryReader::new(&bytes[40..payload_end]);
+        let index = decode_rule_index_body(&mut reader, 0, expected_key.limits)?;
+        if !reader.is_exhausted() {
+            return None;
+        }
+        Some(index)
     }
 
     pub(crate) fn memory_children(&self) -> impl Iterator<Item = (&String, &Arc<RuleIndex>)> {
@@ -501,8 +638,8 @@ impl RuleIndex {
                 "unsupported DAT regex entries were skipped"
             );
         }
-        let exact = CompactDomainSet::default();
-        let suffix = CompactDomainSet::default();
+        let exact = FstDomainSet::default();
+        let suffix = FstDomainSet::default();
         let keywords = CompactDomainSet::default();
         let regex = Vec::new();
         let cached_payload_bytes =
@@ -551,7 +688,7 @@ impl RuleIndex {
                 "unsupported JSON rule entries were skipped"
             );
         }
-        builder.finish()
+        builder.finish(limits)
     }
 
     pub fn parse_clash(input: &str) -> Result<Self, RuleParseError> {
@@ -589,7 +726,7 @@ impl RuleIndex {
                 _ => return Err(RuleParseError::UnknownRuleType { line }),
             }
         }
-        builder.finish()
+        builder.finish(limits)
     }
 
     pub fn is_empty(&self) -> bool {
@@ -683,14 +820,60 @@ impl RuleIndex {
 }
 
 impl RuleIndexBuilder {
-    fn finish(mut self) -> Result<RuleIndex, RuleParseError> {
+    fn raw_rule_count(&self) -> usize {
+        self.exact
+            .len()
+            .saturating_add(self.suffix.len())
+            .saturating_add(self.keywords.len())
+            .saturating_add(self.regex.len())
+    }
+
+    fn enforce_rule_limit(&mut self, limits: RuleLimits) -> Result<(), RuleParseError> {
+        if self.raw_rule_count() <= limits.max_rules {
+            return Ok(());
+        }
+        // 仅在原始条数超过上限时才提前原地排序去重，确保重复规则不误触发上限且常态零额外开销。
+        self.exact.sort_and_dedup();
+        self.suffix.sort_and_dedup();
+        self.keywords.sort_and_dedup();
+        if self.raw_rule_count() > limits.max_rules {
+            return Err(RuleParseError::TooManyRules);
+        }
+        Ok(())
+    }
+
+    fn finish(mut self, limits: RuleLimits) -> Result<RuleIndex, RuleParseError> {
+        // 分段原地排序去重并逐段编译冻结后立即释放临时缓冲，最大限度压低编译期内存峰值。
+        self.exact.sort_and_dedup();
+        let exact = FstDomainSet::from_sorted_iter(self.exact.iter_bytes())
+            .ok_or(RuleParseError::InputTooLarge)?;
+        drop(self.exact);
+
+        self.suffix.sort_and_dedup();
+        let suffix = FstDomainSet::from_sorted_iter(self.suffix.iter_bytes())
+            .ok_or(RuleParseError::InputTooLarge)?;
+        drop(self.suffix);
+
+        self.keywords.sort_and_dedup();
+        let keywords =
+            CompactDomainSet::from_sorted_bytes(self.keywords.iter_bytes(), self.keywords.len())?;
+        drop(self.keywords);
+
         for regex in &mut self.regex {
             regex.shrink_to_fit();
         }
         self.regex.shrink_to_fit();
-        let exact = CompactDomainSet::from_domains(self.exact)?;
-        let suffix = CompactDomainSet::from_domains(self.suffix)?;
-        let keywords = CompactDomainSet::from_strings(self.keywords)?;
+
+        let rule_count = exact
+            .len()
+            .checked_add(suffix.len())
+            .and_then(|n| n.checked_add(keywords.len()))
+            .and_then(|n| n.checked_add(self.regex.len()))
+            .ok_or(RuleParseError::TooManyRules)?;
+        if rule_count > limits.max_rules {
+            return Err(RuleParseError::TooManyRules);
+        }
+
         let selectors = BTreeMap::new();
         let cached_payload_bytes =
             RuleIndex::compute_payload_bytes(&exact, &suffix, &keywords, &self.regex, &selectors);
@@ -701,7 +884,7 @@ impl RuleIndexBuilder {
             regex: self.regex,
             selectors,
             selector_map: false,
-            rule_count: self.rule_count,
+            rule_count,
             skipped_unsupported_count: self.skipped_unsupported_count,
             cached_payload_bytes,
         })
@@ -722,14 +905,11 @@ impl RuleIndexBuilder {
         if domain.is_wildcard() {
             return Err(RuleParseError::InvalidDomain { line });
         }
-        let inserted = match kind {
-            RuleKind::Exact => self.exact.insert(domain),
-            RuleKind::Suffix => self.suffix.insert(domain),
-        };
-        if inserted {
-            self.bump_rule_count(limits)?;
+        match kind {
+            RuleKind::Exact => self.exact.push(domain.as_str())?,
+            RuleKind::Suffix => self.suffix.push(domain.as_str())?,
         }
-        Ok(())
+        self.enforce_rule_limit(limits)
     }
 
     fn add_regex(
@@ -744,7 +924,7 @@ impl RuleIndexBuilder {
         let compiled = CompiledRegex::compile(value, limits.max_regex_program)
             .map_err(|error| error.with_line(line))?;
         self.regex.push(compiled);
-        self.bump_rule_count(limits)
+        self.enforce_rule_limit(limits)
     }
 
     fn add_keyword(&mut self, value: &str, limits: RuleLimits) -> Result<(), RuleParseError> {
@@ -752,10 +932,8 @@ impl RuleIndexBuilder {
             return Err(RuleParseError::InvalidKeyword);
         }
         let value = value.to_ascii_lowercase();
-        if self.keywords.insert(value) {
-            self.bump_rule_count(limits)?;
-        }
-        Ok(())
+        self.keywords.push(&value)?;
+        self.enforce_rule_limit(limits)
     }
 
     fn add_json_rule_value(
@@ -778,14 +956,6 @@ impl RuleIndexBuilder {
                 Ok(())
             }
         }
-    }
-
-    fn bump_rule_count(&mut self, limits: RuleLimits) -> Result<(), RuleParseError> {
-        if self.rule_count >= limits.max_rules {
-            return Err(RuleParseError::TooManyRules);
-        }
-        self.rule_count += 1;
-        Ok(())
     }
 }
 
@@ -1931,7 +2101,308 @@ fn compile_dat_site(payload: &[u8], limits: RuleLimits) -> Result<RuleIndex, Rul
             _ => return Err(RuleParseError::UnsupportedDatDomainType),
         }
     }
-    builder.finish()
+    builder.finish(limits)
+}
+
+struct BinaryReader<'a> {
+    bytes: &'a [u8],
+    pos: usize,
+}
+
+impl<'a> BinaryReader<'a> {
+    fn new(bytes: &'a [u8]) -> Self {
+        Self { bytes, pos: 0 }
+    }
+
+    fn is_exhausted(&self) -> bool {
+        self.pos == self.bytes.len()
+    }
+
+    fn read_u8(&mut self) -> Option<u8> {
+        let byte = *self.bytes.get(self.pos)?;
+        self.pos += 1;
+        Some(byte)
+    }
+
+    fn read_u32(&mut self) -> Option<u32> {
+        let slice = self.read_bytes(4)?;
+        Some(u32::from_le_bytes(slice.try_into().ok()?))
+    }
+
+    fn read_u64(&mut self) -> Option<u64> {
+        let slice = self.read_bytes(8)?;
+        Some(u64::from_le_bytes(slice.try_into().ok()?))
+    }
+
+    fn read_bytes(&mut self, len: usize) -> Option<&'a [u8]> {
+        let end = self.pos.checked_add(len)?;
+        let slice = self.bytes.get(self.pos..end)?;
+        self.pos = end;
+        Some(slice)
+    }
+}
+
+fn encode_rule_index_body(index: &RuleIndex, depth: usize, out: &mut Vec<u8>) -> Option<()> {
+    if depth >= MAX_RULE_BINARY_DEPTH {
+        return None;
+    }
+    out.push(u8::from(index.selector_map));
+    out.extend_from_slice(&(index.rule_count as u64).to_le_bytes());
+    out.extend_from_slice(&(index.skipped_unsupported_count as u64).to_le_bytes());
+
+    encode_fst(&index.exact, out)?;
+    encode_fst(&index.suffix, out)?;
+    encode_compact(&index.keywords, out)?;
+
+    out.extend_from_slice(&u32::try_from(index.regex.len()).ok()?.to_le_bytes());
+    for regex in &index.regex {
+        out.push(u8::from(regex.anchored_start));
+        out.push(u8::from(regex.anchored_end));
+        encode_regex_branches(&regex.branches, 0, out)?;
+    }
+
+    out.extend_from_slice(&u32::try_from(index.selectors.len()).ok()?.to_le_bytes());
+    for (selector, child) in &index.selectors {
+        out.extend_from_slice(&u32::try_from(selector.len()).ok()?.to_le_bytes());
+        out.extend_from_slice(selector.as_bytes());
+        encode_rule_index_body(child, depth + 1, out)?;
+    }
+    Some(())
+}
+
+fn decode_rule_index_body(
+    reader: &mut BinaryReader<'_>,
+    depth: usize,
+    limits: RuleLimits,
+) -> Option<RuleIndex> {
+    if depth >= MAX_RULE_BINARY_DEPTH {
+        return None;
+    }
+    let selector_map = match reader.read_u8()? {
+        0 => false,
+        1 => true,
+        _ => return None,
+    };
+    let rule_count = usize::try_from(reader.read_u64()?).ok()?;
+    let skipped_unsupported_count = usize::try_from(reader.read_u64()?).ok()?;
+    if rule_count > limits.max_rules {
+        return None;
+    }
+
+    let exact = decode_fst(reader)?;
+    let suffix = decode_fst(reader)?;
+    let keywords = decode_compact(reader)?;
+
+    let regex_count = reader.read_u32()? as usize;
+    if regex_count > limits.max_rules {
+        return None;
+    }
+    let mut regex = Vec::with_capacity(regex_count.min(1024));
+    for _ in 0..regex_count {
+        let anchored_start = match reader.read_u8()? {
+            0 => false,
+            1 => true,
+            _ => return None,
+        };
+        let anchored_end = match reader.read_u8()? {
+            0 => false,
+            1 => true,
+            _ => return None,
+        };
+        let mut total_tokens = 0_usize;
+        let branches =
+            decode_regex_branches(reader, 0, &mut total_tokens, limits.max_regex_program)?;
+        regex.push(CompiledRegex {
+            anchored_start,
+            anchored_end,
+            branches,
+        });
+    }
+
+    let selector_count = reader.read_u32()? as usize;
+    if selector_count > limits.max_selectors {
+        return None;
+    }
+    let mut selectors = BTreeMap::new();
+    for _ in 0..selector_count {
+        let key_len = reader.read_u32()? as usize;
+        if key_len == 0 || key_len > limits.max_selector_bytes {
+            return None;
+        }
+        let key = std::str::from_utf8(reader.read_bytes(key_len)?)
+            .ok()?
+            .to_owned();
+        let child = decode_rule_index_body(reader, depth + 1, limits)?;
+        if selectors.insert(key, Arc::new(child)).is_some() {
+            return None;
+        }
+    }
+
+    let cached_payload_bytes =
+        RuleIndex::compute_payload_bytes(&exact, &suffix, &keywords, &regex, &selectors);
+    Some(RuleIndex {
+        exact,
+        suffix,
+        keywords,
+        regex,
+        selectors,
+        selector_map,
+        rule_count,
+        skipped_unsupported_count,
+        cached_payload_bytes,
+    })
+}
+
+fn encode_fst(fst: &FstDomainSet, out: &mut Vec<u8>) -> Option<()> {
+    out.extend_from_slice(&(fst.len() as u64).to_le_bytes());
+    out.extend_from_slice(&fst.root().to_le_bytes());
+    let raw = fst.raw_bytes();
+    out.extend_from_slice(&u32::try_from(raw.len()).ok()?.to_le_bytes());
+    out.extend_from_slice(raw);
+    Some(())
+}
+
+fn decode_fst(reader: &mut BinaryReader<'_>) -> Option<FstDomainSet> {
+    let len = usize::try_from(reader.read_u64()?).ok()?;
+    let root = reader.read_u32()?;
+    let byte_len = reader.read_u32()? as usize;
+    let raw = reader.read_bytes(byte_len)?.to_vec().into_boxed_slice();
+    FstDomainSet::from_validated_parts(raw, root, len)
+}
+
+fn encode_compact(set: &CompactDomainSet, out: &mut Vec<u8>) -> Option<()> {
+    out.extend_from_slice(&u32::try_from(set.ends.len()).ok()?.to_le_bytes());
+    for &end in &set.ends {
+        out.extend_from_slice(&end.to_le_bytes());
+    }
+    out.extend_from_slice(&u32::try_from(set.bytes.len()).ok()?.to_le_bytes());
+    out.extend_from_slice(&set.bytes);
+    Some(())
+}
+
+fn decode_compact(reader: &mut BinaryReader<'_>) -> Option<CompactDomainSet> {
+    let ends_len = reader.read_u32()? as usize;
+    let ends_bytes = reader.read_bytes(ends_len.checked_mul(4)?)?;
+    let (chunks, remainder) = ends_bytes.as_chunks::<4>();
+    if !remainder.is_empty() {
+        return None;
+    }
+    let mut ends = Vec::with_capacity(ends_len);
+    for &chunk in chunks {
+        ends.push(u32::from_le_bytes(chunk));
+    }
+    let byte_len = reader.read_u32()? as usize;
+    let bytes = reader.read_bytes(byte_len)?.to_vec().into_boxed_slice();
+    CompactDomainSet::from_validated_parts(bytes, ends.into_boxed_slice())
+}
+
+fn encode_regex_branches(
+    branches: &[Vec<RegexToken>],
+    depth: usize,
+    out: &mut Vec<u8>,
+) -> Option<()> {
+    if depth > MAX_REGEX_GROUP_DEPTH {
+        return None;
+    }
+    out.extend_from_slice(&u32::try_from(branches.len()).ok()?.to_le_bytes());
+    for branch in branches {
+        out.extend_from_slice(&u32::try_from(branch.len()).ok()?.to_le_bytes());
+        for token in branch {
+            out.extend_from_slice(&u32::try_from(token.min).ok()?.to_le_bytes());
+            match token.max {
+                None => out.push(0),
+                Some(max) => {
+                    out.push(1);
+                    out.extend_from_slice(&u32::try_from(max).ok()?.to_le_bytes());
+                }
+            }
+            match &token.atom {
+                RegexAtom::Literal(ch) => {
+                    out.push(0);
+                    out.extend_from_slice(&u32::from(*ch).to_le_bytes());
+                }
+                RegexAtom::Any => out.push(1),
+                RegexAtom::Class { ranges, negated } => {
+                    out.push(2);
+                    out.push(u8::from(*negated));
+                    out.extend_from_slice(&u32::try_from(ranges.len()).ok()?.to_le_bytes());
+                    for &(start, end) in ranges {
+                        out.extend_from_slice(&u32::from(start).to_le_bytes());
+                        out.extend_from_slice(&u32::from(end).to_le_bytes());
+                    }
+                }
+                RegexAtom::Group(nested) => {
+                    out.push(3);
+                    encode_regex_branches(nested, depth + 1, out)?;
+                }
+            }
+        }
+    }
+    Some(())
+}
+
+fn decode_regex_branches(
+    reader: &mut BinaryReader<'_>,
+    depth: usize,
+    total_tokens: &mut usize,
+    max_program: usize,
+) -> Option<Vec<Vec<RegexToken>>> {
+    if depth > MAX_REGEX_GROUP_DEPTH {
+        return None;
+    }
+    let branch_count = reader.read_u32()? as usize;
+    if branch_count > max_program {
+        return None;
+    }
+    let mut branches = Vec::with_capacity(branch_count.min(64));
+    for _ in 0..branch_count {
+        let token_count = reader.read_u32()? as usize;
+        *total_tokens = total_tokens.checked_add(token_count)?;
+        if *total_tokens > max_program {
+            return None;
+        }
+        let mut tokens = Vec::with_capacity(token_count);
+        for _ in 0..token_count {
+            let min = reader.read_u32()? as usize;
+            let max = match reader.read_u8()? {
+                0 => None,
+                1 => Some(reader.read_u32()? as usize),
+                _ => return None,
+            };
+            let atom = match reader.read_u8()? {
+                0 => RegexAtom::Literal(char::from_u32(reader.read_u32()?)?),
+                1 => RegexAtom::Any,
+                2 => {
+                    let negated = match reader.read_u8()? {
+                        0 => false,
+                        1 => true,
+                        _ => return None,
+                    };
+                    let range_count = reader.read_u32()? as usize;
+                    if range_count > max_program {
+                        return None;
+                    }
+                    let mut ranges = Vec::with_capacity(range_count);
+                    for _ in 0..range_count {
+                        let start = char::from_u32(reader.read_u32()?)?;
+                        let end = char::from_u32(reader.read_u32()?)?;
+                        ranges.push((start, end));
+                    }
+                    RegexAtom::Class { ranges, negated }
+                }
+                3 => RegexAtom::Group(decode_regex_branches(
+                    reader,
+                    depth + 1,
+                    total_tokens,
+                    max_program,
+                )?),
+                _ => return None,
+            };
+            tokens.push(RegexToken { atom, min, max });
+        }
+        branches.push(tokens);
+    }
+    Some(branches)
 }
 
 fn parse_dat_domain(payload: &[u8]) -> Result<DatDomain<'_>, RuleParseError> {
@@ -2441,5 +2912,85 @@ mod tests {
             ),
             Err(RuleParseError::InvalidDat)
         );
+    }
+
+    #[test]
+    fn binary_cache_roundtrips_json_and_dat_and_rejects_mismatch_or_tampering() {
+        let json_index = RuleIndex::parse_json(
+            r#"{
+                "version": 2,
+                "rules": [{
+                    "domain": ["exact.example.com", "exact.example.com"],
+                    "domain_suffix": ["cn.example.com", "api.cn.example.com", "net.example.com"],
+                    "domain_keyword": ["tracker", "ads"],
+                    "domain_regex": ["^(?:a|b)[0-9]+\\.regex\\.test$"]
+                }]
+            }"#,
+        )
+        .unwrap();
+        assert_eq!(json_index.exact_count(), 1);
+        assert_eq!(json_index.suffix_count(), 3);
+        assert_eq!(json_index.keyword_count(), 2);
+        assert_eq!(json_index.regex_count(), 1);
+
+        let key = RuleBinaryCacheKey {
+            source_hash: "abc123",
+            format: RuleSetFormat::Json,
+            limits: RuleLimits::default(),
+            selection: DatSelection::All,
+        };
+        let encoded = json_index.encode_binary(&key).expect("encode json index");
+        let decoded = RuleIndex::decode_binary(&encoded, &key).expect("decode json index");
+        assert_eq!(decoded, json_index);
+        assert_eq!(
+            decoded.matches(&domain("exact.example.com")),
+            Some(RuleMatch::Exact)
+        );
+        assert_eq!(
+            decoded.matches(&domain("v1.api.cn.example.com")),
+            Some(RuleMatch::Suffix { label_count: 4 })
+        );
+        assert_eq!(
+            decoded.matches(&domain("a42.regex.test")),
+            Some(RuleMatch::Regex { ordinal: 0 })
+        );
+
+        // 来源哈希变化必须使缓存失效。
+        let other_key = RuleBinaryCacheKey {
+            source_hash: "def456",
+            ..key
+        };
+        assert!(RuleIndex::decode_binary(&encoded, &other_key).is_none());
+
+        // 篡改任一字节必须被 SHA-256 校验尾拒绝。
+        let mut tampered = encoded.clone();
+        tampered[42] ^= 0xFF;
+        assert!(RuleIndex::decode_binary(&tampered, &key).is_none());
+
+        // DAT selector map 也能无损往返并在 selector 集合变更时失效。
+        let wanted = selectors(&["cn", "gfw"]);
+        let dat_index = RuleIndex::parse_dat_with_limits(
+            &geosite_fixture(),
+            RuleLimits::default(),
+            DatSelection::Only(&wanted),
+        )
+        .unwrap();
+        let dat_key = RuleBinaryCacheKey {
+            source_hash: "dat-hash",
+            format: RuleSetFormat::Dat,
+            limits: RuleLimits::default(),
+            selection: DatSelection::Only(&wanted),
+        };
+        let encoded_dat = dat_index.encode_binary(&dat_key).expect("encode dat index");
+        let decoded_dat =
+            RuleIndex::decode_binary(&encoded_dat, &dat_key).expect("decode dat index");
+        assert_eq!(decoded_dat, dat_index);
+
+        let smaller = selectors(&["cn"]);
+        let changed_selection = RuleBinaryCacheKey {
+            selection: DatSelection::Only(&smaller),
+            ..dat_key
+        };
+        assert!(RuleIndex::decode_binary(&encoded_dat, &changed_selection).is_none());
     }
 }

@@ -11,13 +11,15 @@ use thiserror::Error;
 use crate::config::resolve::{ConfigId, ResolvedHostsResource, ResolvedRuleSet};
 use crate::ports::effects::ResourceFetcher;
 
+#[cfg(test)]
+use super::load_rule_set;
 use super::{
     FileFingerprint, HostsIndex, HostsLimits, LoadedHostsResource, LoadedRuleSetResource,
     RefreshBeginError, RefreshFailure, RefreshPermit, RefreshPublishError, RemoteResourceError,
     RemoteResourceOptions, ResourceRefreshCoordinator, ResourceRefreshPhase, ResourceRefreshStatus,
     ResourceRegistrySnapshot, ResourceSchedule, ResourceScheduleDecision, ResourceSchedulePolicy,
     ResourceSnapshot, ResourceSource, ResourceSourceKind, ResourceStaleStatus, RuleIndex,
-    RuleLimits, fetch_remote_rule_set, load_hosts, load_rule_set,
+    RuleLimits, fetch_remote_rule_set, load_hosts, load_rule_set_with_cache,
 };
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -492,6 +494,7 @@ pub struct FileRuleSetRefreshWorker {
     runtime: ResourceRefreshRuntime<RuleIndex>,
     resource: ResolvedRuleSet,
     rule_limits: RuleLimits,
+    cache_dir: Option<std::path::PathBuf>,
 }
 
 impl FileRuleSetRefreshWorker {
@@ -504,7 +507,13 @@ impl FileRuleSetRefreshWorker {
             runtime,
             resource,
             rule_limits,
+            cache_dir: None,
         }
+    }
+
+    pub fn with_cache_dir(mut self, cache_dir: std::path::PathBuf) -> Self {
+        self.cache_dir = Some(cache_dir);
+        self
     }
 
     pub fn runtime(&self) -> &ResourceRefreshRuntime<RuleIndex> {
@@ -557,7 +566,11 @@ impl FileRuleSetRefreshWorker {
         }
         .map_err(LocalResourceRefreshWorkerError::Begin)?;
         let cleanup = permit.clone();
-        let loaded = match load_rule_set(&self.resource, self.rule_limits) {
+        let loaded = match load_rule_set_with_cache(
+            &self.resource,
+            self.rule_limits,
+            self.cache_dir.as_deref(),
+        ) {
             Ok(loaded) => loaded,
             Err(error) => {
                 if let Err(release) = self.runtime.fail(cleanup, now) {

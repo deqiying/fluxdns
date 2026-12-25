@@ -2,6 +2,7 @@
 
 mod diagnostic;
 mod fetcher;
+mod fst;
 mod hosts;
 mod loader;
 mod orchestrator;
@@ -18,7 +19,7 @@ pub use hosts::{
 };
 pub use loader::{
     FileFingerprint, LoadedHostsResource, LoadedRuleSetResource, ResourceLoadError, ResourceSource,
-    RuleResourceLoadError, load_hosts, load_rule_set,
+    RuleResourceLoadError, load_hosts, load_rule_set, load_rule_set_with_cache,
 };
 pub use orchestrator::{
     FileHostsRefreshWorker, FileRuleSetRefreshWorker, LocalResourceRefreshWorkerError,
